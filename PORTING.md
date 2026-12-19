@@ -40,18 +40,27 @@ cargo test --workspace
   import/export, file format compatible with `rules.json`/`rules.removed.json`), `QuotaTracker`
   (daily/weekly/monthly periods, warnings, exceed actions, network-scoped quotas, save/restore),
   `AskRules`, `AskGate`, `BandwidthAlertTracker`, `RuleReconciler`.
-- **onl-engine / interception**: `FlowTracker` (incl. clock-rollback-safe forget cutoffs).
-- **onl-engine / monitoring**: `ProtectedProcesses` and service-host / traffic-usage traits.
+- **onl-engine / interception**: `FlowTracker` (incl. clock-rollback-safe forget cutoffs),
+  `PacketScheduler` (pacer thread, batched sends, staged epochs, per-direction lanes),
+  `WinDivertAddress`, `PacketEndpoints`, `OsSocketTable` (IP Helper TCP/UDP owner tables),
+  `SocketOwners` (adopting pre-existing sockets, System-PID resolution, forget cutoffs).
+- **onl-engine / monitoring**: `ProtectedProcesses`, `TrafficMonitor` (rates, snapshots, usage
+  deltas, exited-process folding, held-process PID-reuse protection, Block-rule status),
+  `HeldProcess` (Win32 process holds), `ProcessToken` (SID evaluation + cache), `ProcessImage` +
+  Appx package lookup, `ServiceHosts` (SCM enumeration, fast refresh), `NlmNetworks` /
+  `NetworkWatcher` (Network List Manager COM reader + polling), `ConnectionLogger`, and the
+  service-host / traffic-usage traits.
 
 ### Remaining
 
-1. **Monitoring**: `TrafficMonitor`, `ServiceHosts`, `SocketOwners`, `ProcessImage`,
-   `ProcessIdentifier`, `ProcessToken`, `HeldProcess`, `NetworkWatcher`/`NlmNetworks`,
-   `DnsResolver`/`DnsDomainCache`/`DnsResponseParser`, `ConnectionLogger`.
+1. **Monitoring (small)**: `DnsResolver`/`DnsDomainCache`/`DnsResponseParser` (DNS-over-UDP name
+   learning for domain rules and remote host names). `ServiceHosts` currently refreshes on its
+   timer instead of watching each svchost's exit handle, and `NlmNetworks` polls instead of
+   subscribing to COM connection-point events.
 2. **Interception & packet loop**: WinDivert FFI (`WinDivertOpen/RecvEx/SendEx/Shutdown`), packet
-   parsing/classification, `WinDivertInterceptor` (the ~1,200-line packet loop), `PacketScheduler`
-   (pacer thread, staged batching, per-direction lanes), `DriverPreflight`, `DriverUnloader`,
-   `WinDivertDriverService`, VPN/tunnel adapters, route hops, port tunnels, transition servers.
+   parsing/classification, `WinDivertInterceptor` (the ~1,200-line packet loop, Ask-mode packet
+   holding, unowned traffic), `DriverPreflight`, `DriverUnloader`, `WinDivertDriverService`,
+   VPN/tunnel adapters, route hops, port tunnels, transition servers, Windows VPN servers.
 3. **Service**: Windows service host + `EngineWorker` + `PeriodicMaintenanceRunner`,
    `StateFileStore`, `TrafficStatsDb` (SQLite `traffic.db`), `PipeServer` (named pipe + ACLs),
    `RestApiServer`/`RestApiRouter` + options/key store (DPAPI) + rate limits,

@@ -1,6 +1,20 @@
+pub mod connection_logger;
+pub mod held_process;
+pub mod network_watcher;
+pub mod nlm_networks;
+pub mod process_image;
+pub mod process_token;
 pub mod protected_processes;
+pub mod service_hosts;
+pub mod traffic_monitor;
 
+pub use connection_logger::{ConnectionLogEntry, ConnectionLogger};
+pub use held_process::HeldState;
+pub use network_watcher::NetworkWatcher;
+pub use process_token::TokenCheckCacheFn;
 pub use protected_processes::{ProcessProtection, ProtectedProcesses, TokenCheck, NETWORKING_SERVICES};
+pub use service_hosts::ServiceHosts;
+pub use traffic_monitor::{TrafficMonitor, TrafficMonitorOptions};
 
 use onl_core::models::ProcessTrafficInfo;
 

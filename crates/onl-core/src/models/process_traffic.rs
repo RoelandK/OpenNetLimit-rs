@@ -48,6 +48,14 @@ pub struct ProcessTrafficInfo {
     pub first_seen_at: DateTime<Utc>,
     #[serde(default = "utc_now")]
     pub last_activity_at: DateTime<Utc>,
+
+    /// `first_seen_at` by the tick count, when the monitor read it.
+    #[serde(skip)]
+    pub first_seen_at_tick_ms: Option<i64>,
+
+    /// When the oldest name behind its bytes was read, with the tick count it was read at.
+    #[serde(skip)]
+    pub named_since: Option<(DateTime<Utc>, Option<i64>)>,
 }
 
 impl Default for ProcessTrafficInfo {
@@ -72,6 +80,8 @@ impl Default for ProcessTrafficInfo {
             active_connection_count: 0,
             first_seen_at: Utc::now(),
             last_activity_at: Utc::now(),
+            first_seen_at_tick_ms: None,
+            named_since: None,
         }
     }
 }
@@ -83,5 +93,20 @@ impl ProcessTrafficInfo {
 
     pub fn add_bytes_sent(&mut self, count: i64) {
         self.total_bytes_sent = self.total_bytes_sent.saturating_add(count);
+    }
+
+    /// Notes bytes that came with a name read at `named_at` (and at `named_at_tick_ms` by the
+    /// tick count when known), keeping the oldest name.
+    pub fn named_by(&mut self, named_at: DateTime<Utc>, named_at_tick_ms: Option<i64>) {
+        let older = match self.named_since {
+            None => true,
+            Some((seen_utc, seen_tick)) => match (named_at_tick_ms, seen_tick) {
+                (Some(ms), Some(seen_ms)) => ms < seen_ms,
+                _ => named_at < seen_utc,
+            },
+        };
+        if older {
+            self.named_since = Some((named_at, named_at_tick_ms));
+        }
     }
 }
