@@ -219,6 +219,8 @@ pub struct OnlApp {
     pub active_only: bool,
     /// Column widths of the Applications table: resizable, saved per user (see `table_columns`).
     pub columns: crate::table_columns::ProcessColumns,
+    /// The notification-area icon (None when it couldn't be created).
+    pub tray: Option<crate::tray::Tray>,
     pub total_down: i64,
     pub total_up: i64,
     pub chart_down: VecDeque<f64>,
@@ -315,8 +317,10 @@ impl OnlApp {
         let update_available = if updates_enabled { checker.cached_newer(settings::current_version()) } else { None };
 
         let now = Instant::now();
+        let worker_handle = worker::spawn();
+        let tray = crate::tray::Tray::start(worker_handle.tx.clone());
         let mut app = Self {
-            worker: worker::spawn(),
+            worker: worker_handle,
             lang,
             theme,
             backend: BackendInfo::connecting(),
@@ -330,6 +334,7 @@ impl OnlApp {
             process_search: String::new(),
             active_only: false,
             columns: crate::table_columns::ProcessColumns::load(),
+            tray,
             total_down: 0,
             total_up: 0,
             chart_down: VecDeque::new(),
@@ -449,6 +454,38 @@ impl OnlApp {
 
     pub fn can_edit(&self) -> bool {
         self.edit_hint().is_none()
+    }
+
+    /// Pushes the current tray state (tooltip, menu labels, pause state) to the tray thread. The
+    /// tray thread itself handles minimizing to tray, restoring and the menu's pause/resume/exit
+    /// actions, so those keep working while egui isn't repainting a hidden window.
+    fn update_tray_state(&mut self) {
+        use crate::tray::{self, TrayMenuState};
+        use crate::worker::Mode;
+        let Some(tray) = &self.tray else {
+            return;
+        };
+        let lang = self.lang;
+        let connected = self.backend.mode == Mode::Service || self.backend.is_demo();
+        let status = self.last_status.as_ref();
+        let paused = status.is_some_and(|s| s.paused);
+        let running = status.map_or(true, |s| s.running);
+        let limits = tray::limits_in_force(&self.rows, &self.pc_card.limit);
+        let tip = tray::tooltip(lang, connected, paused, running, limits);
+        let can_control = self.can_control_engine();
+        let state = TrayMenuState {
+            tooltip: tip,
+            show_label: text(lang, "Tray_Show"),
+            pause_label: text(lang, "Tray_Pause"),
+            resume_label: text(lang, "Tray_Resume"),
+            stay_label: text(lang, "Tray_StayPaused"),
+            exit_label: text(lang, "Tray_Exit"),
+            can_pause: can_control,
+            can_stay: can_control && paused,
+            paused,
+            stay_checked: self.stay_paused,
+        };
+        tray.set_state(state);
     }
 
     pub fn can_control_engine(&self) -> bool {
@@ -938,6 +975,9 @@ impl eframe::App for OnlApp {
         for event in events {
             self.handle_event(event);
         }
+
+        // Tray icon: refresh its tooltip and menu labels from the latest poll.
+        self.update_tray_state();
 
         // 2. Timers: poll the service every second, re-check updates every six hours.
         let now = Instant::now();

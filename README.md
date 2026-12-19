@@ -58,7 +58,9 @@ dist\
   top/hourly/daily`, `pc-limit`, `connections`, `ask`, `alerts`, `groups`, `quotas`, `plugins`,
   `pause`/`resume`, `selftest`, `diagnose`, `api-key`.
 - **UI**: run `OpenNetLimit.UI.exe`; it talks to the service over the named pipe and falls back to
-  a built-in demo mode when the service isn't reachable. Real-time table with inline limits and
+  a built-in demo mode when the service isn't reachable. Minimizing hides the window to the
+  notification-area icon (Show / Pause for games / Resume / Stay paused / Exit); double-clicking
+  the icon brings the window back. Real-time table with inline limits and
   Block, whole-PC limit card, Ask prompts, rules editor, history charts + CSV export, pause for
   games, diagnostics, themes, three languages.
 - **REST API**: disabled unless `OPENNETLIMIT_API_URLS` / options enable it; see the original

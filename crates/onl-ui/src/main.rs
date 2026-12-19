@@ -20,6 +20,7 @@ mod rules_view;
 mod settings;
 mod sink;
 mod table_columns;
+mod tray;
 mod ui;
 mod win_ffi;
 mod window_fit;

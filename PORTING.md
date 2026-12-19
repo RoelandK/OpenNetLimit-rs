@@ -29,7 +29,7 @@ cargo build --release --workspace
 | `crates/onl-engine` | `OpenNetLimit.Engine` | Complete: `TokenBucket`, `FairShare`, `PcLimitScope`, `ProcessRateLimiter`, `RuleEngine`, `QuotaTracker`, `RuleReconciler`, `AskGate`, `AskRules`, `BandwidthAlertTracker`, `FlowTracker`, `TrafficMonitor` (+ held-process PID-reuse protection), `HeldProcess`, `ProcessToken`, `ProcessImage`, `ServiceHosts` (SCM), `NetworkWatcher`/`NlmNetworks` (COM), DNS resolver/cache/parser, `ConnectionLogger`, `PacketScheduler`, `SocketOwners`, `OsSocketTable`, WinDivert FFI + `WinDivertInterceptor`, `DriverPreflight`, `DriverUnloader`, `WindowsDriverService`, `TunnelAdapters`, `RouteHops`, `LookupPortTunnels`, `TransitionServers`, `WindowsVpnServers` |
 | `crates/onl-service` | `OpenNetLimit.Service` | Complete: `EngineHost` (`ServiceBackend`), Windows service host + console mode (`onl-service.exe`), state files (`rules.json`, `rules.removed.json`, `alerts.json`, `quotas.json`, `pc-limit.json`, `ask-mode.json`, `last-error.txt`, stay-paused marker), SQLite `traffic.db`, named-pipe server with admin checks, REST API router/server + API-key protection (DPAPI), plugins/webhooks, GeoIP (FreeIPAPI), VirusTotal, control-plane/lifecycle/pause-resume logic |
 | `crates/onl-cli` | `OpenNetLimit.CLI` (`onl.exe`) | Complete: full command set, Win32 named-pipe transport, API-key commands, `selftest`, `diagnose` (redacted zip), exit codes |
-| `crates/onl-ui` | `OpenNetLimit.UI` | Complete desktop app on eframe/egui 0.38 + egui_plot + rfd: real-time table with inline limits/Block/priority, connections, Ask mode, whole-PC limit card, rules editor + alerts, history charts + CSV export, settings (pause for games, diagnose, update toggle, language, theme), first-run wizard, demo fallback; 78 tests |
+| `crates/onl-ui` | `OpenNetLimit.UI` | Complete desktop app on eframe/egui 0.38 + egui_plot + rfd: real-time table with inline limits/Block/priority, connections, Ask mode, whole-PC limit card, rules editor + alerts, history charts + CSV export, settings (pause for games, diagnose, update toggle, language, theme), first-run wizard, demo fallback, notification-area icon with minimize-to-tray and Show / Pause / Resume / Stay paused / Exit menu and live tooltips; tests cover the pure view-model logic |
 
 Tests: **659 passing** (`cargo test --workspace`).
 
@@ -54,10 +54,10 @@ Tests: **659 passing** (`cargo test --workspace`).
   pure logic is unit-tested and the binaries build and start.
 - **REST HTTPS listener prefixes** are accepted by options but not served (needs HTTP.sys /
   `netsh http add sslcert` TLS termination); plain HTTP loopback and remote HTTP work.
-- **UI:** tray icon, balloon notifications and single-instance guard are not implemented (the
-  in-app status bar, notices and Ask panel cover the same information); diagnostics bundle is a
-  JSON file rather than a zip; update check shells out to PowerShell and is manual/6-hourly;
-  no interactive visual inspection was done here.
+- **UI:** tray balloon notifications and single-instance guard are not implemented (the tray
+  icon itself, minimize-to-tray, tooltips and the Show/Pause/Resume/Stay paused/Exit menu are);
+  diagnostics bundle is a JSON file rather than a zip; update check shells out to PowerShell and
+  is manual/6-hourly; the tray icon uses the generic Windows application icon.
 - **Service:** the C# `RunPipeServer` crash-restart backoff and the driver signature-expiry
   check are not ported (WinDivert preflight covers driver/signing failures); maintenance runs
   even if the interceptor fails to start (keeps stats/quotas/alerts alive); logging uses
