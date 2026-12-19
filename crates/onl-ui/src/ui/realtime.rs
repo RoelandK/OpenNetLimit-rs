@@ -1,0 +1,746 @@
+//! The Real-time tab: stat cards, live throughput chart, whole-PC limit card, Ask mode toggle and
+//! the application list with inline limits, priority, block and expandable connections.
+
+use crate::app::OnlApp;
+use crate::format;
+use crate::localization::text;
+use crate::process_view::{matches_process_filter, RowActionKind, SortColumn, SortDirection};
+use crate::rules_view::priority_name;
+use crate::ui::{self, cell, compact_button, eyebrow, section_title, subtitle};
+use crate::worker::Job;
+use eframe::egui::{self, Align, CornerRadius, Frame, Id, Layout, Margin, RichText, ScrollArea, Sense, Stroke, Ui};
+use egui_plot::{Line, Plot, PlotPoints};
+use onl_core::models::TrafficPriority;
+use onl_core::{format_bytes, format_rate};
+
+/// The preset limits in the row's right-click menu.
+pub const LIMIT_PRESETS: &[(&str, i64)] = &[
+    ("128 KB/s", 128 * 1024),
+    ("512 KB/s", 512 * 1024),
+    ("1 MB/s", 1024 * 1024),
+    ("5 MB/s", 5 * 1024 * 1024),
+];
+
+#[derive(Default)]
+struct RowAction {
+    kind: RowActionKind,
+    pid: u32,
+    name: String,
+    path: Option<String>,
+    services: Option<Vec<String>>,
+    down: i64,
+    up: i64,
+    priority: Option<TrafficPriority>,
+}
+
+struct Widths {
+    expand: f32,
+    name: f32,
+    pid: f32,
+    down: f32,
+    up: f32,
+    total_down: f32,
+    total_up: f32,
+    limit: f32,
+    priority: f32,
+    block: f32,
+}
+
+fn widths(total: f32) -> Widths {
+    let expand = 24.0;
+    let pid = 42.0;
+    let down = 72.0;
+    let up = 72.0;
+    let total_down = 78.0;
+    let total_up = 74.0;
+    let limit = 152.0;
+    let priority = 84.0;
+    let block = 66.0;
+    let fixed = expand + pid + down + up + total_down + total_up + limit + priority + block;
+    let name = (total - fixed).max(92.0);
+    Widths { expand, name, pid, down, up, total_down, total_up, limit, priority, block }
+}
+
+pub fn show(app: &mut OnlApp, ui: &mut Ui) {
+    let p = app.palette();
+    let lang = app.lang;
+
+    // ----- Stat cards -------------------------------------------------------------------
+    let avail_w = ui.available_width();
+    let gap = 8.0;
+    let card_w = ((avail_w - gap * 3.0) / 4.0).max(150.0) - 2.0;
+    let mut open_pc = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        // Download
+        ui.allocate_ui_with_layout(egui::vec2(card_w, 86.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_min_size(egui::vec2(card_w, 86.0));
+            ui::card(&p).show(ui, |ui| {
+                eyebrow(ui, &p, &text(lang, "Metric_Download"));
+                ui.label(RichText::new(format_rate(app.total_down)).size(21.0).strong().color(p.download));
+                subtitle(ui, &p, &text(lang, "Metric_LiveTotal"));
+            });
+        });
+        // Upload
+        ui.allocate_ui_with_layout(egui::vec2(card_w, 86.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_min_size(egui::vec2(card_w, 86.0));
+            ui::card(&p).show(ui, |ui| {
+                eyebrow(ui, &p, &text(lang, "Metric_Upload"));
+                ui.label(RichText::new(format_rate(app.total_up)).size(21.0).strong().color(p.upload));
+                subtitle(ui, &p, &text(lang, "Metric_LiveTotal"));
+            });
+        });
+        // Active applications
+        ui.allocate_ui_with_layout(egui::vec2(card_w, 86.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_min_size(egui::vec2(card_w, 86.0));
+            ui::card(&p).show(ui, |ui| {
+                eyebrow(ui, &p, &text(lang, "Metric_Applications"));
+                ui.label(RichText::new(app.active_apps.to_string()).size(21.0).strong().color(p.text));
+                ui.add(egui::Label::new(RichText::new(text(lang, "Metric_ApplicationsHint")).size(11.5).color(p.muted)).truncate());
+            });
+        });
+        // Whole-PC limit
+        ui.allocate_ui_with_layout(egui::vec2(card_w, 86.0), Layout::top_down(Align::Min), |ui| {
+            ui.set_min_size(egui::vec2(card_w, 86.0));
+            ui::card(&p).show(ui, |ui| {
+                eyebrow(ui, &p, &text(lang, "Metric_PcLimit"));
+                let display = crate::process_view::pc_limit_rates(lang, &app.pc_card.limit);
+                ui.add(egui::Label::new(RichText::new(&display).size(17.0).strong().color(p.text)).truncate())
+                    .on_hover_text(&display);
+                ui.horizontal(|ui| {
+                    let (hint, is_error) = match &app.pc_card.error {
+                        Some(err) => (err.clone(), true),
+                        None => (crate::process_view::pc_limit_scope(lang, &app.pc_card.limit), false),
+                    };
+                    let color = if is_error { p.danger } else { p.muted };
+                    let hint_w = (ui.available_width() - 68.0).max(40.0);
+                    ui.allocate_ui_with_layout(egui::vec2(hint_w, 22.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(&hint).size(11.0).color(color)).truncate())
+                            .on_hover_text(&hint);
+                    });
+                    let edit_hint = app.edit_hint();
+                    let button = ui.add_enabled(app.can_edit(), compact_button(text(lang, "PcLimit_Change")));
+                    let button = match edit_hint {
+                        Some(hint) => button.on_disabled_hover_text(hint),
+                        None => button,
+                    };
+                    if button.clicked() {
+                        open_pc = true;
+                    }
+                });
+            });
+        });
+    });
+    if open_pc {
+        app.open_pc_limit_dialog();
+    }
+    ui.add_space(6.0);
+
+    // ----- Live chart (steps aside on short windows, like WindowFit.ShowsChart) ---------
+    let remaining = ui.available_height();
+    if remaining > 470.0 {
+        let chart_h = (remaining * 0.32).clamp(124.0, 186.0);
+        draw_chart(app, ui, chart_h);
+        ui.add_space(6.0);
+    }
+
+    // ----- Applications card --------------------------------------------------------------
+    draw_apps_card(app, ui);
+}
+
+fn draw_chart(app: &OnlApp, ui: &mut Ui, height: f32) {
+    let p = app.palette();
+    let lang = app.lang;
+    ui::card(&p).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                section_title(ui, &p, &text(lang, "Chart_LiveTitle"));
+                subtitle(ui, &p, &text(lang, "Chart_LiveSubtitle"));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                eyebrow(ui, &p, &text(lang, "Chart_WindowLabel"));
+                ui.label(RichText::new(text(lang, "Chart_Upload")).size(11.0).color(p.muted));
+                ui.label(RichText::new("━").size(13.0).color(p.upload));
+                ui.add_space(6.0);
+                ui.label(RichText::new(text(lang, "Chart_Download")).size(11.0).color(p.muted));
+                ui.label(RichText::new("━").size(13.0).color(p.download));
+            });
+        });
+        let max_v = app
+            .chart_down
+            .iter()
+            .chain(app.chart_up.iter())
+            .copied()
+            .fold(0.0_f64, f64::max)
+            .max(1024.0);
+        let down_pts: Vec<[f64; 2]> = app.chart_down.iter().enumerate().map(|(i, v)| [i as f64, *v]).collect();
+        let up_pts: Vec<[f64; 2]> = app.chart_up.iter().enumerate().map(|(i, v)| [i as f64, *v]).collect();
+        let down_name = text(lang, "Chart_Download");
+        let up_name = text(lang, "Chart_Upload");
+        let plot_h = (height - 58.0).max(70.0);
+        Plot::new("live_traffic_plot")
+            .height(plot_h)
+            .allow_zoom(false)
+            .allow_drag(false)
+            .allow_scroll(false)
+            .allow_double_click_reset(false)
+            .show_background(false)
+            .show_axes([false, true])
+            .show_grid([false, true])
+            .include_x(0.0)
+            .include_x(59.0)
+            .include_y(0.0)
+            .include_y(max_v * 1.15)
+            .y_axis_formatter(|mark, _range| format::format_rate_axis(mark.value))
+            .show(ui, |plot_ui| {
+                if !up_pts.is_empty() {
+                    plot_ui.line(Line::new(up_name, PlotPoints::from(up_pts)).color(p.upload).width(2.0));
+                }
+                if !down_pts.is_empty() {
+                    plot_ui.line(Line::new(down_name, PlotPoints::from(down_pts)).color(p.download).width(2.0));
+                }
+            });
+    });
+}
+
+fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
+    let p = app.palette();
+    let lang = app.lang;
+    let edit_hint = app.edit_hint();
+    let can_edit = edit_hint.is_none();
+    let card_h = ui.available_height().max(180.0);
+    let mut actions: Vec<RowAction> = Vec::new();
+    let mut sort_click: Option<SortColumn> = None;
+    let mut toggle_expand: Option<u32> = None;
+    let mut ask_toggle: Option<bool> = None;
+    let mut open_ask_panel = false;
+    let mut inline_error = false;
+    let mut select_pid: Option<u32> = None;
+
+    Frame::new()
+        .fill(p.panel)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_min_height((card_h - 26.0).max(120.0));
+            ui.set_width(ui.available_width());
+
+            // Header: title/hint/message on the left, filter and Ask controls on the right.
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    section_title(ui, &p, &text(lang, "ProcessList_Title"));
+                    subtitle(ui, &p, &text(lang, "ProcessList_Hint"));
+                    if let Some((msg, is_error)) = &app.limit_message {
+                        let color = if *is_error { p.danger } else { p.muted };
+                        let text_msg = msg.resolve(lang);
+                        ui.add(egui::Label::new(RichText::new(text_msg).size(12.0).color(color)).wrap());
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    ui.vertical(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            // Ask mode toggle
+                            let mut ask_checked = app.ask.enabled;
+                            let ask_resp = ui.add_enabled(can_edit, egui::Checkbox::new(&mut ask_checked, text(lang, "Ask_ModeLabel")));
+                            let ask_resp = match &edit_hint {
+                                Some(hint) => ask_resp.on_disabled_hover_text(hint),
+                                None => ask_resp.on_hover_text(text(lang, "Ask_ModeHint")),
+                            };
+                            if ask_resp.changed() {
+                                ask_toggle = Some(ask_checked);
+                            }
+                            if !app.ask.pending.is_empty() {
+                                let label = app.ask_pending_text();
+                                let btn = ui.add(egui::Button::new(RichText::new(label).size(12.5).color(p.warning)).min_size(egui::vec2(0.0, 24.0)));
+                                if btn.clicked() {
+                                    open_ask_panel = true;
+                                }
+                            }
+                            ui.checkbox(&mut app.active_only, text(lang, "ProcessList_ActiveOnly"))
+                                .on_hover_text(text(lang, "ProcessList_ActiveOnlyHint"));
+                            let search_w = (ui.available_width() * 0.22).clamp(110.0, 170.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut app.process_search)
+                                    .hint_text(text(lang, "ProcessList_SearchPlaceholder"))
+                                    .desired_width(search_w),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            eyebrow(
+                                ui,
+                                &p,
+                                &crate::localization::format(lang, "StatusBar_ActiveRules", &[&app.active_rule_count.to_string()]),
+                            );
+                        });
+                    });
+                });
+            });
+            ui.add_space(4.0);
+            ui::hline(ui, &p);
+            ui.add_space(2.0);
+
+            let now = chrono::Utc::now();
+            let visible: Vec<usize> = app
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| matches_process_filter(r, &app.process_search, app.active_only, now))
+                .map(|(i, _)| i)
+                .collect();
+            let total_w = (ui.available_width() - 14.0).max(640.0);
+            let c = widths(total_w);
+
+            // Header row
+            Frame::new().fill(p.grid_header).inner_margin(Margin::symmetric(4, 3)).corner_radius(CornerRadius::same(4)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let sort_arrow = |col: SortColumn, app_col: SortColumn, app_dir: SortDirection| -> &'static str {
+                        if app_col == col {
+                            if app_dir == SortDirection::Ascending { " ▲" } else { " ▼" }
+                        } else {
+                            ""
+                        }
+                    };
+                    let mut header = |ui: &mut Ui, w: f32, label: String, col: Option<SortColumn>| {
+                        cell(ui, w, |ui| {
+                            let text_el = RichText::new(label).size(11.5).color(p.muted).strong();
+                            if let Some(col) = col {
+                                let resp = ui.add(egui::Label::new(text_el).sense(Sense::click()));
+                                if resp.clicked() {
+                                    sort_click = Some(col);
+                                }
+                            } else {
+                                ui.label(text_el);
+                            }
+                        });
+                    };
+                    header(ui, c.expand, String::new(), None);
+                    header(ui, c.name, format!("{}{}", text(lang, "Column_Process"), sort_arrow(SortColumn::Name, app.sort_column, app.sort_dir)), Some(SortColumn::Name));
+                    header(ui, c.pid, format!("{}{}", text(lang, "Column_PID"), sort_arrow(SortColumn::Pid, app.sort_column, app.sort_dir)), Some(SortColumn::Pid));
+                    header(ui, c.down, format!("{}{}", text(lang, "Column_DownloadPerSecond"), sort_arrow(SortColumn::Download, app.sort_column, app.sort_dir)), Some(SortColumn::Download));
+                    header(ui, c.up, format!("{}{}", text(lang, "Column_UploadPerSecond"), sort_arrow(SortColumn::Upload, app.sort_column, app.sort_dir)), Some(SortColumn::Upload));
+                    header(ui, c.total_down, format!("{}{}", text(lang, "Column_TotalDown"), sort_arrow(SortColumn::TotalDown, app.sort_column, app.sort_dir)), Some(SortColumn::TotalDown));
+                    header(ui, c.total_up, format!("{}{}", text(lang, "Column_TotalUp"), sort_arrow(SortColumn::TotalUp, app.sort_column, app.sort_dir)), Some(SortColumn::TotalUp));
+                    header(ui, c.limit, text(lang, "Column_LimitKbps"), None);
+                    header(ui, c.priority, text(lang, "Column_Priority"), None);
+                    header(ui, c.block, String::new(), None);
+                });
+            });
+
+            ui.add_space(2.0);
+            let list_h = ui.available_height().max(80.0);
+            ScrollArea::vertical().id_salt("process_list_scroll").auto_shrink([false, false]).max_height(list_h).show(ui, |ui| {
+                if visible.is_empty() {
+                    ui.add_space(24.0);
+                    ui.vertical_centered(|ui| {
+                        subtitle(ui, &p, &text(lang, "ProcessList_SearchPlaceholder"));
+                    });
+                }
+                for (vis_index, row_index) in visible.iter().enumerate() {
+                    let row = &mut app.rows[*row_index];
+                    let alt = vis_index % 2 == 1;
+                    let selected = app.selected_pid == Some(row.pid);
+                    let fill = if selected { p.selection } else if alt { p.grid_alt } else { p.grid_bg };
+                    Frame::new()
+                        .fill(fill)
+                        .inner_margin(Margin::symmetric(4, 2))
+                        .corner_radius(CornerRadius::same(4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                // Expand toggle
+                                cell(ui, c.expand, |ui| {
+                                    let glyph = if row.expanded { "▾" } else { "▸" };
+                                    let btn = ui.add(egui::Button::new(RichText::new(glyph).size(12.0).color(if row.expanded { p.accent } else { p.muted })).frame(false).small());
+                                    if btn.on_hover_text(text(lang, "Connections_Expand")).clicked() {
+                                        toggle_expand = Some(row.pid);
+                                    }
+                                });
+
+                                // Process name + indicators + right-click menu
+                                cell(ui, c.name, |ui| {
+                                    let name_text = row.display_name();
+                                    let mut resp = ui.add(
+                                        egui::Label::new(RichText::new(&name_text).size(12.5).color(p.text))
+                                            .sense(Sense::click())
+                                            .truncate(),
+                                    );
+                                    if let Some(path) = &row.process_path {
+                                        resp = resp.on_hover_text(path);
+                                    }
+                                    if resp.clicked() {
+                                        select_pid = Some(row.pid);
+                                    }
+                                    if row.is_protected {
+                                        let reason = row.protected_reason(lang).unwrap_or_default();
+                                        ui.label(RichText::new("●").size(10.0).color(p.disabled)).on_hover_text(reason);
+                                    }
+                                    if row.is_blocked {
+                                        ui.label(RichText::new("●").size(10.0).color(p.danger)).on_hover_text(text(lang, "Limit_Blocked"));
+                                    }
+                                    let name_clone = row.process_name.clone();
+                                    let path_clone = row.process_path.clone();
+                                    let services_clone = if row.services.is_empty() { None } else { Some(row.services.clone()) };
+                                    let pid = row.pid;
+                                    resp.context_menu(|ui| {
+                                        ui.set_min_width(200.0);
+                                        if ui.add_enabled(can_edit, egui::Button::new(text(lang, "Menu_SetBandwidthLimit"))).clicked() {
+                                            actions.push(RowAction { kind: RowActionKind::OpenLimit, pid, ..Default::default() });
+                                            ui.close();
+                                        }
+                                        ui.add_enabled_ui(can_edit, |ui| {
+                                            ui.menu_button(text(lang, "Menu_LimitTo"), |ui| {
+                                                for (label, bytes) in LIMIT_PRESETS {
+                                                    if ui.button(*label).clicked() {
+                                                        actions.push(RowAction {
+                                                            kind: RowActionKind::SetLimit,
+                                                            pid,
+                                                            name: name_clone.clone(),
+                                                            path: path_clone.clone(),
+                                                            services: None,
+                                                            down: *bytes,
+                                                            up: *bytes,
+                                                            priority: None,
+                                                        });
+                                                        ui.close();
+                                                    }
+                                                }
+                                            });
+                                        });
+                                        let block_label = if row.is_blocked { "Inline_Unblock" } else { "Inline_Block" };
+                                        if ui.add_enabled(can_edit, egui::Button::new(text(lang, block_label))).clicked() {
+                                            actions.push(RowAction {
+                                                kind: RowActionKind::ToggleBlock,
+                                                pid,
+                                                name: name_clone.clone(),
+                                                path: path_clone.clone(),
+                                                services: None,
+                                                down: 0,
+                                                up: 0,
+                                                priority: None,
+                                            });
+                                            ui.close();
+                                        }
+                                        if ui.add_enabled(can_edit, egui::Button::new(text(lang, "Menu_RemoveLimit"))).clicked() {
+                                            actions.push(RowAction {
+                                                kind: RowActionKind::RemoveAll,
+                                                pid,
+                                                name: name_clone.clone(),
+                                                path: path_clone.clone(),
+                                                services: services_clone.clone(),
+                                                down: 0,
+                                                up: 0,
+                                                priority: None,
+                                            });
+                                            ui.close();
+                                        }
+                                    });
+                                });
+
+                                // PID
+                                cell(ui, c.pid, |ui| {
+                                    ui.label(RichText::new(row.pid.to_string()).size(12.0).color(p.muted));
+                                });
+                                // Download / upload rates
+                                cell(ui, c.down, |ui| {
+                                    ui.label(RichText::new(format_rate(row.download_rate)).size(12.0).color(p.download));
+                                });
+                                cell(ui, c.up, |ui| {
+                                    ui.label(RichText::new(format_rate(row.upload_rate)).size(12.0).color(p.upload));
+                                });
+                                cell(ui, c.total_down, |ui| {
+                                    ui.label(RichText::new(format_bytes(row.total_down)).size(12.0).color(p.muted));
+                                });
+                                cell(ui, c.total_up, |ui| {
+                                    ui.label(RichText::new(format_bytes(row.total_up)).size(12.0).color(p.muted));
+                                });
+
+                                // Inline limit boxes
+                                cell(ui, c.limit, |ui| {
+                                    let can_inline = row.can_edit_inline(lang, edit_hint.as_deref());
+                                    let can_limit = can_inline && !row.is_blocked;
+                                    if can_limit {
+                                        let hint = row.limit_hint(lang, edit_hint.as_deref());
+                                        let down_id = Id::new(("inline_down", row.pid));
+                                        let up_id = Id::new(("inline_up", row.pid));
+                                        ui.label(RichText::new("↓").size(12.0).color(p.download));
+                                        let down_resp = ui.add(
+                                            egui::TextEdit::singleline(&mut row.down_limit_text)
+                                                .id(down_id)
+                                                .desired_width(44.0)
+                                                .font(egui::TextStyle::Small)
+                                                .horizontal_align(Align::RIGHT),
+                                        );
+                                        ui.label(RichText::new("↑").size(12.0).color(p.upload));
+                                        let up_resp = ui.add(
+                                            egui::TextEdit::singleline(&mut row.up_limit_text)
+                                                .id(up_id)
+                                                .desired_width(44.0)
+                                                .font(egui::TextStyle::Small)
+                                                .horizontal_align(Align::RIGHT),
+                                        );
+                                        let down_resp = down_resp.on_hover_text(&hint);
+                                        let _ = up_resp.on_hover_text(&hint);
+                                        if row.down_limit_text != format::kilobytes_text(row.down_limit)
+                                            || row.up_limit_text != format::kilobytes_text(row.up_limit)
+                                            || down_resp.has_focus()
+                                            || down_resp.changed()
+                                            || ui.memory(|m| m.has_focus(down_id) || m.has_focus(up_id))
+                                        {
+                                            // Only mark editing while a box really has focus, so a poll
+                                            // never rewrites a half-typed number.
+                                        }
+                                        let down_focus = ui.memory(|m| m.has_focus(down_id));
+                                        let up_focus = ui.memory(|m| m.has_focus(up_id));
+                                        if down_focus || up_focus {
+                                            row.is_editing_limit = true;
+                                        }
+                                        let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                        let commit = (enter && (down_focus || up_focus)) || (!down_focus && !up_focus && row.is_editing_limit);
+                                        if escape && (down_focus || up_focus) {
+                                            row.revert_limit_text();
+                                            row.is_editing_limit = false;
+                                            ui.memory_mut(|m| m.surrender_focus(down_id));
+                                            ui.memory_mut(|m| m.surrender_focus(up_id));
+                                        } else if commit {
+                                            row.is_editing_limit = false;
+                                            match (
+                                                format::try_bytes(&row.down_limit_text, format::BYTES_PER_KB, row.down_limit),
+                                                format::try_bytes(&row.up_limit_text, format::BYTES_PER_KB, row.up_limit),
+                                            ) {
+                                                (Some(down), Some(up)) => {
+                                                    if down == row.down_limit && up == row.up_limit {
+                                                        row.revert_limit_text();
+                                                    } else if down == 0 && up == 0 {
+                                                        actions.push(RowAction {
+                                                            kind: RowActionKind::ClearLimit,
+                                                            pid: row.pid,
+                                                            name: row.process_name.clone(),
+                                                            path: row.process_path.clone(),
+                                                            ..Default::default()
+                                                        });
+                                                    } else {
+                                                        actions.push(RowAction {
+                                                            kind: RowActionKind::SetLimit,
+                                                            pid: row.pid,
+                                                            name: row.process_name.clone(),
+                                                            path: row.process_path.clone(),
+                                                            services: None,
+                                                            down,
+                                                            up,
+                                                            priority: None,
+                                                        });
+                                                    }
+                                                }
+                                                _ => {
+                                                    row.revert_limit_text();
+                                                    inline_error = true;
+                                                }
+                                            }
+                                            if down_focus || up_focus {
+                                                ui.memory_mut(|m| m.surrender_focus(down_id));
+                                                ui.memory_mut(|m| m.surrender_focus(up_id));
+                                            }
+                                        }
+                                    } else {
+                                        let color = if row.is_blocked { p.danger } else { p.muted };
+                                        let text_limit = row.limit_text(lang);
+                                        let resp = ui.add(egui::Label::new(RichText::new(&text_limit).size(12.0).color(color)).truncate());
+                                        let hint = row.limit_hint(lang, edit_hint.as_deref());
+                                        resp.on_hover_text(hint);
+                                    }
+                                });
+
+                                // Priority
+                                cell(ui, c.priority, |ui| {
+                                    let can_limit = row.can_edit_inline(lang, edit_hint.as_deref()) && !row.is_blocked;
+                                    let hint = row.limit_hint(lang, edit_hint.as_deref());
+                                    ui.add_enabled_ui(can_limit, |ui| {
+                                        egui::ComboBox::from_id_salt(("priority", row.pid))
+                                            .selected_text(RichText::new(priority_name(lang, row.priority)).size(12.0))
+                                            .width(78.0)
+                                            .show_ui(ui, |ui| {
+                                                for option in [TrafficPriority::Low, TrafficPriority::Normal, TrafficPriority::High] {
+                                                    if ui.selectable_label(row.priority == option, priority_name(lang, option)).clicked() && row.priority != option {
+                                                        actions.push(RowAction {
+                                                            kind: RowActionKind::SetPriority,
+                                                            pid: row.pid,
+                                                            name: row.process_name.clone(),
+                                                            path: row.process_path.clone(),
+                                                            priority: Some(option),
+                                                            ..Default::default()
+                                                        });
+                                                    }
+                                                }
+                                            });
+                                    })
+                                    .response
+                                    .on_hover_text(hint);
+                                });
+
+                                // Block / Unblock
+                                cell(ui, c.block, |ui| {
+                                    let can_inline = row.can_edit_inline(lang, edit_hint.as_deref());
+                                    let label = row.block_button_text(lang);
+                                    let mut button = compact_button(label);
+                                    if row.is_blocked {
+                                        button = button.fill(p.control).stroke(Stroke::new(1.0, p.danger));
+                                    }
+                                    let resp = ui.add_enabled(can_inline, button).on_hover_text(row.block_hint(lang, edit_hint.as_deref()));
+                                    if resp.clicked() {
+                                        actions.push(RowAction {
+                                            kind: RowActionKind::ToggleBlock,
+                                            pid: row.pid,
+                                            name: row.process_name.clone(),
+                                            path: row.process_path.clone(),
+                                            ..Default::default()
+                                        });
+                                    }
+                                });
+                            });
+
+                            // Open connections under an expanded row.
+                            if row.expanded {
+                                Frame::new()
+                                    .fill(p.raised)
+                                    .stroke(Stroke::new(1.0, p.grid_line))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(30, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        if row.connections.is_empty() {
+                                            subtitle(ui, &p, &text(lang, "Connections_None"));
+                                        } else {
+                                            let conn_w = ui.available_width();
+                                            let proto_w = 44.0;
+                                            let rate_w = 78.0;
+                                            let total_w2 = 82.0;
+                                            let port_w = 46.0;
+                                            let remote_w = (conn_w - proto_w - rate_w * 2.0 - total_w2 * 2.0 - port_w).max(120.0);
+                                            for conn in &row.connections {
+                                                ui.horizontal(|ui| {
+                                                    cell(ui, proto_w, |ui| {
+                                                        ui.label(RichText::new(&conn.protocol).size(11.5).color(p.muted));
+                                                    });
+                                                    cell(ui, remote_w, |ui| {
+                                                        ui.add(egui::Label::new(RichText::new(&conn.remote).size(12.0).color(p.text)).truncate())
+                                                            .on_hover_text(&conn.remote_address);
+                                                    });
+                                                    cell(ui, rate_w, |ui| {
+                                                        ui.label(RichText::new(format_rate(conn.download_rate)).size(11.5).color(p.download));
+                                                    });
+                                                    cell(ui, rate_w, |ui| {
+                                                        ui.label(RichText::new(format_rate(conn.upload_rate)).size(11.5).color(p.upload));
+                                                    });
+                                                    cell(ui, total_w2, |ui| {
+                                                        ui.label(RichText::new(format_bytes(conn.bytes_received)).size(11.5).color(p.muted));
+                                                    });
+                                                    cell(ui, total_w2, |ui| {
+                                                        ui.label(RichText::new(format_bytes(conn.bytes_sent)).size(11.5).color(p.muted));
+                                                    });
+                                                    cell(ui, port_w, |ui| {
+                                                        ui.label(RichText::new(format!(":{}", conn.local_port)).size(11.5).color(p.muted));
+                                                    });
+                                                });
+                                            }
+                                        }
+                                    });
+                            }
+                        });
+                }
+            });
+        });
+
+    // ----- Apply deferred UI actions -------------------------------------------------------
+    if let Some(pid) = select_pid {
+        app.selected_pid = Some(pid);
+    }
+    if let Some(pid) = toggle_expand {
+        if let Some(row) = app.rows.iter_mut().find(|r| r.pid == pid) {
+            row.expanded = !row.expanded;
+            if !row.expanded {
+                row.connections.clear();
+                row.connections_read_at = None;
+            }
+        }
+    }
+    if let Some(col) = sort_click {
+        if app.sort_column == col {
+            app.sort_dir = app.sort_dir.toggled();
+        } else {
+            app.sort_column = col;
+            app.sort_dir = match col {
+                SortColumn::Name | SortColumn::Pid => SortDirection::Ascending,
+                _ => SortDirection::Descending,
+            };
+        }
+        let hold = app.rows.iter().any(|r| r.is_editing_limit);
+        crate::process_view::sort_rows(&mut app.rows, app.sort_column, app.sort_dir, hold);
+    }
+    if inline_error {
+        app.limit_message = Some((crate::rules_view::Msg::new("Inline_BadNumber", &[]), true));
+    }
+    if open_ask_panel && !app.ask.pending.is_empty() {
+        app.ask_panel_open = true;
+    }
+    if let Some(enabled) = ask_toggle {
+        app.send(Job::ToggleAskMode(enabled));
+    }
+    let lang = app.lang;
+    for action in actions {
+        match action.kind {
+            RowActionKind::None => {}
+            RowActionKind::OpenLimit => {
+                if let Some(row) = app.rows.iter().find(|r| r.pid == action.pid).cloned() {
+                    app.open_set_limit_for_row(&row);
+                }
+            }
+            RowActionKind::SetLimit => {
+                let services = action.services.clone();
+                app.send(Job::AppSetLimit {
+                    pid: action.pid,
+                    process_name: action.name,
+                    process_path: action.path,
+                    service_name: None,
+                    down: action.down,
+                    up: action.up,
+                });
+                let _ = services;
+            }
+            RowActionKind::ClearLimit => {
+                if let Some(row) = app.rows.iter_mut().find(|r| r.pid == action.pid) {
+                    row.is_editing_limit = false;
+                }
+                app.send(Job::AppClearLimit { pid: action.pid, process_name: action.name, process_path: action.path });
+            }
+            RowActionKind::ToggleBlock => {
+                let block = app.rows.iter().find(|r| r.pid == action.pid).map(|r| !r.is_blocked).unwrap_or(true);
+                if block {
+                    app.send(Job::AppBlock { pid: action.pid, process_name: action.name, process_path: action.path });
+                } else {
+                    app.send(Job::AppUnblock { pid: action.pid, process_name: action.name, process_path: action.path });
+                }
+            }
+            RowActionKind::SetPriority => {
+                if let Some(priority) = action.priority {
+                    app.send(Job::AppSetPriority {
+                        pid: action.pid,
+                        process_name: action.name,
+                        process_path: action.path,
+                        priority,
+                    });
+                }
+            }
+            RowActionKind::RemoveAll => {
+                app.send(Job::AppRemoveAll {
+                    pid: action.pid,
+                    process_name: action.name,
+                    process_path: action.path,
+                    services: action.services,
+                });
+            }
+        }
+    }
+    let _ = lang;
+}
+

@@ -13,3 +13,9 @@ onl-core = { path = "../onl-core" }
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
+uuid.workspace = true
+# Pure-Rust GUI stack that builds cleanly with the GNU toolchain (OpenGL via glow, no wgpu/DX12).
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard", "links"] }
+egui_plot = "0.39.0"
+# Native file dialogs for rule/history import and export (comdlg32 via windows-sys on Windows).
+rfd = "0.18"
