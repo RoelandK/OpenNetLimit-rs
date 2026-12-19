@@ -1,0 +1,567 @@
+//! REST API routing, authentication and response formatting, mirroring `API/RestApiRouter.cs`.
+
+use super::{
+    RestApiOptions, RestApiRequest, RestApiResponse,
+};
+use crate::backend::{
+    error_response, parse_ask_answer, parse_ask_mode_request, ServiceBackend,
+};
+use crate::storage::TrafficStatEntry;
+use crate::util::{
+    constant_time_eq, enrich_json_message, parse_query, percent_decode, query_bool, query_int,
+};
+use onl_core::ipc::RULE_NOT_FOUND;
+use onl_core::models::{BandwidthAlertRule, BandwidthRule, WholePcLimit, WholePcLimitChange};
+use onl_core::normalize_process_name;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::Arc;
+use uuid::Uuid;
+
+pub struct RestApiRouter {
+    backend: Arc<dyn ServiceBackend>,
+    options: RestApiOptions,
+}
+
+impl RestApiRouter {
+    pub fn new(backend: Arc<dyn ServiceBackend>, options: RestApiOptions) -> Self {
+        Self { backend, options }
+    }
+
+    pub fn options(&self) -> &RestApiOptions {
+        &self.options
+    }
+
+    pub fn backend(&self) -> &Arc<dyn ServiceBackend> {
+        &self.backend
+    }
+
+    /// Whether a request with this method can carry a body the API reads: only a change does.
+    pub fn carries_body(method: &str) -> bool {
+        matches!(method.to_ascii_uppercase().as_str(), "POST" | "PUT" | "PATCH" | "DELETE")
+    }
+
+    /// The refusal the request gets for its key, or `None` when it may go on.
+    pub fn authorize(&self, request: &RestApiRequest) -> Option<RestApiResponse> {
+        let method = request.method.to_ascii_uppercase();
+        let path = normalize_path(&request.path);
+        self.authorize_parts(request, &method, &path)
+    }
+
+    fn authorize_parts(
+        &self,
+        request: &RestApiRequest,
+        method: &str,
+        path: &str,
+    ) -> Option<RestApiResponse> {
+        if request.is_loopback && !requires_api_key(method, path) {
+            return None;
+        }
+        if !self.options.has_api_key() {
+            return Some(RestApiResponse::error(403, "api key not configured"));
+        }
+        if !self.has_valid_api_key(request.api_key.as_deref()) {
+            return Some(RestApiResponse::error(401, "api key required"));
+        }
+        None
+    }
+
+    fn has_valid_api_key(&self, supplied: Option<&str>) -> bool {
+        // Read once: onl api-key can change or clear it between two reads.
+        let key = self.options.api_key();
+        let Some(key) = key.filter(|k| !k.trim().is_empty()) else {
+            return false;
+        };
+        let Some(supplied) = supplied else {
+            return false;
+        };
+        let supplied = supplied.trim();
+        if supplied.is_empty() {
+            return false;
+        }
+        constant_time_eq(key.as_bytes(), supplied.as_bytes())
+    }
+
+    /// Handles one REST request, delegating all stateful work to the backend.
+    pub fn handle(&self, request: RestApiRequest) -> RestApiResponse {
+        let method = request.method.to_ascii_uppercase();
+        let path = normalize_path(&request.path);
+        if let Some(refusal) = self.authorize_parts(&request, &method, &path) {
+            return refusal;
+        }
+
+        if path == "/health" && method == "GET" {
+            return RestApiResponse::json_value(200, serde_json::json!({ "ok": true }));
+        }
+        if !path.starts_with("/api/v1/") {
+            return RestApiResponse::error(404, "not found");
+        }
+
+        let query = parse_query(&request.query_string);
+
+        // A service that didn't load its saved state would keep a change only until it stops.
+        if method != "GET" {
+            if let Some(refused) = self.backend.changes_refused() {
+                if path.starts_with("/api/v1/rules")
+                    || path.starts_with("/api/v1/alerts/rules")
+                    || path == "/api/v1/pc-limit"
+                {
+                    return RestApiResponse::error(503, refused);
+                }
+            }
+        }
+
+        match (method.as_str(), path.as_str()) {
+            ("GET", "/api/v1/status") => {
+                return RestApiResponse::json(200, &self.backend.diagnostics());
+            }
+            ("GET", "/api/v1/snapshot") => {
+                return RestApiResponse::json(200, &self.backend.snapshot());
+            }
+            ("GET", "/api/v1/processes") => {
+                return RestApiResponse::json(200, &self.backend.processes());
+            }
+            ("GET", "/api/v1/rules") => {
+                return RestApiResponse::json(200, &self.backend.rules());
+            }
+            ("POST", "/api/v1/rules") => return self.add_rule(&request.body),
+            ("POST", "/api/v1/rules/import") => {
+                return self.import_rules(&request.body, query_bool(&query, "replace"));
+            }
+            ("GET", "/api/v1/stats/hourly") => return self.get_hourly_stats(&query),
+            ("GET", "/api/v1/stats/daily") => return self.get_daily_stats(&query),
+            ("GET", "/api/v1/stats/top") => return self.get_top_processes(&query),
+            ("GET", "/api/v1/quotas") => {
+                return RestApiResponse::json(200, &self.backend.quotas());
+            }
+            ("GET", "/api/v1/connections") => {
+                return RestApiResponse::json(200, &self.backend.connection_log());
+            }
+            ("GET", "/api/v1/connections/open") => return self.get_open_connections(&query),
+            ("GET", "/api/v1/ask") => {
+                return RestApiResponse::json(200, &self.backend.ask_status());
+            }
+            ("PUT", "/api/v1/ask") => return self.set_ask_mode(&request.body),
+            ("POST", "/api/v1/ask/answer") => return self.answer_ask(&request.body),
+            ("GET", "/api/v1/verification") => return self.verify_process(&query),
+            ("GET", "/api/v1/verification/cache") => {
+                return RestApiResponse::json(200, &self.backend.verification_cache());
+            }
+            ("GET", "/api/v1/geoip") => return self.resolve_geoip(&query),
+            ("GET", "/api/v1/geoip/cache") => {
+                return RestApiResponse::json(200, &self.backend.geoip_cache());
+            }
+            ("GET", "/api/v1/alerts/rules") => {
+                return RestApiResponse::json(200, &self.backend.alert_rules());
+            }
+            ("POST", "/api/v1/alerts/rules") => return self.add_alert_rule(&request.body),
+            ("GET", "/api/v1/alerts/events") => {
+                let limit = query_int(&query, "limit", 100, 1, 500) as usize;
+                return RestApiResponse::json(200, &self.backend.alert_events(limit));
+            }
+            ("GET", "/api/v1/groups") => {
+                return RestApiResponse::json(200, &self.backend.group_names());
+            }
+            ("GET", "/api/v1/plugins") => {
+                return RestApiResponse::json(200, &self.backend.plugins());
+            }
+            ("POST", "/api/v1/plugins/reload") => {
+                return RestApiResponse::json(200, &self.backend.reload_plugins());
+            }
+            ("POST", "/api/v1/engine/pause") => {
+                return match self.backend.pause(query_bool(&query, "stay")) {
+                    Ok(diag) => RestApiResponse::json(200, &diag),
+                    Err(e) => error_response(e),
+                };
+            }
+            ("GET", "/api/v1/pc-limit") => {
+                return RestApiResponse::json(200, &self.backend.pc_limit());
+            }
+            ("PUT", "/api/v1/pc-limit") => return self.set_pc_limit(&request.body),
+            ("PATCH", "/api/v1/pc-limit") => return self.patch_pc_limit(&request.body),
+            ("DELETE", "/api/v1/pc-limit") => {
+                return self.apply_pc_limit_change(WholePcLimitChange {
+                    download_bytes_per_second: Some(0),
+                    upload_bytes_per_second: Some(0),
+                    include_lan: None,
+                });
+            }
+            ("POST", "/api/v1/engine/resume") => {
+                return match self.backend.resume() {
+                    Ok(diag) => RestApiResponse::json(200, &diag),
+                    Err(e) => error_response(e),
+                };
+            }
+            _ => {}
+        }
+
+        if path.starts_with("/api/v1/groups/") && method == "GET" {
+            return self.handle_group_by_name(&path);
+        }
+        if path.starts_with("/api/v1/alerts/rules/") {
+            return self.handle_alert_rule_by_id(&method, &path, &request.body);
+        }
+        self.handle_rule_by_id(&method, &path, &request.body)
+    }
+
+    fn add_rule(&self, body: &str) -> RestApiResponse {
+        let rule = match parse_rule_body(body) {
+            Ok(rule) => rule,
+            Err(response) => return response,
+        };
+        match self.backend.add_rule(rule) {
+            Ok(added) => RestApiResponse::json_value(201, serde_json::json!({ "ok": true, "id": added.id })),
+            Err(e) => error_response(e),
+        }
+    }
+
+    fn import_rules(&self, body: &str, replace: bool) -> RestApiResponse {
+        match self.backend.import_rules(body, replace) {
+            Ok(()) => RestApiResponse::json_value(200, serde_json::json!({ "ok": true, "replace": replace })),
+            Err(e) => error_response(e),
+        }
+    }
+
+    fn get_open_connections(&self, query: &HashMap<String, String>) -> RestApiResponse {
+        let mut process_id = None;
+        if let Some(raw) = query.get("pid") {
+            match raw.trim().parse::<u32>() {
+                Ok(id) => process_id = Some(id),
+                Err(_) => return RestApiResponse::error(400, "pid must be a process ID"),
+            }
+        }
+        RestApiResponse::json(200, &self.backend.open_connections(process_id))
+    }
+
+    fn set_ask_mode(&self, body: &str) -> RestApiResponse {
+        let enabled = match parse_ask_mode_request(body) {
+            Ok(Some(enabled)) => enabled,
+            Ok(None) => {
+                return RestApiResponse::error(
+                    400,
+                    "say whether Ask mode is on: {\"enabled\": true} or {\"enabled\": false}",
+                )
+            }
+            Err(message) => return RestApiResponse::error(400, message),
+        };
+        match self.backend.set_ask_mode(enabled) {
+            Ok(status) => RestApiResponse::json(200, &status),
+            Err(e) => error_response(e),
+        }
+    }
+
+    fn answer_ask(&self, body: &str) -> RestApiResponse {
+        let answer = match parse_ask_answer(body) {
+            Ok(Some(answer)) if !answer.id.is_nil() => answer,
+            Ok(_) => return RestApiResponse::error(400, "say which prompt this answers (id)"),
+            Err(message) => return RestApiResponse::error(400, message),
+        };
+        match self.backend.answer_ask(answer) {
+            Ok(status) => RestApiResponse::json(200, &status),
+            Err(e) => error_response(e),
+        }
+    }
+
+    fn set_pc_limit(&self, body: &str) -> RestApiResponse {
+        let limit = match WholePcLimit::parse(body) {
+            Ok(limit) => limit,
+            Err(problem) => return RestApiResponse::error(400, problem),
+        };
+        if let Some(problem) = limit.problem() {
+            return RestApiResponse::error(400, problem);
+        }
+        match self.backend.set_pc_limit(limit) {
+            Ok(limit) => RestApiResponse::json(200, &limit),
+            Err(e) => error_response(e),
+        }
+    }
+
+    fn patch_pc_limit(&self, body: &str) -> RestApiResponse {
+        match WholePcLimitChange::parse(body) {
+            Ok(change) => self.apply_pc_limit_change(change),
+            Err(problem) => RestApiResponse::error(400, problem),
+        }
+    }
+
+    fn apply_pc_limit_change(&self, change: WholePcLimitChange) -> RestApiResponse {
+        match self.backend.change_pc_limit(change) {
+            Ok(limit) => RestApiResponse::json(200, &limit),
+            Err(e) => error_response(e),
+        }
+    }
+
+    fn add_alert_rule(&self, body: &str) -> RestApiResponse {
+        let rule = match parse_alert_rule_body(body) {
+            Ok(rule) => rule,
+            Err(response) => return response,
+        };
+        let id = rule.id;
+        match self.backend.add_alert_rule(rule) {
+            Ok(()) => RestApiResponse::json_value(201, serde_json::json!({ "ok": true, "id": id })),
+            Err(e) => error_response(e),
+        }
+    }
+
+    fn handle_group_by_name(&self, path: &str) -> RestApiResponse {
+        const PREFIX: &str = "/api/v1/groups/";
+        let name = percent_decode(path[PREFIX.len()..].trim_matches('/'));
+        if name.is_empty() {
+            return RestApiResponse::error(400, "group name required");
+        }
+        RestApiResponse::json(200, &self.backend.rules_by_group(&name))
+    }
+
+    fn handle_rule_by_id(&self, method: &str, path: &str, body: &str) -> RestApiResponse {
+        const PREFIX: &str = "/api/v1/rules/";
+        if !path.starts_with(PREFIX) {
+            return RestApiResponse::error(404, "not found");
+        }
+        let raw_id = &path[PREFIX.len()..];
+        let id = match Uuid::parse_str(raw_id) {
+            Ok(id) => id,
+            Err(_) => return RestApiResponse::error(400, "invalid rule id"),
+        };
+        match method {
+            "GET" => match self.backend.rule(id) {
+                Some(rule) => RestApiResponse::json(200, &rule),
+                None => RestApiResponse::error(404, RULE_NOT_FOUND),
+            },
+            "PUT" => {
+                let mut rule = match parse_rule_body(body) {
+                    Ok(rule) => rule,
+                    Err(response) => return response,
+                };
+                rule.id = id;
+                match self.backend.update_rule(rule) {
+                    Ok(true) => RestApiResponse::json_value(200, serde_json::json!({ "ok": true, "id": id })),
+                    Ok(false) => RestApiResponse::error(404, RULE_NOT_FOUND),
+                    Err(e) => error_response(e),
+                }
+            }
+            "DELETE" => {
+                self.backend.remove_rule(id);
+                RestApiResponse::json_value(200, serde_json::json!({ "ok": true }))
+            }
+            _ => RestApiResponse::error(405, "method not allowed"),
+        }
+    }
+
+    fn handle_alert_rule_by_id(&self, method: &str, path: &str, body: &str) -> RestApiResponse {
+        const PREFIX: &str = "/api/v1/alerts/rules/";
+        if !path.starts_with(PREFIX) {
+            return RestApiResponse::error(404, "not found");
+        }
+        let raw_id = &path[PREFIX.len()..];
+        let id = match Uuid::parse_str(raw_id) {
+            Ok(id) => id,
+            Err(_) => return RestApiResponse::error(400, "invalid alert rule id"),
+        };
+        match method {
+            "GET" => match self.backend.alert_rule(id) {
+                Some(rule) => RestApiResponse::json(200, &rule),
+                None => RestApiResponse::error(404, "alert rule not found"),
+            },
+            "PUT" => {
+                let mut rule = match parse_alert_rule_body(body) {
+                    Ok(rule) => rule,
+                    Err(response) => return response,
+                };
+                rule.id = id;
+                match self.backend.update_alert_rule(rule) {
+                    Ok(()) => RestApiResponse::json_value(200, serde_json::json!({ "ok": true, "id": id })),
+                    Err(e) => error_response(e),
+                }
+            }
+            "DELETE" => {
+                self.backend.remove_alert_rule(id);
+                RestApiResponse::json_value(200, serde_json::json!({ "ok": true }))
+            }
+            _ => RestApiResponse::error(405, "method not allowed"),
+        }
+    }
+
+    fn get_hourly_stats(&self, query: &HashMap<String, String>) -> RestApiResponse {
+        let hours = query_int(query, "hours", 24, 1, 24 * 365);
+        let process_name = normalized_process_name(query);
+        match self.backend.stats_hourly(process_name.as_deref(), hours) {
+            Ok(entries) => stats_response(entries, query),
+            Err(e) => error_response(e),
+        }
+    }
+
+    fn get_daily_stats(&self, query: &HashMap<String, String>) -> RestApiResponse {
+        let days = query_int(query, "days", 30, 1, 3650);
+        let process_name = normalized_process_name(query);
+        match self.backend.stats_daily(process_name.as_deref(), days) {
+            Ok(entries) => stats_response(entries, query),
+            Err(e) => error_response(e),
+        }
+    }
+
+    fn get_top_processes(&self, query: &HashMap<String, String>) -> RestApiResponse {
+        let days = query_int(query, "days", 7, 1, 3650);
+        let limit = query_int(query, "limit", 20, 1, 200);
+        match self.backend.stats_top(days, limit) {
+            Ok(entries) => RestApiResponse::json(200, &entries),
+            Err(e) => error_response(e),
+        }
+    }
+
+    fn verify_process(&self, query: &HashMap<String, String>) -> RestApiResponse {
+        let Some(path) = query.get("path").filter(|p| !p.trim().is_empty()) else {
+            return RestApiResponse::error(400, "path query parameter is required");
+        };
+        match self.backend.verify_process(path) {
+            Ok(info) => RestApiResponse::json(200, &info),
+            Err(e) => error_response(e),
+        }
+    }
+
+    fn resolve_geoip(&self, query: &HashMap<String, String>) -> RestApiResponse {
+        let Some(raw) = query.get("ip") else {
+            return RestApiResponse::error(400, "valid ip query parameter is required");
+        };
+        let Ok(ip) = raw.trim().parse::<IpAddr>() else {
+            return RestApiResponse::error(400, "valid ip query parameter is required");
+        };
+        match self.backend.geoip(ip) {
+            Ok(info) => RestApiResponse::json(200, &info),
+            Err(e) => error_response(e),
+        }
+    }
+
+    /// Formats stats as CSV, matching `RestApiRouter.FormatStatsCsv`.
+    pub fn format_stats_csv(entries: &[TrafficStatEntry]) -> String {
+        let mut out = String::from("process_name,period,bytes_received,bytes_sent\r\n");
+        for entry in entries {
+            out.push_str(&Self::escape_csv(&entry.process_name));
+            out.push(',');
+            out.push_str(&Self::escape_csv(&entry.period));
+            out.push(',');
+            out.push_str(&entry.bytes_received.to_string());
+            out.push(',');
+            out.push_str(&entry.bytes_sent.to_string());
+            out.push_str("\r\n");
+        }
+        out
+    }
+
+    /// Escapes one CSV field and neutralizes leading spreadsheet formula characters.
+    pub fn escape_csv(value: &str) -> String {
+        let mut text = value.to_string();
+        if let Some(first) = text.chars().next() {
+            if matches!(first, '=' | '+' | '-' | '@' | '\t' | '\r') {
+                text.insert(0, '\'');
+            }
+        }
+        if text.contains([',', '"', '\r', '\n']) {
+            format!("\"{}\"", text.replace('"', "\"\""))
+        } else {
+            text
+        }
+    }
+}
+
+fn stats_response(entries: Vec<TrafficStatEntry>, query: &HashMap<String, String>) -> RestApiResponse {
+    let wants_csv = query
+        .get("format")
+        .is_some_and(|f| f.eq_ignore_ascii_case("csv"));
+    if wants_csv {
+        RestApiResponse::new(
+            200,
+            RestApiResponse::CSV_CONTENT_TYPE,
+            RestApiRouter::format_stats_csv(&entries),
+        )
+    } else {
+        RestApiResponse::json(200, &entries)
+    }
+}
+
+fn normalized_process_name(query: &HashMap<String, String>) -> Option<String> {
+    let raw = query.get("processname")?;
+    let normalized = normalize_process_name(Some(raw))?;
+    if normalized.trim().is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+/// Reads a JSON object body as `T`. A null body is the caller's `null_message`; any other
+/// non-object (array, string, number, bare boolean) is an invalid JSON body, as the original's
+/// serializer rejects it without trying to read it as a struct.
+fn parse_object_body<T: serde::de::DeserializeOwned>(
+    body: &str,
+    null_message: &str,
+) -> Result<T, RestApiResponse> {
+    let value: serde_json::Value = match serde_json::from_str(body) {
+        Ok(value) => value,
+        Err(e) => {
+            return Err(RestApiResponse::error(
+                400,
+                format!("invalid JSON: {}", enrich_json_message(&e.to_string())),
+            ));
+        }
+    };
+    if value.is_null() {
+        return Err(RestApiResponse::error(400, null_message));
+    }
+    if !value.is_object() {
+        return Err(RestApiResponse::error(
+            400,
+            format!("invalid JSON: expected a JSON object, found {}", json_kind(&value)),
+        ));
+    }
+    match serde_json::from_value::<T>(value) {
+        Ok(parsed) => Ok(parsed),
+        Err(e) => Err(RestApiResponse::error(
+            400,
+            format!("invalid JSON: {}", enrich_json_message(&e.to_string())),
+        )),
+    }
+}
+
+fn json_kind(value: &serde_json::Value) -> &'static str {
+    match value {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "a boolean",
+        serde_json::Value::Number(_) => "a number",
+        serde_json::Value::String(_) => "a string",
+        serde_json::Value::Array(_) => "an array",
+        serde_json::Value::Object(_) => "an object",
+    }
+}
+
+fn parse_rule_body(body: &str) -> Result<BandwidthRule, RestApiResponse> {
+    parse_object_body(body, "invalid rule")
+}
+
+fn parse_alert_rule_body(body: &str) -> Result<BandwidthAlertRule, RestApiResponse> {
+    parse_object_body(body, "invalid alert rule")
+}
+
+fn is_mutation(method: &str) -> bool {
+    matches!(method, "POST" | "PUT" | "PATCH" | "DELETE")
+}
+
+fn requires_api_key(method: &str, path: &str) -> bool {
+    is_mutation(method)
+        || path.eq_ignore_ascii_case("/api/v1/verification")
+        || path.eq_ignore_ascii_case("/api/v1/verification/cache")
+        || path.eq_ignore_ascii_case("/api/v1/geoip")
+        || path.eq_ignore_ascii_case("/api/v1/geoip/cache")
+}
+
+/// Trims, drops a query string, lowercases and removes trailing slashes.
+pub fn normalize_path(path: &str) -> String {
+    if path.trim().is_empty() {
+        return "/".to_string();
+    }
+    let before_query = path.split('?').next().unwrap_or(path);
+    let trimmed = before_query.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/".to_string()
+    } else {
+        trimmed.to_lowercase()
+    }
+}

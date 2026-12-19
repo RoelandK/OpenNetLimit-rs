@@ -1,1 +1,47 @@
-//! OpenNetLimit Windows service: engine host, storage, IPC and REST API.
+//! OpenNetLimit Windows service foundation: data paths, state files, SQLite traffic history,
+//! named-pipe IPC server, REST API (router, loopback server, API key protection), declarative
+//! webhook plugins, GeoIP/VirusTotal lookups and control-plane state.
+//!
+//! The engine host (`EngineWorker`, `Program`, `PeriodicMaintenanceRunner`) and the concrete
+//! [`backend::ServiceBackend`] implementation wiring the packet engine to these pieces belong
+//! to the next wave; everything here is usable and tested against [`backend::InMemoryBackend`].
+
+pub mod api;
+pub mod backend;
+pub mod control;
+pub mod engine_host;
+pub mod geo;
+pub mod http_client;
+pub mod ipc;
+pub mod paths;
+pub mod plugins;
+pub mod security;
+pub mod storage;
+pub mod sys_admin;
+pub mod util;
+pub mod windows_service;
+
+pub use api::{
+    ApiKeyError, ApiKeySettings, ApiKeyStore, BodyReadError, MemoryKeyStore, ProtectedKeyStore,
+    RestApiOptions, RestApiRequest, RestApiResponse, RestApiRouter, RestApiServer,
+    RestApiServerHandle, RestClientLimits, ServerStartError, DEFAULT_API_URL,
+};
+pub use backend::{
+    BackendError, BackendErrorKind, InMemoryBackend, ServiceBackend,
+};
+pub use control::{ControlPlaneState, EnginePauseState};
+pub use geo::{FreeIpApiGeoIpResolver, GeoIpOptions, IGeoIpResolver};
+pub use http_client::{
+    AddressPolicyFn, HttpError, HttpRequest, HttpResponse, HttpTransport, ResolverFn,
+    SimpleHttpClient,
+};
+pub use ipc::{
+    PipeClientIsElevatedFn, PipeError, PipeHandle, PipeIdentifyClientFn, PipeServer,
+    PipeServerHandle,
+};
+pub use plugins::{PluginManager, PluginOptions};
+pub use security::{IProcessVerifier, VirusTotalOptions, VirusTotalVerifier};
+pub use storage::{
+    ProcessTotalEntry, StateFileStore, TrackedFileKind, TrackedFileState, TrafficStatEntry,
+    TrafficStatsDb, TrafficStatsError,
+};

@@ -1,0 +1,1509 @@
+//! The service's engine host: wires the packet engine to the service's storage, IPC and REST
+//! front ends and implements [`ServiceBackend`]. This is the Rust counterpart of the C#
+//! `EngineWorker` + `PeriodicMaintenanceRunner` + `EngineLifecycleController` (I/O half).
+
+use crate::api::{
+    ApiKeyError, ApiKeySettings, RestApiOptions, RestApiRouter, RestApiServer, RestApiServerHandle,
+};
+use crate::backend::{BackendError, ServiceBackend};
+use crate::control::{ControlPlaneState, EnginePauseState};
+use crate::geo::{FreeIpApiGeoIpResolver, GeoIpOptions, IGeoIpResolver};
+use crate::ipc::{PipeServer, PipeServerHandle};
+use crate::plugins::{PluginManager, PluginOptions};
+use crate::security::{IProcessVerifier, VirusTotalOptions, VirusTotalVerifier};
+use crate::storage::{
+    ProcessTotalEntry, StateFileStore, TrafficStatEntry, TrafficStatsDb,
+};
+use crate::sys_admin;
+use onl_core::ipc::DiagnosticInfo;
+use onl_core::models::{
+    AskAnswer, AskChoice, AskStatus, BandwidthAlertEvent, BandwidthAlertRule, BandwidthRule, GeoIpInfo,
+    NetworkState, OpenConnection, ProcessTrafficInfo, ProcessVerificationInfo,
+    TrafficSnapshot, WholePcLimit, WholePcLimitChange,
+};
+use onl_engine::interception::cancel_token::CancelToken;
+use onl_engine::interception::windivert_interceptor::{StartError, WinDivertInterceptor};
+use onl_engine::interception::FlowTracker;
+use onl_engine::monitoring::{
+    process_token, ConnectionLogEntry, NetworkWatcher, ServiceHosts,
+    ServiceHostsSource, TrafficMonitor, TrafficUsageSource,
+};
+use onl_engine::rate_limiting::ProcessRateLimiter;
+use onl_engine::rules::{
+    periods_started_since, AskGate, AskRules, BandwidthAlertTracker, QuotaState, QuotaTracker,
+    RuleEngine, RuleReconciler,
+};
+use parking_lot::{Mutex, RwLock};
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Weak};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+const ADMIN_REQUIRED_MESSAGE: &str =
+    "The service isn't running as administrator, so it didn't load your rules and can't save changes to them.";
+const STATS_INTERVAL: Duration = Duration::from_secs(10);
+const ALERT_INTERVAL: Duration = Duration::from_secs(5);
+const FLOW_PURGE_INTERVAL: Duration = Duration::from_secs(300);
+const QUOTA_RESET_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+const SCHEDULE_TICK_INTERVAL: Duration = Duration::from_millis(250);
+const SERVICE_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+const STATS_KEEP_DAYS: i32 = 90;
+const STATS_PURGE_INITIAL_DELAY: Duration = Duration::from_secs(3600);
+const STATS_PURGE_INTERVAL: Duration = Duration::from_secs(86_400);
+const STAY_PAUSED_RETRY_EVERY_MS: i64 = 30_000;
+
+pub struct EngineHost {
+    // Engine components
+    pub rule_engine: Arc<RuleEngine>,
+    rate_limiter: ProcessRateLimiter,
+    flows: Arc<FlowTracker>,
+    service_hosts: Arc<ServiceHosts>,
+    traffic_monitor: Arc<TrafficMonitor>,
+    ask_gate: Arc<AskGate>,
+    quota_tracker: Arc<QuotaTracker>,
+    alert_tracker: Arc<BandwidthAlertTracker>,
+    reconciler: Arc<RuleReconciler>,
+    network: Arc<NetworkWatcher>,
+    interceptor: WinDivertInterceptor,
+    // Service components
+    control_plane: Arc<ControlPlaneState>,
+    state_store: Arc<StateFileStore>,
+    stats: Mutex<Option<Arc<TrafficStatsDb>>>,
+    plugin_manager: Arc<PluginManager>,
+    verifier: Arc<VirusTotalVerifier>,
+    geoip: Arc<FreeIpApiGeoIpResolver>,
+    api_keys: Arc<ApiKeySettings>,
+    rest_options: RestApiOptions,
+    data_dir: PathBuf,
+    // Lifecycle state
+    started_at: chrono::DateTime<chrono::Utc>,
+    state_loaded: AtomicBool,
+    prerequisites_met: bool,
+    paused: AtomicBool,
+    stay_paused: AtomicBool,
+    engine_started: AtomicBool,
+    changing_driver: AtomicBool,
+    engine_error: Mutex<Option<String>>,
+    driver_loaded_reason: Mutex<Option<String>>,
+    pc_limit: RwLock<WholePcLimit>,
+    ask_answer_lock: Mutex<()>,
+    /// Serializes pause/resume and the other driver transitions, like the C# engine gate.
+    engine_gate: Mutex<()>,
+    /// Tick count (monotonic ms) of the last attempt to clear a stay-paused marker a resume
+    /// couldn't remove; -1 before the first try.
+    last_stay_paused_retry_ms: AtomicI64,
+    /// Tests can point the pipe server at a pipe of their own instead of `OpenNetLimit`.
+    pipe_name: Mutex<Option<String>>,
+    stop: AtomicBool,
+    maintenance: Mutex<Option<JoinHandle<()>>>,
+    pipe_handle: Mutex<Option<PipeServerHandle>>,
+    rest_handle: Mutex<Option<RestApiServerHandle>>,
+    last_quota_reset_day: Mutex<chrono::NaiveDate>,
+}
+
+impl EngineHost {
+    /// The service host: checks for administrator rights itself, as the original does.
+    pub fn new(data_dir: PathBuf) -> Arc<Self> {
+        Self::with_admin(data_dir, sys_admin::is_running_as_admin())
+    }
+
+    /// Constructs the host with an explicit administrator check and REST options (tests).
+    pub fn with_admin(data_dir: PathBuf, is_admin: bool) -> Arc<Self> {
+        Self::with_admin_and_options(data_dir, is_admin, RestApiOptions::from_environment())
+    }
+
+    /// Constructs the host with explicit administrator check and REST options. Both
+    /// `ApiKeySettings` and the REST router/server share the given options, so API key changes
+    /// take effect on requests immediately.
+    pub fn with_admin_and_options(
+        data_dir: PathBuf,
+        is_admin: bool,
+        rest_options: RestApiOptions,
+    ) -> Arc<Self> {
+        let rule_engine = Arc::new(RuleEngine::new());
+        let rate_limiter = ProcessRateLimiter::new();
+        let flows = Arc::new(FlowTracker::new());
+        let service_hosts = Arc::new(ServiceHosts::new());
+        let network = NetworkWatcher::new();
+        let traffic_monitor = TrafficMonitor::for_service(
+            rate_limiter.clone(),
+            Some(service_hosts.clone() as Arc<dyn ServiceHostsSource>),
+            Some(flows.clone()),
+            Some(rule_engine.clone()),
+        );
+        let exe_folder = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let ask_gate = AskGate::for_service(&flows, &exe_folder);
+        let quota_tracker = Arc::new(QuotaTracker::new(
+            rule_engine.clone(),
+            traffic_monitor.clone() as Arc<dyn TrafficUsageSource>,
+        ));
+        let alert_tracker = Arc::new(BandwidthAlertTracker::new(
+            traffic_monitor.clone() as Arc<dyn TrafficUsageSource>,
+        ));
+        let reconciler = RuleReconciler::new(
+            rule_engine.clone(),
+            rate_limiter.clone(),
+            flows.clone(),
+            Some(quota_tracker.clone()),
+            Some(service_hosts.clone() as Arc<dyn ServiceHostsSource>),
+            Some(Arc::new(process_token::check_cached)),
+        );
+        let geoip = Arc::new(FreeIpApiGeoIpResolver::new(GeoIpOptions::from_env()));
+        let geoip_for_lookup = geoip.clone();
+        let country_lookup = Arc::new(move |ip: IpAddr| {
+            geoip_for_lookup
+                .get_cached(ip)
+                .and_then(|info| info.country_code)
+        });
+        let interceptor = WinDivertInterceptor::for_service(
+            flows.clone(),
+            rate_limiter.clone(),
+            rule_engine.clone(),
+            traffic_monitor.clone(),
+            service_hosts.clone() as Arc<dyn ServiceHostsSource>,
+            Some(ask_gate.clone()),
+            Some(country_lookup),
+        );
+        let api_keys = Arc::new(ApiKeySettings::new(rest_options.clone()));
+        let control_plane = Arc::new(ControlPlaneState::new());
+        control_plane.set_api_keys(api_keys.clone());
+        let state_store = Arc::new(StateFileStore::new(&data_dir, control_plane.clone()));
+        let plugin_manager = Arc::new(PluginManager::new(PluginOptions::from_env()));
+        let verifier = Arc::new(VirusTotalVerifier::new(VirusTotalOptions::from_env()));
+        let today = chrono::Local::now().date_naive();
+
+        let host = Arc::new(Self {
+            rule_engine,
+            rate_limiter,
+            flows,
+            service_hosts,
+            traffic_monitor,
+            ask_gate,
+            quota_tracker,
+            alert_tracker,
+            reconciler,
+            network,
+            interceptor,
+            control_plane,
+            state_store,
+            stats: Mutex::new(None),
+            plugin_manager,
+            verifier,
+            geoip,
+            api_keys,
+            rest_options,
+            data_dir,
+            started_at: chrono::Utc::now(),
+            state_loaded: AtomicBool::new(false),
+            prerequisites_met: is_admin,
+            paused: AtomicBool::new(false),
+            stay_paused: AtomicBool::new(false),
+            engine_started: AtomicBool::new(false),
+            changing_driver: AtomicBool::new(false),
+            engine_error: Mutex::new(None),
+            driver_loaded_reason: Mutex::new(None),
+            pc_limit: RwLock::new(WholePcLimit::OFF),
+            ask_answer_lock: Mutex::new(()),
+            engine_gate: Mutex::new(()),
+            last_stay_paused_retry_ms: AtomicI64::new(-1),
+            pipe_name: Mutex::new(None),
+            stop: AtomicBool::new(false),
+            maintenance: Mutex::new(None),
+            pipe_handle: Mutex::new(None),
+            rest_handle: Mutex::new(None),
+            last_quota_reset_day: Mutex::new(today),
+        });
+        host.install_callbacks();
+        host.install_control_plane_callbacks();
+        host
+    }
+
+    /// Registers the same control-plane callbacks C# `EngineWorker.StartAsync` installs, so
+    /// anything holding `ControlPlaneState` sees live diagnostics, limits and Ask/connection
+    /// state. The closures keep a weak reference to avoid a cycle through `control_plane`.
+    fn install_control_plane_callbacks(self: &Arc<Self>) {
+        self.control_plane.set_quota_tracker(self.quota_tracker.clone());
+        {
+            let weak = Arc::downgrade(self);
+            self.control_plane.set_diagnostic_provider(Arc::new(move || {
+                weak.upgrade()
+                    .map(|host| host.diagnostics())
+                    .unwrap_or_else(DiagnosticInfo::new)
+            }));
+        }
+        {
+            let weak = Arc::downgrade(self);
+            self.control_plane.set_connection_log_provider(Arc::new(move || {
+                weak.upgrade()
+                    .map(|host| host.interceptor.get_recent_connection_log(100))
+                    .unwrap_or_default()
+            }));
+        }
+        {
+            let weak = Arc::downgrade(self);
+            self.control_plane.set_pause_handler(Arc::new(move |stay_paused| {
+                match weak.upgrade() {
+                    Some(host) => host.pause_engine(stay_paused),
+                    None => Err(BackendError::unavailable("engine control unavailable")),
+                }
+            }));
+        }
+        {
+            let weak = Arc::downgrade(self);
+            self.control_plane.set_resume_handler(Arc::new(move || match weak.upgrade() {
+                Some(host) => host.resume_engine(),
+                None => Err(BackendError::unavailable("engine control unavailable")),
+            }));
+        }
+        {
+            let weak = Arc::downgrade(self);
+            self.control_plane.set_pc_limit_provider(Arc::new(move || {
+                weak.upgrade()
+                    .map(|host| host.pc_limit())
+                    .unwrap_or(WholePcLimit::OFF)
+            }));
+        }
+        {
+            let weak = Arc::downgrade(self);
+            self.control_plane.set_pc_limit_handler(Arc::new(move |limit| {
+                match weak.upgrade() {
+                    Some(host) => host.set_pc_limit(limit),
+                    None => Err(BackendError::unavailable("engine control unavailable")),
+                }
+            }));
+        }
+        {
+            let weak = Arc::downgrade(self);
+            self.control_plane
+                .set_pc_limit_change_handler(Arc::new(move |change| match weak.upgrade() {
+                    Some(host) => host.change_pc_limit(change),
+                    None => Err(BackendError::unavailable("engine control unavailable")),
+                }));
+        }
+        {
+            let weak = Arc::downgrade(self);
+            self.control_plane
+                .set_open_connections_provider(Arc::new(move |process_id| {
+                    weak.upgrade()
+                        .map(|host| host.open_connections(process_id))
+                        .unwrap_or_default()
+                }));
+        }
+        {
+            let weak = Arc::downgrade(self);
+            self.control_plane.set_ask_status_provider(Arc::new(move || {
+                weak.upgrade()
+                    .map(|host| host.ask_status())
+                    .unwrap_or_default()
+            }));
+        }
+        {
+            let weak = Arc::downgrade(self);
+            self.control_plane.set_ask_mode_handler(Arc::new(move |enabled| {
+                match weak.upgrade() {
+                    Some(host) => host.set_ask_mode(enabled),
+                    None => Err(BackendError::unavailable("engine control unavailable")),
+                }
+            }));
+        }
+        {
+            let weak = Arc::downgrade(self);
+            self.control_plane
+                .set_ask_answer_handler(Arc::new(move |answer| match weak.upgrade() {
+                    Some(host) => host.answer_ask(answer),
+                    None => Err(BackendError::unavailable("engine control unavailable")),
+                }));
+        }
+    }
+
+    fn install_callbacks(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        self.rule_engine.subscribe_rules_changed(Arc::new(move || {
+            if let Some(host) = weak.upgrade() {
+                host.on_rules_changed();
+            }
+        }));
+        let weak = Arc::downgrade(self);
+        self.alert_tracker.on_rules_changed(Arc::new(move || {
+            if let Some(host) = weak.upgrade() {
+                host.save_alerts(false);
+            }
+        }));
+        let weak = Arc::downgrade(self);
+        self.quota_tracker.on_quota_warning(Arc::new(move |name, state| {
+            if let Some(host) = weak.upgrade() {
+                eprintln!("Quota warning for {name}: {}% used", state.percent_used());
+                host.dispatch_plugin_event("quota.warning", Some(state));
+            }
+        }));
+        let weak = Arc::downgrade(self);
+        self.quota_tracker.on_quota_exceeded(Arc::new(move |name, state| {
+            if let Some(host) = weak.upgrade() {
+                eprintln!("Quota exceeded for {name}: {}/{} bytes", state.used_bytes, state.limit_bytes);
+                host.dispatch_plugin_event("quota.exceeded", Some(state));
+            }
+        }));
+        let weak = Arc::downgrade(self);
+        self.alert_tracker.on_alert(Arc::new(move |alert: &BandwidthAlertEvent| {
+            if let Some(host) = weak.upgrade() {
+                eprintln!("Bandwidth alert: {}", alert.message);
+                host.dispatch_plugin_event("alert.triggered", Some(alert));
+            }
+        }));
+        let weak = Arc::downgrade(self);
+        self.service_hosts.subscribe_changed(Arc::new(move || {
+            if let Some(host) = weak.upgrade() {
+                host.reconciler.reconcile_after_rule_change();
+                host.save_quotas(true);
+            }
+        }));
+        let weak = Arc::downgrade(self);
+        self.network.subscribe_changed(Arc::new(move || {
+            if let Some(host) = weak.upgrade() {
+                host.on_network_changed();
+            }
+        }));
+    }
+
+    fn dispatch_plugin_event<T: serde::Serialize>(&self, event_type: &str, payload: Option<&T>) {
+        if !self.plugin_manager.options().enabled {
+            return;
+        }
+        let value = payload.and_then(|p| serde_json::to_value(p).ok());
+        let manager = self.plugin_manager.clone();
+        let event_type = event_type.to_string();
+        std::thread::spawn(move || manager.dispatch(&event_type, value.as_ref()));
+    }
+
+    fn on_rules_changed(&self) {
+        self.reconciler.reconcile_after_rule_change();
+        self.save_quotas(false);
+        self.save_rules(false);
+    }
+
+    fn on_network_changed(&self) {
+        let network = self.network.current();
+        eprintln!(
+            "The network changed: {} connected, metered {}",
+            network.as_ref().map_or(0, |n| n.network_names.len()),
+            network.as_ref().is_some_and(|n| n.metered)
+        );
+        self.rule_engine.set_network(network);
+        self.reconciler.reconcile_after_rule_change();
+        self.save_quotas(true);
+    }
+
+    /// The data directory this host stores its state files in.
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.data_dir
+    }
+
+    /// Uses a pipe of this test's own instead of `\\.\pipe\OpenNetLimit`, so tests never meet
+    /// an installed service. Must be set before [`start`](Self::start); has no effect on the
+    /// engine itself.
+    pub fn with_pipe_name(&self, pipe_name: impl Into<String>) {
+        *self.pipe_name.lock() = Some(pipe_name.into());
+    }
+
+    pub fn save_rules(&self, at_stop: bool) {
+        let rule_engine = self.rule_engine.clone();
+        self.state_store.save_rules("rules", at_stop, |path| {
+            rule_engine.save_rules(path).map_err(|e| e.0)
+        });
+    }
+
+    pub fn save_alerts(&self, at_stop: bool) {
+        let alert_tracker = self.alert_tracker.clone();
+        self.state_store
+            .save_alerts("alert rules", at_stop, |path| alert_tracker.save_rules(path));
+    }
+
+    pub fn save_quotas(&self, only_when_due: bool) {
+        self.state_store.save_quotas(
+            Some(self.quota_tracker.as_ref()),
+            self.state_loaded.load(Ordering::SeqCst),
+            only_when_due,
+        );
+    }
+
+    /// Loads saved rules, alerts, quotas, whole-PC limit and Ask mode, then reconciles.
+    pub fn load_state(&self) {
+        // First, so saved quotas are in before anything can run the first quota update.
+        self.state_store.load_quotas(Some(&self.quota_tracker));
+        self.state_store.load_rules(&self.rule_engine);
+        self.state_store.load_alerts(&self.alert_tracker);
+        let limit = self.state_store.load_pc_limit();
+        self.rate_limiter.set_pc_limit(Some(limit));
+        *self.pc_limit.write() = limit;
+        self.rule_engine.set_network(self.network.current());
+        self.state_store.load_ask_mode(Some(&self.ask_gate));
+        let plugins = self.plugin_manager.reload();
+        eprintln!("Loaded {} plugins", plugins.len());
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.quota_tracker.update())).is_err() {
+            self.state_store
+                .record_last_error("quota-start", "Failed to start quota counts");
+        }
+        self.reconciler.reconcile();
+        self.state_loaded.store(true, Ordering::SeqCst);
+    }
+
+    /// Initializes the engine (state, driver, maintenance) and starts the pipe and REST front ends.
+    pub fn start(self: &Arc<Self>) {
+        eprintln!("OpenNetLimit engine starting");
+        self.initialize_engine();
+        self.start_frontends();
+    }
+
+    /// The engine half of [`start`](Self::start): admin check, state load, driver start and
+    /// maintenance. Kept separate so tests can exercise it without opening the real pipe/REST.
+    fn initialize_engine(self: &Arc<Self>) {
+        if self.prerequisites_met {
+            self.state_store.clear_last_error(None);
+            self.state_store.ensure_data_directory();
+            self.load_state();
+            self.start_driver_at_boot();
+            self.start_maintenance();
+        } else {
+            self.mark_prerequisite_failure();
+        }
+    }
+
+    fn mark_prerequisite_failure(&self) {
+        let message = onl_engine::interception::WinDivertOpenException::describe_error(5).to_string();
+        *self.engine_error.lock() = Some(message);
+        self.control_plane.refuse_changes(ADMIN_REQUIRED_MESSAGE);
+        self.state_store.record_last_error("engine", "Service not running as administrator");
+        eprintln!("Prerequisite validation failed; the packet engine will not start");
+    }
+
+    fn start_driver_at_boot(&self) {
+        let _gate = self.engine_gate.lock();
+        if self.state_store.stay_paused_marker_exists() {
+            *self.driver_loaded_reason.lock() = Some(EnginePauseState::UNLOADING_REASON.to_string());
+            self.changing_driver.store(true, Ordering::SeqCst);
+            self.paused.store(true, Ordering::SeqCst);
+            self.stay_paused.store(true, Ordering::SeqCst);
+            eprintln!("The packet engine stays paused, as asked before the restart");
+            let reason = match self.interceptor.driver_unloader().unload(&CancelToken::new()) {
+                Ok(reason) => reason,
+                Err(_) => Some(EnginePauseState::UNLOADING_REASON.to_string()),
+            };
+            *self.driver_loaded_reason.lock() = reason;
+            self.changing_driver.store(false, Ordering::SeqCst);
+            return;
+        }
+        match self.interceptor.start() {
+            Ok(()) => {
+                self.engine_started.store(true, Ordering::SeqCst);
+                eprintln!("Packet engine started");
+            }
+            Err(error) => {
+                let message = describe_start_failure(&error);
+                eprintln!("The packet engine couldn't start: {message}");
+                *self.engine_error.lock() = Some(message.clone());
+                self.state_store
+                    .record_last_error("engine", &format!("Failed to start the packet engine: {message}"));
+            }
+        }
+    }
+
+    fn start_frontends(self: &Arc<Self>) {
+        let backend: Arc<dyn ServiceBackend> = self.clone();
+        // The control pipe stays up even when the engine can't start.
+        let mut pipe = PipeServer::new(backend.clone());
+        if let Some(name) = self.pipe_name.lock().clone() {
+            pipe = pipe.with_pipe_name(name);
+        }
+        let pipe = Arc::new(pipe);
+        match pipe.start() {
+            Ok(handle) => {
+                *self.pipe_handle.lock() = Some(handle);
+                eprintln!("IPC pipe server started");
+            }
+            Err(error) => eprintln!("The IPC pipe server couldn't start: {error}"),
+        }
+        if self.rest_options.enabled() {
+            let router = Arc::new(RestApiRouter::new(backend, self.rest_options.clone()));
+            let server = Arc::new(RestApiServer::new(router, self.rest_options.clone()));
+            match server.start() {
+                Ok(handle) => {
+                    for address in handle.addresses() {
+                        eprintln!("REST API listening on http://{address}/");
+                    }
+                    *self.rest_handle.lock() = Some(handle);
+                }
+                Err(error) => {
+                    eprintln!("The REST API server couldn't start: {error}");
+                    self.state_store
+                        .record_last_error("api", &format!("The REST API server couldn't start: {error}"));
+                }
+            }
+        }
+    }
+
+    fn start_maintenance(self: &Arc<Self>) {
+        let mut guard = self.maintenance.lock();
+        if guard.is_some() {
+            return;
+        }
+        let stats = match TrafficStatsDb::new(self.state_store.stats_db_path()) {
+            Ok(db) => {
+                let db = Arc::new(db);
+                self.control_plane.set_stats_provider(db.clone());
+                *self.stats.lock() = Some(db.clone());
+                Some(db)
+            }
+            Err(error) => {
+                eprintln!("Failed to initialize stats database; statistics will be unavailable: {error}");
+                None
+            }
+        };
+        let weak: Weak<EngineHost> = Arc::downgrade(self);
+        let handle = std::thread::Builder::new()
+            .name("OpenNetLimit.Maintenance".to_string())
+            .spawn(move || maintenance_loop(weak, stats))
+            .ok();
+        *guard = handle;
+    }
+
+    fn record_stats(&self) {
+        let stats = self.stats.lock().clone();
+        if let Some(db) = stats {
+            let usage = self.traffic_monitor.take_usage();
+            if let Err(error) = db.record_usage(&usage) {
+                eprintln!("Recording traffic statistics failed: {error}");
+            }
+        }
+    }
+
+    fn flush_and_dispose_stats(&self) {
+        self.record_stats();
+        let stats = self.stats.lock().take();
+        if let Some(db) = stats {
+            db.dispose();
+        }
+    }
+
+    /// Stops maintenance and the interceptor, saves state, flushes history and closes the front ends.
+    pub fn shutdown(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let handle = self.maintenance.lock().take();
+        if let Some(handle) = handle {
+            if handle.thread().id() != std::thread::current().id() {
+                let _ = handle.join();
+            }
+        }
+        {
+            let _gate = self.engine_gate.lock();
+            self.interceptor.stop();
+            if self.state_loaded.load(Ordering::SeqCst) {
+                self.save_rules(true);
+                self.save_alerts(true);
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.quota_tracker.update()))
+                    .is_err()
+                {
+                    eprintln!("The last quota update before stopping failed");
+                }
+                self.save_quotas(false);
+            }
+            self.flush_and_dispose_stats();
+        }
+        if let Some(handle) = self.pipe_handle.lock().take() {
+            handle.stop();
+        }
+        if let Some(handle) = self.rest_handle.lock().take() {
+            handle.stop();
+        }
+        self.network.dispose();
+        self.service_hosts.set_fast_refresh(false);
+        self.traffic_monitor.dispose();
+        let _ = self.data_dir();
+    }
+
+    pub fn pause_engine(&self, stay_paused: bool) -> Result<DiagnosticInfo, BackendError> {
+        if !self.prerequisites_met {
+            return Ok(self.diagnostics());
+        }
+        let _gate = self.engine_gate.lock();
+        if self.stop.load(Ordering::SeqCst) {
+            return Ok(self.diagnostics());
+        }
+        *self.driver_loaded_reason.lock() = Some(EnginePauseState::UNLOADING_REASON.to_string());
+        self.changing_driver.store(true, Ordering::SeqCst);
+        self.paused.store(true, Ordering::SeqCst);
+        *self.engine_error.lock() = None;
+        self.interceptor.stop();
+        let stay = self.state_store.set_stay_paused_marker(stay_paused);
+        self.stay_paused.store(stay, Ordering::SeqCst);
+        eprintln!("Packet engine paused");
+        let reason = match self.interceptor.driver_unloader().unload(&CancelToken::new()) {
+            Ok(reason) => reason,
+            Err(_) => Some(EnginePauseState::UNLOADING_REASON.to_string()),
+        };
+        *self.driver_loaded_reason.lock() = reason;
+        self.changing_driver.store(false, Ordering::SeqCst);
+        Ok(self.diagnostics())
+    }
+
+    pub fn resume_engine(&self) -> Result<DiagnosticInfo, BackendError> {
+        if !self.prerequisites_met {
+            return Ok(self.diagnostics());
+        }
+        let _gate = self.engine_gate.lock();
+        if self.stop.load(Ordering::SeqCst) || (!self.paused.load(Ordering::SeqCst) && self.interceptor.is_running()) {
+            return Ok(self.diagnostics());
+        }
+        let was_paused = self.paused.load(Ordering::SeqCst);
+        let unloader = self.interceptor.driver_unloader();
+        if was_paused && unloader.is_stop_pending() {
+            let why = unloader.why_loaded();
+            if why.stop_pending {
+                if let Some(reason) = why.reason {
+                    let refusal = format!("It can't resume until the driver finishes unloading. {reason}");
+                    *self.engine_error.lock() = Some(refusal);
+                    *self.driver_loaded_reason.lock() = Some(reason);
+                    return Ok(self.diagnostics());
+                }
+            }
+        }
+        let driver_was_unloaded = was_paused && unloader.is_unloaded();
+        if was_paused {
+            *self.engine_error.lock() = None;
+        } else if self.engine_error.lock().is_none() && self.engine_started.load(Ordering::SeqCst) {
+            *self.engine_error.lock() = Some(EnginePauseState::STOPPED_AFTER_ERRORS.to_string());
+        }
+        *self.driver_loaded_reason.lock() = Some(EnginePauseState::LOADING_REASON.to_string());
+        self.changing_driver.store(true, Ordering::SeqCst);
+        self.interceptor.stop();
+        match self.interceptor.start() {
+            Ok(()) => {
+                *self.engine_error.lock() = None;
+                self.paused.store(false, Ordering::SeqCst);
+                *self.driver_loaded_reason.lock() = None;
+                let stay = self.state_store.set_stay_paused_marker(false);
+                self.stay_paused.store(stay, Ordering::SeqCst);
+                self.engine_started.store(true, Ordering::SeqCst);
+                self.state_store.clear_last_error(Some("engine"));
+                eprintln!("Packet engine resumed");
+            }
+            Err(error) => {
+                let message = describe_start_failure(&error);
+                eprintln!("Resuming the packet engine failed: {message}");
+                *self.engine_error.lock() = Some(message);
+                if driver_was_unloaded {
+                    let reason = match unloader.unload(&CancelToken::new()) {
+                        Ok(reason) => reason,
+                        Err(_) => None,
+                    };
+                    *self.driver_loaded_reason.lock() = reason;
+                } else {
+                    *self.driver_loaded_reason.lock() = unloader.why_loaded().reason;
+                }
+            }
+        }
+        self.changing_driver.store(false, Ordering::SeqCst);
+        Ok(self.diagnostics())
+    }
+
+    fn set_pc_limit_inner(&self, update: impl FnOnce(WholePcLimit) -> WholePcLimit) -> Result<WholePcLimit, BackendError> {
+        let result = self.state_store.update_pc_limit(
+            || *self.pc_limit.read(),
+            update,
+            |limit| {
+                self.rate_limiter.set_pc_limit(Some(limit));
+                *self.pc_limit.write() = limit;
+            },
+        );
+        result.map_err(BackendError::invalid)
+    }
+
+    /// Removes a stay-paused marker a resume couldn't, at most once per 30 seconds and never
+    /// while a pause/resume holds the engine gate (mirrors `RetryClearingStayPaused`).
+    fn retry_clearing_stay_paused(&self) {
+        let now = onl_engine::clock::monotonic_ms();
+        let last = self.last_stay_paused_retry_ms.load(Ordering::SeqCst);
+        if last >= 0 && now - last < STAY_PAUSED_RETRY_EVERY_MS {
+            return;
+        }
+        let Some(_gate) = self.engine_gate.try_lock() else {
+            return;
+        };
+        if self.stay_paused.load(Ordering::SeqCst)
+            && !self.paused.load(Ordering::SeqCst)
+            && !self.stop.load(Ordering::SeqCst)
+        {
+            self.last_stay_paused_retry_ms.store(now, Ordering::SeqCst);
+            let stay = self.state_store.set_stay_paused_marker(false);
+            self.stay_paused.store(stay, Ordering::SeqCst);
+        }
+    }
+
+    /// Exposed for tests and diagnostics: whether the engine host considers itself admin.
+    pub fn prerequisites_met(&self) -> bool {
+        self.prerequisites_met
+    }
+
+    /// Exposed for tests: the interceptor (not started unless `start` was called).
+    pub fn interceptor(&self) -> &WinDivertInterceptor {
+        &self.interceptor
+    }
+}
+
+fn describe_start_failure(error: &StartError) -> String {
+    match error {
+        StartError::Open(open) => format!("{} (Windows error {})", open.reason(), open.native_error_code),
+        StartError::Preflight(message) => message.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn maintenance_loop(weak: Weak<EngineHost>, stats: Option<Arc<TrafficStatsDb>>) {
+    let start = Instant::now();
+    let mut last_quota = Instant::now();
+    let mut last_schedule = Instant::now();
+    let mut last_reset_check = Instant::now();
+    let mut last_alert = Instant::now();
+    let mut last_stats = Instant::now();
+    let mut last_purge = Instant::now();
+    let mut last_service_refresh = Instant::now();
+    let mut last_stats_purge: Option<Instant> = None;
+    loop {
+        let Some(host) = weak.upgrade() else { return };
+        if host.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let now = Instant::now();
+        if now.duration_since(last_quota) >= Duration::from_millis(250) {
+            last_quota = now;
+            if host.quota_tracker.update_if_due() {
+                host.reconciler.reconcile_if_changed();
+                host.save_quotas(true);
+            }
+        }
+        if now.duration_since(last_schedule) >= SCHEDULE_TICK_INTERVAL {
+            last_schedule = now;
+            if host.reconciler.reconcile_if_changed() {
+                eprintln!("Rules reapplied: a schedule or quota changed which rules are in force");
+            }
+        }
+        if now.duration_since(last_reset_check) >= QUOTA_RESET_CHECK_INTERVAL {
+            last_reset_check = now;
+            let today = chrono::Local::now().date_naive();
+            let mut last_day = host.last_quota_reset_day.lock();
+            if today > *last_day {
+                for period in periods_started_since(*last_day, today) {
+                    host.quota_tracker.reset_period(period);
+                    eprintln!("{period:?} quota period reset");
+                }
+                host.reconciler.reconcile();
+                host.save_quotas(false);
+                *last_day = today;
+            }
+        }
+        if now.duration_since(last_alert) >= ALERT_INTERVAL {
+            last_alert = now;
+            host.alert_tracker.update();
+        }
+        if now.duration_since(last_stats) >= STATS_INTERVAL {
+            last_stats = now;
+            host.record_stats();
+        }
+        if now.duration_since(last_purge) >= FLOW_PURGE_INTERVAL {
+            last_purge = now;
+            host.flows.purge_stale(chrono::Duration::minutes(5));
+        }
+        if now.duration_since(last_service_refresh) >= SERVICE_REFRESH_INTERVAL {
+            last_service_refresh = now;
+            host.service_hosts.refresh();
+        }
+        // Old traffic history is purged one hour after start and every 24 hours after that.
+        let purge_due = match last_stats_purge {
+            None => start.elapsed() >= STATS_PURGE_INITIAL_DELAY,
+            Some(last) => now.duration_since(last) >= STATS_PURGE_INTERVAL,
+        };
+        if purge_due {
+            last_stats_purge = Some(now);
+            if let Some(db) = &stats {
+                if let Err(error) = db.purge_older_than(STATS_KEEP_DAYS) {
+                    eprintln!("Purging old traffic statistics failed: {error}");
+                }
+            }
+        }
+        drop(host);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+impl ServiceBackend for EngineHost {
+    fn diagnostics(&self) -> DiagnosticInfo {
+        let running = self.interceptor.is_running();
+        let changing = self.changing_driver.load(Ordering::SeqCst);
+        let paused = self.paused.load(Ordering::SeqCst);
+        let mut driver_reason = self.driver_loaded_reason.lock().clone();
+        if paused && !changing && driver_reason.as_deref() == Some(EnginePauseState::UNLOADING_REASON) {
+            let why = self.interceptor.driver_unloader().why_loaded();
+            if why.reason.is_some() || !why.stop_pending {
+                driver_reason = why.reason;
+                *self.driver_loaded_reason.lock() = driver_reason.clone();
+            }
+        }
+        let mut engine_error = self.engine_error.lock().clone();
+        if engine_error.is_none()
+            && !changing
+            && self.engine_started.load(Ordering::SeqCst)
+            && !running
+            && !self.stop.load(Ordering::SeqCst)
+            && !paused
+        {
+            engine_error = Some(EnginePauseState::STOPPED_AFTER_ERRORS.to_string());
+        }
+        if self.stay_paused.load(Ordering::SeqCst)
+            && !paused
+            && running
+            && !self.stop.load(Ordering::SeqCst)
+            && !changing
+        {
+            self.retry_clearing_stay_paused();
+        }
+        let network: Option<NetworkState> = self.network.current();
+        let now = chrono::Utc::now();
+        let active_rules = self
+            .rule_engine
+            .get_all_rules()
+            .iter()
+            .filter(|rule| rule.is_active_at(now, network.as_ref()))
+            .count() as i32;
+        DiagnosticInfo {
+            protocol_version: onl_core::ipc::PROTOCOL_VERSION,
+            running,
+            engine_error,
+            paused,
+            stay_paused: self.stay_paused.load(Ordering::SeqCst),
+            driver_loaded_reason: if paused { driver_reason } else { None },
+            changes_refused: self.control_plane.changes_refused(),
+            active_flows: self.flows.get_active_connections().len() as i32,
+            active_rules,
+            network,
+            packets_delayed: self.interceptor.total_delayed(),
+            packets_dropped: self.interceptor.total_dropped(),
+            packets_sent: self.interceptor.total_sent(),
+            packets_blocked: self.interceptor.total_blocked(),
+            started_at: self.started_at,
+        }
+    }
+
+    fn snapshot(&self) -> TrafficSnapshot {
+        self.traffic_monitor.take_snapshot()
+    }
+
+    fn processes(&self) -> Vec<ProcessTrafficInfo> {
+        use onl_engine::monitoring::TrafficUsageSource;
+        self.traffic_monitor.get_all_processes()
+    }
+
+    fn rules(&self) -> Vec<BandwidthRule> {
+        self.rule_engine.get_all_rules()
+    }
+
+    fn rule(&self, id: Uuid) -> Option<BandwidthRule> {
+        self.rule_engine.get_rule(id)
+    }
+
+    fn add_rule(&self, rule: BandwidthRule) -> Result<BandwidthRule, BackendError> {
+        self.rule_engine.add_rule(rule).map_err(|e| BackendError::invalid(e.0))
+    }
+
+    fn update_rule(&self, rule: BandwidthRule) -> Result<bool, BackendError> {
+        self.rule_engine.try_update_rule(rule).map_err(|e| BackendError::invalid(e.0))
+    }
+
+    fn remove_rule(&self, id: Uuid) {
+        self.rule_engine.remove_rule(id);
+    }
+
+    fn import_rules(&self, json: &str, replace: bool) -> Result<(), BackendError> {
+        self.rule_engine
+            .import_rules(json, replace)
+            .map_err(|e| BackendError::invalid(e.0))
+    }
+
+    fn export_rules(&self) -> Result<String, BackendError> {
+        self.rule_engine.export_rules().map_err(|e| BackendError::internal(e.0))
+    }
+
+    fn group_names(&self) -> Vec<String> {
+        self.rule_engine.get_group_names()
+    }
+
+    fn rules_by_group(&self, group_name: &str) -> Vec<BandwidthRule> {
+        self.rule_engine.get_rules_by_group(group_name)
+    }
+
+    fn stats_hourly(&self, process_name: Option<&str>, hours: i32) -> Result<Vec<TrafficStatEntry>, BackendError> {
+        let stats = self.stats.lock().clone().ok_or_else(|| BackendError::unavailable("stats unavailable"))?;
+        stats
+            .get_hourly_stats(process_name, hours)
+            .map_err(|e| BackendError::internal(e.to_string()))
+    }
+
+    fn stats_daily(&self, process_name: Option<&str>, days: i32) -> Result<Vec<TrafficStatEntry>, BackendError> {
+        let stats = self.stats.lock().clone().ok_or_else(|| BackendError::unavailable("stats unavailable"))?;
+        stats
+            .get_daily_stats(process_name, days)
+            .map_err(|e| BackendError::internal(e.to_string()))
+    }
+
+    fn stats_top(&self, days: i32, limit: i32) -> Result<Vec<ProcessTotalEntry>, BackendError> {
+        let stats = self.stats.lock().clone().ok_or_else(|| BackendError::unavailable("stats unavailable"))?;
+        stats
+            .get_top_processes(days, limit)
+            .map_err(|e| BackendError::internal(e.to_string()))
+    }
+
+    fn quotas(&self) -> Vec<QuotaState> {
+        self.quota_tracker.get_all_quota_states()
+    }
+
+    fn connection_log(&self) -> Vec<ConnectionLogEntry> {
+        self.interceptor.get_recent_connection_log(100)
+    }
+
+    fn open_connections(&self, process_id: Option<u32>) -> Vec<OpenConnection> {
+        self.interceptor.get_open_connections(process_id)
+    }
+
+    fn ask_status(&self) -> AskStatus {
+        self.ask_gate.status()
+    }
+
+    fn set_ask_mode(&self, enabled: bool) -> Result<AskStatus, BackendError> {
+        // Not only when changes are refused: with rules.json unread, every app would be held.
+        if enabled {
+            if let Some(refusal) = self.state_store.ask_mode_refusal() {
+                return Err(BackendError::unavailable(refusal));
+            }
+        }
+        Ok(self.state_store.save_ask_mode(&self.ask_gate, enabled))
+    }
+
+    fn answer_ask(&self, answer: AskAnswer) -> Result<AskStatus, BackendError> {
+        // One answer at a time: two clients answering the same prompt both found it waiting.
+        let _guard = self.ask_answer_lock.lock();
+        let Some(prompt) = self.ask_gate.find(answer.id) else {
+            return Err(BackendError::not_found("That program isn't waiting for an answer anymore."));
+        };
+        if answer.choice == AskChoice::AllowOnce {
+            self.ask_gate.resolve(answer.id, true);
+            eprintln!("Ask mode: {} allowed until it exits", prompt.process_name);
+            return Ok(self.ask_gate.status());
+        }
+        if let Some(refused) = self.control_plane.changes_refused() {
+            return Err(BackendError::unavailable(refused));
+        }
+        let rule = AskRules::rule_for(&prompt, &answer).map_err(BackendError::invalid)?;
+        self.rule_engine.add_rule(rule).map_err(|e| BackendError::invalid(e.0))?;
+        self.ask_gate.resolve(answer.id, false);
+        eprintln!("Ask mode: {} answered {:?}", prompt.process_name, answer.choice);
+        Ok(self.ask_gate.status())
+    }
+
+    fn alert_rules(&self) -> Vec<BandwidthAlertRule> {
+        self.alert_tracker.get_rules()
+    }
+
+    fn alert_rule(&self, id: Uuid) -> Option<BandwidthAlertRule> {
+        self.alert_tracker.get_rule(id)
+    }
+
+    fn add_alert_rule(&self, rule: BandwidthAlertRule) -> Result<(), BackendError> {
+        self.alert_tracker.add_rule(rule);
+        Ok(())
+    }
+
+    fn update_alert_rule(&self, rule: BandwidthAlertRule) -> Result<(), BackendError> {
+        self.alert_tracker.update_rule(rule);
+        Ok(())
+    }
+
+    fn remove_alert_rule(&self, id: Uuid) {
+        self.alert_tracker.remove_rule(id);
+    }
+
+    fn alert_events(&self, limit: usize) -> Vec<BandwidthAlertEvent> {
+        self.alert_tracker.get_recent_events(limit)
+    }
+
+    fn plugins(&self) -> Vec<onl_core::models::PluginManifest> {
+        self.plugin_manager.get_plugins()
+    }
+
+    fn reload_plugins(&self) -> Vec<onl_core::models::PluginManifest> {
+        self.plugin_manager.reload()
+    }
+
+    fn verify_process(&self, process_path: &str) -> Result<ProcessVerificationInfo, BackendError> {
+        Ok(self.verifier.verify_file(process_path))
+    }
+
+    fn verification_cache(&self) -> Vec<ProcessVerificationInfo> {
+        self.verifier.get_cached_results()
+    }
+
+    fn geoip(&self, ip: IpAddr) -> Result<GeoIpInfo, BackendError> {
+        Ok(self.geoip.resolve(ip))
+    }
+
+    fn geoip_cache(&self) -> Vec<GeoIpInfo> {
+        self.geoip.get_cached_results()
+    }
+
+    fn pc_limit(&self) -> WholePcLimit {
+        *self.pc_limit.read()
+    }
+
+    fn set_pc_limit(&self, limit: WholePcLimit) -> Result<WholePcLimit, BackendError> {
+        if let Some(problem) = limit.problem() {
+            return Err(BackendError::invalid(problem));
+        }
+        self.set_pc_limit_inner(|_| limit)
+    }
+
+    fn change_pc_limit(&self, change: WholePcLimitChange) -> Result<WholePcLimit, BackendError> {
+        if change.is_empty() {
+            return Err(BackendError::invalid(
+                "invalid whole-PC limit change: give downloadBytesPerSecond, uploadBytesPerSecond or includeLan",
+            ));
+        }
+        self.set_pc_limit_inner(|current| change.apply_to(current))
+    }
+
+    fn pause(&self, stay_paused: bool) -> Result<DiagnosticInfo, BackendError> {
+        self.pause_engine(stay_paused)
+    }
+
+    fn resume(&self) -> Result<DiagnosticInfo, BackendError> {
+        self.resume_engine()
+    }
+
+    fn has_api_key_settings(&self) -> bool {
+        true
+    }
+
+    fn set_api_key(&self, key: Option<&str>) -> Result<String, BackendError> {
+        match self.api_keys.set(key) {
+            Ok(message) => Ok(message),
+            Err(ApiKeyError::Invalid(message)) => Err(BackendError::invalid(message)),
+            Err(ApiKeyError::Storage(message)) => {
+                Err(BackendError::unavailable(format!("couldn't save the key: {message}")))
+            }
+        }
+    }
+
+    fn clear_api_key(&self) -> Result<String, BackendError> {
+        match self.api_keys.clear() {
+            Ok(message) => Ok(message),
+            Err(ApiKeyError::Invalid(message)) => Err(BackendError::invalid(message)),
+            Err(ApiKeyError::Storage(message)) => {
+                Err(BackendError::unavailable(format!("couldn't remove the key: {message}")))
+            }
+        }
+    }
+
+    fn changes_refused(&self) -> Option<String> {
+        self.control_plane.changes_refused()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use onl_core::models::{RuleAction, RuleDirection};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("onl_host_{tag}_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn host(tag: &str) -> (Arc<EngineHost>, PathBuf) {
+        let dir = temp_dir(tag);
+        let host = EngineHost::with_admin(dir.clone(), true);
+        host.load_state();
+        (host, dir)
+    }
+
+    fn limit_rule(name: &str) -> BandwidthRule {
+        let mut rule = BandwidthRule::default();
+        rule.name = name.to_string();
+        rule.process_name = Some(name.to_string());
+        rule.action = RuleAction::Limit;
+        rule.direction = RuleDirection::Both;
+        rule.download_bytes_per_second = 50_000;
+        rule
+    }
+
+    #[test]
+    fn add_update_remove_rule_persists_and_reconciles() {
+        let (host, dir) = host("rules");
+        let added = host.add_rule(limit_rule("steam")).unwrap();
+        assert_eq!(host.rules().len(), 1);
+        let rules_file = dir.join("rules.json");
+        assert!(rules_file.exists(), "rules.json is saved on every change");
+        let saved = std::fs::read_to_string(&rules_file).unwrap();
+        assert!(saved.contains("\"processName\": \"steam\""), "{saved}");
+
+        let mut changed = added.clone();
+        changed.download_bytes_per_second = 12_345;
+        assert!(host.update_rule(changed.clone()).unwrap());
+        assert_eq!(host.rule(added.id).unwrap().download_bytes_per_second, 12_345);
+
+        // Updating a missing rule reports false and adds nothing.
+        let mut ghost = limit_rule("ghost");
+        ghost.id = Uuid::new_v4();
+        assert!(!host.update_rule(ghost).unwrap());
+        assert_eq!(host.rules().len(), 1);
+
+        // Invalid rules come back as invalid-request errors with the engine's message.
+        let mut bad = limit_rule("bad");
+        bad.download_bytes_per_second = -1;
+        let error = host.add_rule(bad).unwrap_err();
+        assert!(error.message.contains("cannot be negative"), "{}", error.message);
+
+        // Import replaces and persists; export reads back.
+        let json = r#"[{"name":"zoom","processName":"zoom","downloadBytesPerSecond":1000}]"#;
+        host.import_rules(json, true).unwrap();
+        assert_eq!(host.rules().len(), 1);
+        assert_eq!(host.rules()[0].process_name.as_deref(), Some("zoom"));
+        let exported = host.export_rules().unwrap();
+        assert!(exported.contains("zoom"));
+
+        // Removing persists the empty list.
+        host.remove_rule(host.rules()[0].id);
+        assert!(host.rules().is_empty());
+        let saved = std::fs::read_to_string(&rules_file).unwrap();
+        assert!(saved.contains("\"rules\": []"), "{saved}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rules_survive_a_restart() {
+        let dir = temp_dir("restart");
+        let host = EngineHost::with_admin(dir.clone(), true);
+        host.load_state();
+        host.add_rule(limit_rule("steam")).unwrap();
+        host.shutdown();
+
+        let host2 = EngineHost::with_admin(dir.clone(), true);
+        host2.load_state();
+        let rules = host2.rules();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].process_name.as_deref(), Some("steam"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn whole_pc_limit_round_trips_and_reaches_the_rate_limiter() {
+        let (host, dir) = host("pclimit");
+        assert!(host.pc_limit().is_off());
+        let limit = WholePcLimit {
+            download_bytes_per_second: 1_000_000,
+            upload_bytes_per_second: 0,
+            include_lan: false,
+        };
+        assert_eq!(host.set_pc_limit(limit).unwrap(), limit);
+        assert_eq!(host.pc_limit(), limit);
+        assert_eq!(host.rate_limiter.pc_limit(), Some(limit));
+        assert!(dir.join("pc-limit.json").exists());
+        // The control-plane mirror registered by the host sees the same limit and diagnostics.
+        assert_eq!(host.control_plane.get_pc_limit(), limit);
+        assert_eq!(host.control_plane.get_diagnostics().protocol_version, 1);
+        assert!(host.control_plane.get_diagnostics().changes_refused.is_none());
+
+        let changed = host
+            .change_pc_limit(WholePcLimitChange {
+                download_bytes_per_second: None,
+                upload_bytes_per_second: Some(250),
+                include_lan: Some(true),
+            })
+            .unwrap();
+        assert_eq!(changed.download_bytes_per_second, 1_000_000);
+        assert_eq!(changed.upload_bytes_per_second, 250);
+        assert!(changed.include_lan);
+
+        let negative = WholePcLimit {
+            download_bytes_per_second: -1,
+            upload_bytes_per_second: 0,
+            include_lan: false,
+        };
+        assert!(host.set_pc_limit(negative).unwrap_err().message.contains("negative"));
+        assert_eq!(host.pc_limit(), changed);
+
+        let empty = WholePcLimitChange::default();
+        assert!(host.change_pc_limit(empty).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alerts_persist_through_the_host() {
+        let (host, dir) = host("alerts");
+        let mut rule = BandwidthAlertRule::default();
+        rule.name = "Big".into();
+        rule.process_name = Some("steam".into());
+        rule.threshold_bytes_per_second = 2048;
+        host.add_alert_rule(rule).unwrap();
+        assert_eq!(host.alert_rules().len(), 1);
+        assert!(dir.join("alerts.json").exists());
+        let id = host.alert_rules()[0].id;
+        host.remove_alert_rule(id);
+        assert!(host.alert_rules().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ask_mode_and_unknown_answers() {
+        let (host, dir) = host("ask");
+        assert!(!host.ask_status().enabled);
+        let status = host.set_ask_mode(true).unwrap();
+        assert!(status.enabled);
+        assert!(dir.join("ask-mode.json").exists());
+        let missing = host.answer_ask(AskAnswer {
+            id: Uuid::new_v4(),
+            choice: AskChoice::Allow,
+            ..Default::default()
+        });
+        assert_eq!(missing.unwrap_err().kind, crate::backend::BackendErrorKind::NotFound);
+        let status = host.set_ask_mode(false).unwrap();
+        assert!(!status.enabled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diagnostics_report_lifecycle_state() {
+        let (host, dir) = host("diag");
+        let diag = host.diagnostics();
+        assert_eq!(diag.protocol_version, 1);
+        assert!(!diag.running, "interceptor isn't started by load_state");
+        assert!(!diag.paused);
+        assert!(!diag.stay_paused);
+        assert!(diag.engine_error.is_none());
+        assert!(diag.changes_refused.is_none());
+        assert_eq!(diag.active_flows, 0);
+        // A Block/Limit rule that is active counts among the active rules.
+        host.add_rule(limit_rule("steam")).unwrap();
+        assert_eq!(host.diagnostics().active_rules, 1);
+        // Without administrator rights the host refuses changes and says why.
+        let dir2 = temp_dir("diag_nonadmin");
+        let host2 = EngineHost::with_admin(dir2.clone(), false);
+        host2.load_state_for_non_admin_test();
+        let diag2 = host2.diagnostics();
+        assert!(diag2.changes_refused.as_deref().unwrap().contains("isn't running as administrator"));
+        assert!(diag2.engine_error.is_some());
+        assert!(!host2.prerequisites_met());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn backend_round_trips_exported_rules_and_snapshot() {
+        let (host, dir) = host("misc");
+        host.add_rule(limit_rule("steam")).unwrap();
+        assert_eq!(host.group_names().len(), 0);
+        assert!(host.rules_by_group("none").is_empty());
+        let snapshot = host.snapshot();
+        assert_eq!(snapshot.processes.len(), 0);
+        assert!(host.verify_process("Z:\\does\\not\\exist.exe").is_ok());
+        // Loopback isn't a valid config key: the API-key error surfaces as invalid.
+        assert!(host.set_api_key(Some("short")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pc_limit_survives_a_restart_and_reaches_the_new_rate_limiter() {
+        let dir = temp_dir("pclimit_restart");
+        let host = EngineHost::with_admin(dir.clone(), true);
+        host.load_state();
+        let limit = WholePcLimit {
+            download_bytes_per_second: 4096,
+            upload_bytes_per_second: 1024,
+            include_lan: true,
+        };
+        host.set_pc_limit(limit).unwrap();
+        host.shutdown();
+
+        let host2 = EngineHost::with_admin(dir.clone(), true);
+        host2.load_state();
+        assert_eq!(host2.pc_limit(), limit);
+        assert_eq!(host2.rate_limiter.pc_limit(), Some(limit));
+        assert!(host2.diagnostics().paused == false);
+        host2.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alert_updates_persist_through_the_rules_changed_callback() {
+        let (host, dir) = host("alerts_update");
+        let mut rule = BandwidthAlertRule::default();
+        rule.name = "Original".into();
+        rule.process_name = Some("steam".into());
+        rule.threshold_bytes_per_second = 1024;
+        host.add_alert_rule(rule.clone()).unwrap();
+        rule.name = "Renamed".into();
+        rule.threshold_bytes_per_second = 4096;
+        host.update_alert_rule(rule).unwrap();
+        let saved = std::fs::read_to_string(dir.join("alerts.json")).unwrap();
+        assert!(saved.contains("Renamed"), "{saved}");
+        assert!(saved.contains("4096"), "{saved}");
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stats_backend_reads_the_recorded_history() {
+        let (host, dir) = host("stats_backend");
+        let db = Arc::new(TrafficStatsDb::new(host.state_store.stats_db_path()).unwrap());
+        let mut usage = onl_core::models::TrafficUsageDelta::default();
+        usage.processes.push(onl_core::models::ProcessUsageDelta {
+            process_id: 1,
+            process_name: "steam".into(),
+            bytes_received: 4096,
+            bytes_sent: 1024,
+        });
+        db.record_usage(&usage).unwrap();
+        *host.stats.lock() = Some(db.clone());
+        let hourly = host.stats_hourly(Some("steam"), 1).unwrap();
+        assert_eq!(hourly.len(), 1);
+        assert_eq!(hourly[0].bytes_received, 4096);
+        let top = host.stats_top(1, 20).unwrap();
+        assert_eq!(top.len(), 1);
+        assert_eq!(top[0].process_name, "steam");
+        assert_eq!(host.stats_daily(Some("steam"), 1).unwrap().len(), 1);
+        db.dispose();
+        *host.stats.lock() = None;
+        assert_eq!(host.stats_top(1, 20).unwrap_err().message, "stats unavailable");
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_admin_pause_and_resume_are_noops_that_report_status() {
+        let dir = temp_dir("nonadmin_pause");
+        let host = EngineHost::with_admin(dir.clone(), false);
+        let before = host.pause(false).unwrap();
+        assert!(!before.paused);
+        assert!(!before.running);
+        let after = host.resume().unwrap();
+        assert!(!after.paused);
+        assert!(!after.running);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retry_clearing_stay_paused_removes_the_marker() {
+        let (host, dir) = host("stay_retry");
+        host.state_store.set_stay_paused_marker(true);
+        host.stay_paused.store(true, Ordering::SeqCst);
+        assert!(host.state_store.stay_paused_marker_exists());
+        host.retry_clearing_stay_paused();
+        assert!(!host.state_store.stay_paused_marker_exists());
+        assert!(!host.stay_paused.load(Ordering::SeqCst));
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn http_call(address: std::net::SocketAddr, request: &str) -> String {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(address).expect("connect to REST listener");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = String::new();
+        let _ = stream.read_to_string(&mut response);
+        response
+    }
+
+    #[test]
+    fn non_admin_start_refuses_changes_keeps_error_and_brings_up_pipe_and_rest() {
+        let dir = temp_dir("nonadmin_start");
+        // A saved rule must not be loaded without administrator rights.
+        std::fs::write(
+            dir.join("rules.json"),
+            r#"{"version":1,"rules":[{"id":"11111111-1111-4111-8111-111111111111","processName":"steam"}]}"#,
+        )
+        .unwrap();
+        let options = crate::api::RestApiOptions::create(
+            Some("http://127.0.0.1:0/"),
+            None,
+            false,
+            false,
+        );
+        let host = EngineHost::with_admin_and_options(dir.clone(), false, options);
+        let pipe_name = format!("OpenNetLimit-host-test-{}", Uuid::new_v4().simple());
+        host.with_pipe_name(pipe_name.clone());
+        host.start();
+
+        let diag = host.diagnostics();
+        assert!(diag.changes_refused.as_deref().unwrap().contains("isn't running as administrator"));
+        assert_eq!(
+            diag.engine_error.as_deref(),
+            Some("The service isn't running with administrator rights.")
+        );
+        assert!(!diag.running);
+        assert!(!diag.paused);
+        assert!(host.rules().is_empty(), "saved rules are not loaded without admin");
+        assert!(!dir.join("traffic.db").exists(), "maintenance is not started without admin");
+        assert!(dir.join("last-error.txt").exists());
+        assert!(host.state_store.last_errors().iter().any(|(source, line)| {
+            source == "engine" && line.contains("Service not running as administrator")
+        }));
+
+        // Both front ends came up even though the engine didn't.
+        assert!(host.pipe_handle.lock().is_some(), "pipe server started");
+        let rest_address = host
+            .rest_handle
+            .lock()
+            .as_ref()
+            .expect("REST server started")
+            .local_addr()
+            .expect("REST address");
+        let response = http_call(
+            rest_address,
+            "GET /api/v1/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(response.contains("\"running\":false"), "{response}");
+        assert!(
+            response.contains("isn't running as administrator"),
+            "{response}"
+        );
+        assert!(response.contains("The service isn't running with administrator rights."));
+
+        // Changes are refused with 503 even with a configured key.
+        let response = http_call(
+            rest_address,
+            "POST /api/v1/rules HTTP/1.1\r\nHost: localhost\r\nContent-Length: 31\r\n\r\n{\"processName\":\"notallowed123456\"}",
+        );
+        // Without an API key configured the first refusal is "api key not configured".
+        assert!(response.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{response}");
+        assert!(host.rules().is_empty());
+
+        host.shutdown();
+        assert!(host.pipe_handle.lock().is_none());
+        assert!(host.rest_handle.lock().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+impl EngineHost {
+    /// Test helper kept for existing tests: applies the same prerequisite failure a non-admin
+    /// `start()` records, without opening the driver, pipe or REST listeners.
+    #[doc(hidden)]
+    pub fn load_state_for_non_admin_test(&self) {
+        self.mark_prerequisite_failure();
+    }
+}
