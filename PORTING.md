@@ -1,7 +1,8 @@
-# OpenNetLimit — Rust port
+# OpenNetLimit — Rust port status
 
 A Rust rewrite of [OpenNetLimit](https://github.com/SysAdminDoc/OpenNetLimit) v1.1.0 (MIT).
-The original C# source is kept as a read-only reference at `OpenNetLimit-main`.
+The original C# source is kept as a read-only reference at
+`OpenNetLimit-main`.
 
 ## Toolchain on this machine
 
@@ -10,74 +11,59 @@ The original C# source is kept as a read-only reference at `OpenNetLimit-main`.
 - git (MinGit) at `the Git cmd folder`.
 - Add `%USERPROFILE%\.cargo\bin`, `the MinGW-w64 bin folder` and
   `the Git cmd folder` to `PATH` in new shells (already persisted to the user PATH).
+- Installed service on this PC: the original .NET `OpenNetLimit` service is running and owns
+  `\\.\pipe\OpenNetLimit`; the Rust service/binary tests use isolated pipe names, so don't
+  install/replace the live service without stopping the original first.
 
 ```
 cargo test --workspace
+cargo build --release --workspace
+./scripts/build-release.ps1
 ```
 
-## Workspace layout
+## Workspace layout and status
 
-| Crate | Original project | Role |
+| Crate | Original project | Status |
 |---|---|---|
-| `crates/onl-core` | `OpenNetLimit.Core` | Models, JSON wire enums, rule matching, utilities, IPC protocol, update version logic |
-| `crates/onl-engine` | `OpenNetLimit.Engine` | Rate limiting, rules, quotas, alerts, Ask mode, flow tracking, monitoring & WinDivert interception |
-| `crates/onl-service` | `OpenNetLimit.Service` | Windows service host, SQLite history, state files, named-pipe IPC, REST API, plugins, GeoIP/VirusTotal |
-| `crates/onl-cli` | `OpenNetLimit.CLI` (`onl.exe`) | CLI client over the named pipe / REST API |
-| `crates/onl-ui` | `OpenNetLimit.UI` | Desktop dashboard |
+| `crates/onl-core` | `OpenNetLimit.Core` | Complete: models, JSON wire enums, rule matching, `WholePcLimit` strict parser, helpers, IPC command sets, update version logic |
+| `crates/onl-engine` | `OpenNetLimit.Engine` | Complete: `TokenBucket`, `FairShare`, `PcLimitScope`, `ProcessRateLimiter`, `RuleEngine`, `QuotaTracker`, `RuleReconciler`, `AskGate`, `AskRules`, `BandwidthAlertTracker`, `FlowTracker`, `TrafficMonitor` (+ held-process PID-reuse protection), `HeldProcess`, `ProcessToken`, `ProcessImage`, `ServiceHosts` (SCM), `NetworkWatcher`/`NlmNetworks` (COM), DNS resolver/cache/parser, `ConnectionLogger`, `PacketScheduler`, `SocketOwners`, `OsSocketTable`, WinDivert FFI + `WinDivertInterceptor`, `DriverPreflight`, `DriverUnloader`, `WindowsDriverService`, `TunnelAdapters`, `RouteHops`, `LookupPortTunnels`, `TransitionServers`, `WindowsVpnServers` |
+| `crates/onl-service` | `OpenNetLimit.Service` | Complete: `EngineHost` (`ServiceBackend`), Windows service host + console mode (`onl-service.exe`), state files (`rules.json`, `rules.removed.json`, `alerts.json`, `quotas.json`, `pc-limit.json`, `ask-mode.json`, `last-error.txt`, stay-paused marker), SQLite `traffic.db`, named-pipe server with admin checks, REST API router/server + API-key protection (DPAPI), plugins/webhooks, GeoIP (FreeIPAPI), VirusTotal, control-plane/lifecycle/pause-resume logic |
+| `crates/onl-cli` | `OpenNetLimit.CLI` (`onl.exe`) | Complete: full command set, Win32 named-pipe transport, API-key commands, `selftest`, `diagnose` (redacted zip), exit codes |
+| `crates/onl-ui` | `OpenNetLimit.UI` | Complete desktop app on eframe/egui 0.38 + egui_plot + rfd: real-time table with inline limits/Block/priority, connections, Ask mode, whole-PC limit card, rules editor + alerts, history charts + CSV export, settings (pause for games, diagnose, update toggle, language, theme), first-run wizard, demo fallback; 78 tests |
 
-## Porting status
-
-### Done (building, tested)
-
-- **onl-core**: all models (`BandwidthRule`, `QuotaConfig`, `RuleSchedule`, `WholePcLimit` strict
-  parser, `ProcessTrafficInfo`, `ConnectionInfo`/`FlowKey`, `NetworkState`, Ask mode, alerts,
-  GeoIP/VirusTotal/plugin models, snapshots), JSON enum helper (names or numbers in, numbers out),
-  `ProcessNames`, `WildcardMatcher`, `WindowsFolders`, `ByteFormatting`, `EnvHelper`, IPC command
-  sets, update-check version/state logic.
-- **onl-engine / rate limiting**: `TokenBucket`, `FairShare`, `PcLimitScope`,
-  `ProcessRateLimiter` (per-app limits, whole-PC limit with weighted fair shares, debt carry-over).
-- **onl-engine / rules**: `RuleEngine` (validation, priority ordering, undo/removed persistence,
-  import/export, file format compatible with `rules.json`/`rules.removed.json`), `QuotaTracker`
-  (daily/weekly/monthly periods, warnings, exceed actions, network-scoped quotas, save/restore),
-  `AskRules`, `AskGate`, `BandwidthAlertTracker`, `RuleReconciler`.
-- **onl-engine / interception**: `FlowTracker` (incl. clock-rollback-safe forget cutoffs),
-  `PacketScheduler` (pacer thread, batched sends, staged epochs, per-direction lanes),
-  `WinDivertAddress`, `PacketEndpoints`, `OsSocketTable` (IP Helper TCP/UDP owner tables),
-  `SocketOwners` (adopting pre-existing sockets, System-PID resolution, forget cutoffs).
-- **onl-engine / monitoring**: `ProtectedProcesses`, `TrafficMonitor` (rates, snapshots, usage
-  deltas, exited-process folding, held-process PID-reuse protection, Block-rule status),
-  `HeldProcess` (Win32 process holds), `ProcessToken` (SID evaluation + cache), `ProcessImage` +
-  Appx package lookup, `ServiceHosts` (SCM enumeration, fast refresh), `NlmNetworks` /
-  `NetworkWatcher` (Network List Manager COM reader + polling), `ConnectionLogger`, and the
-  service-host / traffic-usage traits.
-
-### Remaining
-
-1. **Monitoring (small)**: `DnsResolver`/`DnsDomainCache`/`DnsResponseParser` (DNS-over-UDP name
-   learning for domain rules and remote host names). `ServiceHosts` currently refreshes on its
-   timer instead of watching each svchost's exit handle, and `NlmNetworks` polls instead of
-   subscribing to COM connection-point events.
-2. **Interception & packet loop**: WinDivert FFI (`WinDivertOpen/RecvEx/SendEx/Shutdown`), packet
-   parsing/classification, `WinDivertInterceptor` (the ~1,200-line packet loop, Ask-mode packet
-   holding, unowned traffic), `DriverPreflight`, `DriverUnloader`, `WinDivertDriverService`,
-   VPN/tunnel adapters, route hops, port tunnels, transition servers, Windows VPN servers.
-3. **Service**: Windows service host + `EngineWorker` + `PeriodicMaintenanceRunner`,
-   `StateFileStore`, `TrafficStatsDb` (SQLite `traffic.db`), `PipeServer` (named pipe + ACLs),
-   `RestApiServer`/`RestApiRouter` + options/key store (DPAPI) + rate limits,
-   `EngineLifecycleController`, `PluginManager`, GeoIP resolver, VirusTotal verifier.
-4. **CLI** (`onl.exe`): argument parsing, pipe transport, all commands including `selftest`,
-   `diagnose`, `pause`/`resume`, `api-key`, stats, ask mode.
-5. **UI**: toolkit choice (Slint / iced / egui / Tauri), dashboard, rules editor, history charts,
-   Ask prompt window, setup wizard, tray icon/notifications, themes, English/Spanish/Chinese.
-6. **Packaging**: Inno Setup installer, service install/uninstall scripts, WinDivert driver files
-   (`WinDivert.dll`, `WinDivert64.sys`) next to the service binary, side-by-side validation.
+Tests: **659 passing** (`cargo test --workspace`).
 
 ## Compatibility notes
 
-- JSON is camelCase; enums serialize as their original numeric values and accept names or numbers
-  on input. `BandwidthRule` ids remain UUIDs; duplicate-id derivation reproduces the original
-  .NET GUID byte order + SHA-256 scheme.
+- JSON is camelCase; enums serialize as the original numeric values and accept names or numbers
+  on input. Rule ids remain UUIDs; duplicate-id derivation reproduces the original .NET GUID
+  byte order + SHA-256 scheme.
+- Pipe framing and commands mirror `LocalPipeTransport.cs`/`PipeServer.cs`; verified live by
+  running the Rust `onl.exe` against the original running service (`status`, `snapshot`,
+  `pc-limit`, `stats top`, `rules`, error exits).
 - `rules.json` uses `{ "version": 1, "rules": [...] }`; removed-rule undo entries live in
-  `rules.removed.json`.
+  `rules.removed.json`. `quotas.json` keeps the C# shape and string enum names.
 - Timestamps use chrono `DateTime<Utc>` (RFC 3339), dates `NaiveDate`, times `TimeOfDay`
   (`HH:mm:ss`).
+
+## Remaining gaps / TODOs
+
+- **Not exercised live here (needs elevation + service install):** real WinDivert handle
+  open/packet loop, driver unload/reload, SCM control of the installed Rust service, default
+  `\\.\pipe\OpenNetLimit` from the Rust service, and UI interaction against a live engine. All
+  pure logic is unit-tested and the binaries build and start.
+- **REST HTTPS listener prefixes** are accepted by options but not served (needs HTTP.sys /
+  `netsh http add sslcert` TLS termination); plain HTTP loopback and remote HTTP work.
+- **UI:** tray icon, balloon notifications and single-instance guard are not implemented (the
+  in-app status bar, notices and Ask panel cover the same information); diagnostics bundle is a
+  JSON file rather than a zip; update check shells out to PowerShell and is manual/6-hourly;
+  no interactive visual inspection was done here.
+- **Service:** the C# `RunPipeServer` crash-restart backoff and the driver signature-expiry
+  check are not ported (WinDivert preflight covers driver/signing failures); maintenance runs
+  even if the interceptor fails to start (keeps stats/quotas/alerts alive); logging uses
+  `eprintln!` (no Windows Event Log source).
+- **Monitoring:** `ServiceHosts` refreshes on its timer and on fast-refresh rather than watching
+  each svchost's exit handle; `NlmNetworks` polls every 4 seconds instead of subscribing to COM
+  connection-point events.
+- **Packaging:** `scripts/build-release.ps1` assembles `dist/` with WinDivert 2.2.2 x64 files
+  and PowerShell install/uninstall scripts; there is no Inno Setup `.iss` installer yet.
