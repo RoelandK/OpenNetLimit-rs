@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "OpenNetLimit.UI"
+name = "onl-ui"
 path = "src/main.rs"
 
 [dependencies]
