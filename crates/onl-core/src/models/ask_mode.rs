@@ -1,0 +1,146 @@
+use crate::impl_json_enum;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// What to do about a program Ask mode held back.
+#[repr(i64)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AskChoice {
+    /// An Allow rule: it's never asked about again.
+    #[default]
+    Allow = 0,
+    /// Let it through until it exits. A new start of the program is asked about again.
+    AllowOnce = 1,
+    /// A Block rule.
+    Block = 2,
+    /// A Limit rule with the rates in the answer.
+    Limit = 3,
+}
+
+impl_json_enum!(AskChoice {
+    Allow = 0,
+    AllowOnce = 1,
+    Block = 2,
+    Limit = 3,
+});
+
+fn epoch() -> DateTime<Utc> {
+    DateTime::<Utc>::from_timestamp(0, 0).unwrap_or_else(Utc::now)
+}
+
+/// A program that tried to reach the network while Ask mode was on and no rule named it. Its
+/// traffic is dropped until someone answers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskPrompt {
+    #[serde(default = "Uuid::new_v4")]
+    pub id: Uuid,
+    #[serde(default)]
+    pub process_name: String,
+    #[serde(default)]
+    pub process_path: Option<String>,
+    /// Every running copy of the program that's been held, so Allow once covers them all.
+    #[serde(default)]
+    pub process_ids: Vec<u32>,
+    /// Where its first held connection went.
+    #[serde(default)]
+    pub protocol: String,
+    #[serde(default)]
+    pub remote_address: String,
+    #[serde(default)]
+    pub remote_port: i32,
+    /// The name it looked up for `remote_address`, when a DNS answer gave one.
+    #[serde(default)]
+    pub remote_host: Option<String>,
+    #[serde(default = "epoch")]
+    pub first_attempt_at: DateTime<Utc>,
+    #[serde(default = "epoch")]
+    pub last_attempt_at: DateTime<Utc>,
+    /// Packets held back so far.
+    #[serde(default)]
+    pub held_packets: i64,
+}
+
+impl Default for AskPrompt {
+    fn default() -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            process_name: String::new(),
+            process_path: None,
+            process_ids: Vec::new(),
+            protocol: String::new(),
+            remote_address: String::new(),
+            remote_port: 0,
+            remote_host: None,
+            first_attempt_at: epoch(),
+            last_attempt_at: epoch(),
+            held_packets: 0,
+        }
+    }
+}
+
+/// An answer to an `AskPrompt`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AskAnswer {
+    pub id: Uuid,
+    pub choice: AskChoice,
+    /// For `AskChoice::Limit`: 0 leaves that direction unlimited.
+    pub download_bytes_per_second: i64,
+    pub upload_bytes_per_second: i64,
+}
+
+impl Default for AskAnswer {
+    fn default() -> Self {
+        Self {
+            id: Uuid::nil(),
+            choice: AskChoice::Allow,
+            download_bytes_per_second: 0,
+            upload_bytes_per_second: 0,
+        }
+    }
+}
+
+/// Whether Ask mode is on, and what's waiting for an answer.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskStatus {
+    pub enabled: bool,
+    #[serde(default)]
+    pub pending: Vec<AskPrompt>,
+}
+
+/// One of an app's open connections, as the app list shows it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct OpenConnection {
+    pub process_id: u32,
+    pub protocol: String,
+    pub local_address: String,
+    pub local_port: i32,
+    pub remote_address: String,
+    pub remote_port: i32,
+    /// The name the PC looked up for the remote address, when a DNS answer gave one.
+    pub remote_host: Option<String>,
+    pub bytes_received: i64,
+    pub bytes_sent: i64,
+    pub established_at: DateTime<Utc>,
+}
+
+impl Default for OpenConnection {
+    fn default() -> Self {
+        Self {
+            process_id: 0,
+            protocol: String::new(),
+            local_address: String::new(),
+            local_port: 0,
+            remote_address: String::new(),
+            remote_port: 0,
+            remote_host: None,
+            bytes_received: 0,
+            bytes_sent: 0,
+            established_at: Utc::now(),
+        }
+    }
+}
