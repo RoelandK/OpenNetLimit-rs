@@ -342,6 +342,43 @@ impl FlowTracker {
         flows.get(&reversed).map(|c| c.conn.clone())
     }
 
+    /// Adds traffic to the stored connection matching `flow_key` or its reverse. Adding to the
+    /// copy returned by `lookup_connection` would not reach the tracker.
+    pub fn add_connection_bytes(&self, flow_key: FlowKey, sent: i64, received: i64) {
+        let mut flows = self.flows.lock();
+        let key = if flows.contains_key(&flow_key) {
+            flow_key
+        } else {
+            FlowKey {
+                protocol: flow_key.protocol,
+                local_address: flow_key.remote_address,
+                local_port: flow_key.remote_port,
+                remote_address: flow_key.local_address,
+                remote_port: flow_key.local_port,
+            }
+        };
+        if let Some(tracked) = flows.get_mut(&key) {
+            tracked.conn.add_bytes_sent(sent);
+            tracked.conn.add_bytes_received(received);
+        }
+    }
+
+    /// The tick count the connection's process name was read at, for the traffic monitor.
+    pub fn identified_at_tick_ms(&self, flow_key: FlowKey) -> Option<i64> {
+        let flows = self.flows.lock();
+        if let Some(tracked) = flows.get(&flow_key) {
+            return tracked.identified_at_ms;
+        }
+        let reversed = FlowKey {
+            protocol: flow_key.protocol,
+            local_address: flow_key.remote_address,
+            local_port: flow_key.remote_port,
+            remote_address: flow_key.local_address,
+            remote_port: flow_key.local_port,
+        };
+        flows.get(&reversed).and_then(|tracked| tracked.identified_at_ms)
+    }
+
     pub fn get_active_connections(&self) -> Vec<ConnectionInfo> {
         self.flows
             .lock()

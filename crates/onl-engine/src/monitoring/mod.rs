@@ -1,4 +1,7 @@
 pub mod connection_logger;
+pub mod dns_domain_cache;
+pub mod dns_resolver;
+pub mod dns_response_parser;
 pub mod held_process;
 pub mod network_watcher;
 pub mod nlm_networks;
@@ -9,6 +12,9 @@ pub mod service_hosts;
 pub mod traffic_monitor;
 
 pub use connection_logger::{ConnectionLogEntry, ConnectionLogger};
+pub use dns_domain_cache::DnsDomainCache;
+pub use dns_resolver::DnsResolver;
+pub use dns_response_parser::{DnsRecord, DnsResponseParser};
 pub use held_process::HeldState;
 pub use network_watcher::NetworkWatcher;
 pub use process_token::TokenCheckCacheFn;

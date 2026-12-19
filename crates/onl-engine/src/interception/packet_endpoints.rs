@@ -3,7 +3,7 @@ use std::net::IpAddr;
 
 /// A packet key is (source, destination). Outbound packets leave from the local end and
 /// inbound packets arrive from the remote end, so the sides swap with direction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PacketEndpoints {
     pub local_address: IpAddr,
     pub local_port: u16,
