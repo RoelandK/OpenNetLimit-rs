@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "onl_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "onl"
 path = "src/main.rs"
@@ -13,3 +17,4 @@ onl-core = { path = "../onl-core" }
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
+sha2.workspace = true
