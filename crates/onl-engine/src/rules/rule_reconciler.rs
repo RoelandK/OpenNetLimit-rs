@@ -1,0 +1,612 @@
+use super::quota_tracker::QuotaTracker;
+use super::rule_engine::RuleEngine;
+use crate::interception::FlowTracker;
+use crate::monitoring::{ProcessProtection, ProtectedProcesses, ServiceHostsSource, TokenCheck};
+use crate::rate_limiting::ProcessRateLimiter;
+use chrono::Utc;
+use onl_core::models::{BandwidthRule, NetworkState, QuotaAction, RuleAction, RuleDirection, TrafficPriority};
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Weak};
+use uuid::Uuid;
+
+pub type TokenCheckFn = Arc<dyn Fn(u32) -> TokenCheck + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Policy {
+    download: i64,
+    upload: i64,
+    drop: bool,
+    priority: TrafficPriority,
+}
+
+impl Policy {
+    fn blocked() -> Self {
+        Self {
+            download: 0,
+            upload: 0,
+            drop: true,
+            priority: TrafficPriority::Normal,
+        }
+    }
+}
+
+struct ReconcilerInner {
+    /// An active rule names a service, as of the last reconcile.
+    service_ruled: bool,
+    /// The process each limit set here was meant for.
+    applied: HashMap<u32, (String, Option<String>)>,
+    /// Active rules whose quota is used up and blocks or throttles, as of the last reconcile.
+    used_up_quotas: Vec<BandwidthRule>,
+    /// The active rules at the last reconcile, and whether each one's quota was used up.
+    inputs: HashSet<(Uuid, bool)>,
+}
+
+/// Applies the matching rules to processes' rate limits: on rule changes, when a process opens
+/// a flow, and on a timer for schedule/network/quota transitions.
+pub struct RuleReconciler {
+    rule_engine: Arc<RuleEngine>,
+    rate_limiter: ProcessRateLimiter,
+    flow_tracker: Arc<FlowTracker>,
+    quota_tracker: Option<Arc<QuotaTracker>>,
+    service_hosts: Option<Arc<dyn ServiceHostsSource>>,
+    token_check: Option<TokenCheckFn>,
+    inner: Mutex<ReconcilerInner>,
+}
+
+impl RuleReconciler {
+    pub fn new(
+        rule_engine: Arc<RuleEngine>,
+        rate_limiter: ProcessRateLimiter,
+        flow_tracker: Arc<FlowTracker>,
+        quota_tracker: Option<Arc<QuotaTracker>>,
+        service_hosts: Option<Arc<dyn ServiceHostsSource>>,
+        token_check: Option<TokenCheckFn>,
+    ) -> Arc<Self> {
+        let reconciler = Arc::new(Self {
+            rule_engine,
+            rate_limiter,
+            flow_tracker: flow_tracker.clone(),
+            quota_tracker,
+            service_hosts,
+            token_check,
+            inner: Mutex::new(ReconcilerInner {
+                service_ruled: false,
+                applied: HashMap::new(),
+                used_up_quotas: Vec::new(),
+                inputs: HashSet::new(),
+            }),
+        });
+        let weak: Weak<RuleReconciler> = Arc::downgrade(&reconciler);
+        flow_tracker.on_flow_registered(Arc::new(move |process_id, process_name, process_path| {
+            if let Some(this) = weak.upgrade() {
+                this.ensure_limit(process_id, process_name, process_path);
+            }
+        }));
+        reconciler
+    }
+
+    pub fn reconcile(&self) {
+        let mut inner = self.inner.lock();
+        let rules = self.rule_engine.get_all_rules();
+        let network = self.rule_engine.network();
+        let now = Utc::now();
+        let used_up = self.used_up_quotas(&rules, network.as_ref());
+        inner.inputs = inputs(&rules, &used_up, network.as_ref(), now);
+        inner.service_ruled = rules
+            .iter()
+            .any(|r| r.service_name.is_some() && r.is_active_at(now, network.as_ref()));
+        inner.used_up_quotas = used_up;
+
+        let connections = self.flow_tracker.get_active_connections();
+        let mut connected = HashSet::new();
+        let mut processes_with_limits = HashSet::new();
+
+        for conn in &connections {
+            connected.insert(conn.process_id);
+            if let Some(policy) = self.policy_for(
+                conn.process_id,
+                &conn.process_name,
+                conn.process_path.as_deref(),
+                &inner.used_up_quotas,
+            ) {
+                Self::apply(&self.rate_limiter, &mut inner, conn.process_id, &conn.process_name, conn.process_path.as_deref(), policy);
+                processes_with_limits.insert(conn.process_id);
+            }
+        }
+
+        for process_id in &connected {
+            if !processes_with_limits.contains(process_id) && self.rate_limiter.has_limit(*process_id) {
+                self.rate_limiter.remove_limit(*process_id);
+                inner.applied.remove(process_id);
+            }
+        }
+
+        let applied_snapshot: Vec<(u32, (String, Option<String>))> =
+            inner.applied.iter().map(|(pid, p)| (*pid, p.clone())).collect();
+        for (process_id, (name, path)) in applied_snapshot {
+            if connected.contains(&process_id) {
+                continue;
+            }
+            if let Some(policy) = self.policy_for(process_id, &name, path.as_deref(), &inner.used_up_quotas) {
+                Self::enforce(&self.rate_limiter, process_id, policy);
+            } else {
+                self.rate_limiter.remove_limit(process_id);
+                inner.applied.remove(&process_id);
+            }
+        }
+        drop(inner);
+        self.update_fast_refresh();
+    }
+
+    /// Runs after a rule is added, edited or removed. Quota state is brought up to date first,
+    /// so a used-up quota that was pointed at another app or given a higher limit stops blocking
+    /// with the edit instead of at the next quota update.
+    pub fn reconcile_after_rule_change(&self) {
+        if let Some(quota_tracker) = &self.quota_tracker {
+            quota_tracker.update();
+        }
+        self.reconcile();
+    }
+
+    /// Reconciles when a rule's schedule, active dates or network switched it on or off, or a
+    /// quota ran out or was reset, since the last pass. Returns true when it reconciled.
+    pub fn reconcile_if_changed(&self) -> bool {
+        let changed = {
+            let inner = self.inner.lock();
+            let rules = self.rule_engine.get_all_rules();
+            let network = self.rule_engine.network();
+            let used_up = self.used_up_quotas(&rules, network.as_ref());
+            inputs(&rules, &used_up, network.as_ref(), Utc::now()) != inner.inputs
+        };
+        if changed {
+            self.reconcile();
+        }
+        changed
+    }
+
+    /// Applies the matching rule's limit when a process that has none opens a flow.
+    pub fn ensure_limit(&self, process_id: u32, process_name: &str, process_path: Option<&str>) {
+        {
+            let mut inner = self.inner.lock();
+            if self.rate_limiter.has_limit(process_id) {
+                match inner.applied.get(&process_id) {
+                    Some(holder) if is_same_process(holder, process_name, process_path) => return,
+                    None => return,
+                    Some(_) => {
+                        self.rate_limiter.remove_limit(process_id);
+                        inner.applied.remove(&process_id);
+                    }
+                }
+            }
+            let used_up = inner.used_up_quotas.clone();
+            if let Some(policy) = self.policy_for(process_id, process_name, process_path, &used_up) {
+                Self::apply(&self.rate_limiter, &mut inner, process_id, process_name, process_path, policy);
+            }
+        }
+        self.update_fast_refresh();
+    }
+
+    fn update_fast_refresh(&self) {
+        let Some(service_hosts) = &self.service_hosts else {
+            return;
+        };
+        let inner = self.inner.lock();
+        // Windows' own svchost only: someone's program named svchost.exe elsewhere runs no services.
+        let mut fast_refresh = inner.service_ruled;
+        if !fast_refresh {
+            fast_refresh = inner
+                .applied
+                .values()
+                .any(|(name, path)| BandwidthRule::is_service_host(name, path.as_deref()));
+        }
+        drop(inner);
+        service_hosts.set_fast_refresh(fast_refresh);
+    }
+
+    fn apply(
+        rate_limiter: &ProcessRateLimiter,
+        inner: &mut ReconcilerInner,
+        process_id: u32,
+        process_name: &str,
+        process_path: Option<&str>,
+        policy: Policy,
+    ) {
+        Self::enforce(rate_limiter, process_id, policy);
+        inner
+            .applied
+            .insert(process_id, (process_name.to_string(), process_path.map(str::to_string)));
+    }
+
+    fn enforce(rate_limiter: &ProcessRateLimiter, process_id: u32, policy: Policy) {
+        if policy.drop {
+            rate_limiter.block(process_id);
+        } else {
+            rate_limiter.set_limit(process_id, policy.download, policy.upload);
+            rate_limiter.set_priority(process_id, policy.priority);
+        }
+    }
+
+    /// What the process gets: a used-up quota that blocks wins, then the tighter of its limit
+    /// rule and any used-up quota that throttles. Windows' own processes get nothing.
+    fn policy_for(
+        &self,
+        process_id: u32,
+        process_name: &str,
+        process_path: Option<&str>,
+        used_up_quotas: &[BandwidthRule],
+    ) -> Option<Policy> {
+        let services = self
+            .service_hosts
+            .as_ref()
+            .and_then(|hosts| hosts.resolve(process_id, process_name));
+        let token_check = if ProtectedProcesses::may_be_protected(process_name) {
+            self.token_check
+                .as_ref()
+                .map(|check| check(process_id))
+                .unwrap_or(TokenCheck::NotChecked)
+        } else {
+            TokenCheck::NotChecked
+        };
+        if ProtectedProcesses::of(process_name, services.as_deref(), process_path, token_check)
+            != ProcessProtection::None
+        {
+            return None;
+        }
+        let mut policy = self.rule_limit_for(process_name, process_path, services.as_deref());
+        for rule in used_up_quotas {
+            if !rule
+                .matches_process_services(process_name, process_path, services.as_deref())
+            {
+                continue;
+            }
+            let Some(quota) = &rule.quota else { continue };
+            if quota.on_exceeded == QuotaAction::Block {
+                return Some(Policy::blocked());
+            }
+            policy = throttle(policy, quota.throttle_bytes_per_second);
+        }
+        policy
+    }
+
+    fn rule_limit_for(
+        &self,
+        process_name: &str,
+        process_path: Option<&str>,
+        services: Option<&[String]>,
+    ) -> Option<Policy> {
+        let network = self.rule_engine.network();
+        let rule = self
+            .rule_engine
+            .find_process_wide_rule(process_name, process_path, services)?;
+        if rule.action == RuleAction::Block || !rule.is_active_now_on(network.as_ref()) {
+            return None;
+        }
+        // An Allow rule sets no rates, only how the app shares the whole-PC limit.
+        let limits = rule.action == RuleAction::Limit;
+        let download = if limits && matches!(rule.direction, RuleDirection::Both | RuleDirection::Download) {
+            rule.download_bytes_per_second
+        } else {
+            0
+        };
+        let upload = if limits && matches!(rule.direction, RuleDirection::Both | RuleDirection::Upload) {
+            rule.upload_bytes_per_second
+        } else {
+            0
+        };
+        if download > 0 || upload > 0 || rule.traffic_priority != TrafficPriority::Normal {
+            Some(Policy {
+                download,
+                upload,
+                drop: false,
+                priority: rule.traffic_priority,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn used_up_quotas(&self, rules: &[BandwidthRule], network: Option<&NetworkState>) -> Vec<BandwidthRule> {
+        let Some(quota_tracker) = &self.quota_tracker else {
+            return Vec::new();
+        };
+        // A state only counts for the apps it was measured on.
+        let used_up: HashMap<Uuid, _> = quota_tracker
+            .get_all_quota_states()
+            .into_iter()
+            .filter(|s| s.is_exceeded)
+            .map(|s| (s.rule_id, s))
+            .collect();
+        let now = Utc::now();
+        rules
+            .iter()
+            .filter(|r| {
+                let Some(quota) = &r.quota else { return false };
+                used_up.get(&r.id).is_some_and(|state| state.is_for(r))
+                    && matches!(quota.on_exceeded, QuotaAction::Block | QuotaAction::Throttle)
+                    && r.is_active_at(now, network)
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+fn inputs(
+    rules: &[BandwidthRule],
+    used_up_quotas: &[BandwidthRule],
+    network: Option<&NetworkState>,
+    now: chrono::DateTime<Utc>,
+) -> HashSet<(Uuid, bool)> {
+    let used_up: HashSet<Uuid> = used_up_quotas.iter().map(|r| r.id).collect();
+    rules
+        .iter()
+        .filter(|r| r.is_active_at(now, network))
+        .map(|r| (r.id, used_up.contains(&r.id)))
+        .collect()
+}
+
+fn throttle(policy: Option<Policy>, bytes_per_second: i64) -> Option<Policy> {
+    if bytes_per_second <= 0 {
+        return policy;
+    }
+    match policy {
+        None => Some(Policy {
+            download: bytes_per_second,
+            upload: bytes_per_second,
+            drop: false,
+            priority: TrafficPriority::Normal,
+        }),
+        Some(current) => Some(Policy {
+            download: tighter(current.download, bytes_per_second),
+            upload: tighter(current.upload, bytes_per_second),
+            ..current
+        }),
+    }
+}
+
+fn tighter(limit: i64, throttle: i64) -> i64 {
+    if limit > 0 {
+        limit.min(throttle)
+    } else {
+        throttle
+    }
+}
+
+fn is_same_process(holder: &(String, Option<String>), process_name: &str, process_path: Option<&str>) -> bool {
+    holder.0.eq_ignore_ascii_case(process_name)
+        && (holder.1.is_none()
+            || process_path.is_none()
+            || holder
+                .1
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(process_path.unwrap_or(""))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::monitoring::TrafficUsageSource;
+    use onl_core::models::{FlowKey, ProcessTrafficInfo, QuotaConfig, QuotaPeriod, TransportProtocol};
+    use parking_lot::Mutex as PMutex;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::time::Duration;
+
+    struct FakeTraffic {
+        totals: PMutex<Vec<ProcessTrafficInfo>>,
+    }
+
+    impl TrafficUsageSource for FakeTraffic {
+        fn get_all_processes(&self) -> Vec<ProcessTrafficInfo> {
+            self.totals.lock().clone()
+        }
+    }
+
+    struct FakeServiceHosts {
+        map: PMutex<HashMap<u32, Vec<String>>>,
+    }
+
+    impl ServiceHostsSource for FakeServiceHosts {
+        fn services_in(&self, process_id: u32) -> Option<Vec<String>> {
+            self.map.lock().get(&process_id).cloned()
+        }
+
+        fn resolve(&self, process_id: u32, _process_name: &str) -> Option<Vec<String>> {
+            self.map.lock().get(&process_id).cloned()
+        }
+
+        fn refresh(&self) {}
+    }
+
+    fn flow(local_port: u16) -> FlowKey {
+        FlowKey {
+            protocol: TransportProtocol::Tcp,
+            local_address: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)),
+            local_port,
+            remote_address: IpAddr::V4(Ipv4Addr::new(93, 184, 215, 14)),
+            remote_port: 443,
+        }
+    }
+
+    fn limit_rule(name: &str, down: i64, up: i64) -> BandwidthRule {
+        let mut r = BandwidthRule::default();
+        r.name = name.to_string();
+        r.process_name = Some(name.to_string());
+        r.action = RuleAction::Limit;
+        r.direction = RuleDirection::Both;
+        r.download_bytes_per_second = down;
+        r.upload_bytes_per_second = up;
+        r
+    }
+
+    struct Harness {
+        engine: Arc<RuleEngine>,
+        limiter: ProcessRateLimiter,
+        flows: Arc<FlowTracker>,
+        reconciler: Arc<RuleReconciler>,
+        traffic: Arc<FakeTraffic>,
+        quota: Arc<QuotaTracker>,
+    }
+
+    fn harness_with(service_hosts: Option<Arc<dyn ServiceHostsSource>>) -> Harness {
+        let engine = Arc::new(RuleEngine::new());
+        let limiter = ProcessRateLimiter::new();
+        let flows = Arc::new(FlowTracker::new());
+        let traffic = Arc::new(FakeTraffic { totals: PMutex::new(Vec::new()) });
+        let quota = Arc::new(QuotaTracker::new(engine.clone(), traffic.clone()));
+        let reconciler = RuleReconciler::new(
+            engine.clone(),
+            limiter.clone(),
+            flows.clone(),
+            Some(quota.clone()),
+            service_hosts,
+            None,
+        );
+        Harness { engine, limiter, flows, reconciler, traffic, quota }
+    }
+
+    fn harness() -> Harness {
+        harness_with(None)
+    }
+
+    #[test]
+    fn limit_rule_applies_to_new_flow_immediately() {
+        let h = harness();
+        let rule = h.engine.add_rule(limit_rule("steam", 100_000, 50_000)).unwrap();
+        h.reconciler.reconcile_after_rule_change();
+        h.flows.register_flow(flow(50000), 100, "steam", Some(r"C:\steam.exe"), None, None);
+        assert_eq!(h.limiter.try_get_limit(100), Some((100_000, 50_000)));
+        assert!(h.limiter.has_limit(100));
+
+        // Removing the rule drops the limit even when the app has no open connections.
+        h.flows.unregister_flow(flow(50000));
+        h.flows.forget_process(100, None, None);
+        h.engine.remove_rule(rule.id);
+        h.reconciler.reconcile_after_rule_change();
+        assert!(!h.limiter.has_limit(100));
+    }
+
+    #[test]
+    fn block_rule_is_enforced_per_packet_not_as_a_rate_limiter_block() {
+        // A Block rule is matched in the packet loop; the reconciler only manages rate limits
+        // and quota blocks. So a Block rule must not leave a limiter entry behind.
+        let h = harness();
+        let mut rule = limit_rule("steam", 0, 0);
+        rule.action = RuleAction::Block;
+        h.engine.add_rule(rule).unwrap();
+        h.reconciler.reconcile_after_rule_change();
+        h.flows.register_flow(flow(50000), 100, "steam", None, None, None);
+        assert!(!h.limiter.has_limit(100));
+        assert!(h.engine.find_matching_rule("steam", None, None).unwrap().action == RuleAction::Block);
+    }
+
+    #[test]
+    fn protected_windows_processes_get_no_limit() {
+        let h = harness();
+        h.engine.add_rule(limit_rule("lsass", 1000, 0)).unwrap();
+        h.reconciler.reconcile();
+        h.flows.register_flow(flow(50000), 300, "lsass", Some(r"C:\Windows\System32\lsass.exe"), None, None);
+        assert!(!h.limiter.has_limit(300));
+        // A copy outside System32 is just an app.
+        h.flows.register_flow(flow(50001), 301, "lsass", Some(r"C:\Temp\lsass.exe"), None, None);
+        assert!(h.limiter.has_limit(301));
+        // svchost without a known service list is protected.
+        h.engine.add_rule(limit_rule("svchost", 1000, 0)).ok();
+        h.flows.register_flow(flow(50002), 302, "svchost", Some(r"C:\Windows\System32\svchost.exe"), None, None);
+        assert!(!h.limiter.has_limit(302));
+    }
+
+    #[test]
+    fn service_rules_use_service_hosts() {
+        let hosts = Arc::new(FakeServiceHosts { map: Mutex::new(HashMap::new()) });
+        hosts.map.lock().insert(400, vec!["BITS".to_string()]);
+        hosts.map.lock().insert(401, vec!["Dnscache".to_string()]);
+        let h = harness_with(Some(hosts));
+        let mut rule = BandwidthRule::default();
+        rule.name = "BITS".into();
+        rule.service_name = Some("BITS".into());
+        rule.action = RuleAction::Limit;
+        rule.direction = RuleDirection::Both;
+        rule.download_bytes_per_second = 1234;
+        h.engine.add_rule(rule).unwrap();
+        h.reconciler.reconcile_after_rule_change();
+        h.flows.register_flow(flow(1), 400, "svchost", Some(r"C:\Windows\System32\svchost.exe"), None, None);
+        assert_eq!(h.limiter.try_get_limit(400), Some((1234, 0)));
+        // The svchost carrying DNS is protected, even if a BITS rule matched it.
+        h.flows.register_flow(flow(2), 401, "svchost", Some(r"C:\Windows\System32\svchost.exe"), None, None);
+        assert!(!h.limiter.has_limit(401));
+    }
+
+    #[test]
+    fn allow_rule_sets_priority_only() {
+        let h = harness();
+        let mut rule = limit_rule("zoom", 0, 0);
+        rule.action = RuleAction::Allow;
+        rule.traffic_priority = TrafficPriority::High;
+        h.engine.add_rule(rule).unwrap();
+        h.reconciler.reconcile_after_rule_change();
+        h.flows.register_flow(flow(1), 500, "zoom", None, None, None);
+        assert!(h.limiter.has_limit(500));
+        assert!(!h.limiter.has_rate_limit(500));
+        assert_eq!(h.limiter.priority_of(500), TrafficPriority::High);
+    }
+
+    #[test]
+    fn used_up_quota_blocks_and_throttles() {
+        let h = harness();
+        let mut rule = limit_rule("steam", 500_000, 0);
+        rule.quota = Some(QuotaConfig {
+            limit_bytes: 1000,
+            period: QuotaPeriod::Daily,
+            on_exceeded: QuotaAction::Block,
+            throttle_bytes_per_second: 0,
+            warning_percent: 80,
+        });
+        let rule = h.engine.add_rule(rule).unwrap();
+        h.flows.register_flow(flow(1), 600, "steam", None, None, None);
+        *h.traffic.totals.lock() = vec![ProcessTrafficInfo {
+            process_id: 600,
+            process_name: "steam".into(),
+            total_bytes_received: 1500,
+            ..Default::default()
+        }];
+        h.quota.update();
+        h.reconciler.reconcile();
+        assert!(h.limiter.is_blocked(600));
+
+        // Raising the quota and setting it to throttle: tighter of rule limit and throttle.
+        let mut throttled = rule.clone();
+        throttled.quota.as_mut().unwrap().limit_bytes = 10_000;
+        throttled.quota.as_mut().unwrap().on_exceeded = QuotaAction::Throttle;
+        throttled.quota.as_mut().unwrap().throttle_bytes_per_second = 20_000;
+        h.engine.update_rule(throttled).unwrap();
+        *h.traffic.totals.lock() = vec![ProcessTrafficInfo {
+            process_id: 600,
+            process_name: "steam".into(),
+            total_bytes_received: 15_000,
+            ..Default::default()
+        }];
+        h.reconciler.reconcile_after_rule_change();
+        assert!(!h.limiter.is_blocked(600));
+        assert_eq!(h.limiter.try_get_limit(600), Some((20_000, 20_000)));
+        assert!(h.limiter.try_reserve(600, 10, false, Duration::from_secs(1)).is_some());
+    }
+
+    #[test]
+    fn reconcile_if_changed_detects_network_rule_switching() {
+        let h = harness();
+        let mut rule = limit_rule("steam", 5000, 0);
+        rule.metered_only = true;
+        h.engine.add_rule(rule).unwrap();
+        h.engine.set_network(Some(NetworkState { metered: false, network_names: vec![] }));
+        h.reconciler.reconcile();
+        assert!(!h.reconciler.reconcile_if_changed());
+        h.flows.register_flow(flow(1), 700, "steam", None, None, None);
+        assert!(!h.limiter.has_limit(700));
+        h.engine.set_network(Some(NetworkState { metered: true, network_names: vec![] }));
+        assert!(h.reconciler.reconcile_if_changed());
+        assert_eq!(h.limiter.try_get_limit(700), Some((5000, 0)));
+        h.engine.set_network(Some(NetworkState { metered: false, network_names: vec![] }));
+        assert!(h.reconciler.reconcile_if_changed());
+        assert!(!h.limiter.has_limit(700));
+    }
+}
