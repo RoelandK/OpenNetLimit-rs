@@ -217,6 +217,8 @@ pub struct OnlApp {
     pub sort_dir: SortDirection,
     pub process_search: String,
     pub active_only: bool,
+    /// Column widths of the Applications table: resizable, saved per user (see `table_columns`).
+    pub columns: crate::table_columns::ProcessColumns,
     pub total_down: i64,
     pub total_up: i64,
     pub chart_down: VecDeque<f64>,
@@ -327,6 +329,7 @@ impl OnlApp {
             sort_dir: SortDirection::Descending,
             process_search: String::new(),
             active_only: false,
+            columns: crate::table_columns::ProcessColumns::load(),
             total_down: 0,
             total_up: 0,
             chart_down: VecDeque::new(),
@@ -399,6 +402,17 @@ impl OnlApp {
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(text(lang, "Main_WindowTitle")));
         app
+    }
+
+    /// Relaunches this program elevated through the UAC prompt and closes this window when
+    /// Windows accepts the request.
+    pub fn relaunch_as_admin(&mut self, ctx: &egui::Context) {
+        if win_ffi::relaunch_as_admin() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else {
+            self.diagnostics_message = Some((text(self.lang, "AdminBanner_RestartFailed"), true));
+            self.diagnostics_detail = None;
+        }
     }
 
     pub fn send(&self, job: Job) {
@@ -952,11 +966,14 @@ impl eframe::App for OnlApp {
         let p = self.palette();
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.window).inner_margin(Margin::symmetric(16, 10)))
-            .show(root, |ui| match self.tab {
-                Tab::Realtime => ui::realtime::show(self, ui),
-                Tab::Rules => ui::rules_tab::show(self, ui),
-                Tab::History => ui::history_tab::show(self, ui),
-                Tab::Settings => ui::settings_tab::show(self, ui),
+            .show(root, |ui| {
+                ui::draw_admin_banner(self, ui);
+                match self.tab {
+                    Tab::Realtime => ui::realtime::show(self, ui),
+                    Tab::Rules => ui::rules_tab::show(self, ui),
+                    Tab::History => ui::history_tab::show(self, ui),
+                    Tab::Settings => ui::settings_tab::show(self, ui),
+                }
             });
         ui::dialogs::show(self, &ctx);
 

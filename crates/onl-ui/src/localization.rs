@@ -65,6 +65,12 @@ fn table(lang: Lang) -> &'static [(&'static str, &'static str)] {
 /// Strings for controls the egui port adds that have no counterpart in the WPF resource files
 /// (the Settings tab, text-based import/export and file-dialog titles). Sorted by key.
 pub static EXTRA: &[(&str, &str, &str, &str)] = &[
+    ("AdminBanner_Text", "OpenNetLimit isn't running as administrator. Changes are disabled — restart it as administrator to edit rules, limits and settings.", "¿OpenNetLimit no se está ejecutando como administrador? Los cambios están deshabilitados: reinícialo como administrador para editar reglas, límites y configuración.", "OpenNetLimit 当前未以管理员身份运行，更改已禁用。请以管理员身份重新启动以编辑规则、限制和设置。"),
+    ("AdminBanner_Button", "Restart as administrator", "Reiniciar como administrador", "以管理员身份重新启动"),
+    ("AdminBanner_RestartFailed", "OpenNetLimit couldn't restart as administrator (the elevation prompt was cancelled or denied).", "OpenNetLimit no pudo reiniciarse como administrador (se canceló o denegó el aviso de elevación).", "OpenNetLimit 无法以管理员身份重新启动（提升权限提示被取消或拒绝）。"),
+    ("Columns_Reset", "Reset columns", "Restablecer columnas", "重置列宽"),
+    ("Columns_ResizeHint", "Drag to resize this column. Double-click to reset all columns to their designed widths.", "Arrastra para cambiar el ancho de esta columna. Haz doble clic para restablecer todas las columnas.", "拖动以调整此列宽度。双击可将所有列恢复为默认宽度。"),
+    ("Menu_RestartAsAdmin", "Restart as administrator…", "Reiniciar como administrador…", "以管理员身份重新启动…"),
     ("Action_Close", "Close", "Cerrar", "关闭"),
     ("Action_Copy", "Copy", "Copiar", "复制"),
     ("Action_Import", "Import", "Importar", "导入"),

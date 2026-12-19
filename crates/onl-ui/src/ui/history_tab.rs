@@ -83,10 +83,10 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
             ui.set_width(ui.available_width());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(RichText::new(text(lang, "History_Sent")).size(12.0).color(p.muted));
-                ui.label(RichText::new("■").size(13.0).color(p.upload));
+                ui.label(RichText::new("●").size(13.0).color(p.upload));
                 ui.add_space(10.0);
                 ui.label(RichText::new(text(lang, "History_Received")).size(12.0).color(p.muted));
-                ui.label(RichText::new("■").size(13.0).color(p.download));
+                ui.label(RichText::new("●").size(13.0).color(p.download));
             });
             ui.add_space(2.0);
             if entries.is_empty() {

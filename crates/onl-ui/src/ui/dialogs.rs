@@ -281,7 +281,7 @@ fn draw_ask_panel(app: &mut OnlApp, ctx: &egui::Context) {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(app.ask_index > 0, compact_button("◀"))
+                    .add_enabled(app.ask_index > 0, compact_button("<"))
                     .on_hover_text(text(lang, "Ask_Previous"))
                     .clicked()
                 {
@@ -293,7 +293,7 @@ fn draw_ask_panel(app: &mut OnlApp, ctx: &egui::Context) {
                         .color(p.muted),
                 );
                 if ui
-                    .add_enabled(app.ask_index + 1 < count, compact_button("▶"))
+                    .add_enabled(app.ask_index + 1 < count, compact_button(">"))
                     .on_hover_text(text(lang, "Ask_Next"))
                     .clicked()
                 {

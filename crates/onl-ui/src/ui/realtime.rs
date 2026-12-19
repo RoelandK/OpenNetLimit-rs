@@ -5,10 +5,11 @@ use crate::app::OnlApp;
 use crate::format;
 use crate::localization::text;
 use crate::process_view::{matches_process_filter, RowActionKind, SortColumn, SortDirection};
+use crate::table_columns;
 use crate::rules_view::priority_name;
 use crate::ui::{self, cell, compact_button, eyebrow, section_title, subtitle};
 use crate::worker::Job;
-use eframe::egui::{self, Align, CornerRadius, Frame, Id, Layout, Margin, RichText, ScrollArea, Sense, Stroke, Ui};
+use eframe::egui::{self, pos2, Align, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
 use egui_plot::{Line, Plot, PlotPoints};
 use onl_core::models::TrafficPriority;
 use onl_core::{format_bytes, format_rate};
@@ -33,7 +34,7 @@ struct RowAction {
     priority: Option<TrafficPriority>,
 }
 
-struct Widths {
+struct ColumnWidths {
     expand: f32,
     name: f32,
     pid: f32,
@@ -46,19 +47,19 @@ struct Widths {
     block: f32,
 }
 
-fn widths(total: f32) -> Widths {
-    let expand = 24.0;
-    let pid = 42.0;
-    let down = 72.0;
-    let up = 72.0;
-    let total_down = 78.0;
-    let total_up = 74.0;
-    let limit = 152.0;
-    let priority = 84.0;
-    let block = 66.0;
-    let fixed = expand + pid + down + up + total_down + total_up + limit + priority + block;
-    let name = (total - fixed).max(92.0);
-    Widths { expand, name, pid, down, up, total_down, total_up, limit, priority, block }
+fn column_widths(eff: &[f32; table_columns::COLUMN_COUNT]) -> ColumnWidths {
+    ColumnWidths {
+        expand: eff[table_columns::COL_EXPAND],
+        name: eff[table_columns::COL_NAME],
+        pid: eff[table_columns::COL_PID],
+        down: eff[table_columns::COL_DOWN],
+        up: eff[table_columns::COL_UP],
+        total_down: eff[table_columns::COL_TOTAL_DOWN],
+        total_up: eff[table_columns::COL_TOTAL_UP],
+        limit: eff[table_columns::COL_LIMIT],
+        priority: eff[table_columns::COL_PRIORITY],
+        block: eff[table_columns::COL_BLOCK],
+    }
 }
 
 pub fn show(app: &mut OnlApp, ui: &mut Ui) {
@@ -160,10 +161,10 @@ fn draw_chart(app: &OnlApp, ui: &mut Ui, height: f32) {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 eyebrow(ui, &p, &text(lang, "Chart_WindowLabel"));
                 ui.label(RichText::new(text(lang, "Chart_Upload")).size(11.0).color(p.muted));
-                ui.label(RichText::new("━").size(13.0).color(p.upload));
+                ui::status_dot(ui, p.upload, 14.0);
                 ui.add_space(6.0);
                 ui.label(RichText::new(text(lang, "Chart_Download")).size(11.0).color(p.muted));
-                ui.label(RichText::new("━").size(13.0).color(p.download));
+                ui::status_dot(ui, p.download, 14.0);
             });
         });
         let max_v = app
@@ -208,6 +209,13 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
     let lang = app.lang;
     let edit_hint = app.edit_hint();
     let can_edit = edit_hint.is_none();
+    let admin_restart_needed = !app.is_admin && !app.backend.is_demo();
+    let disabled_hint = edit_hint.clone().unwrap_or_default();
+    let mut relaunch_admin = false;
+    let mut reset_columns_requested = false;
+    let mut drags: Vec<(usize, f32)> = Vec::new();
+    let mut drag_done = false;
+    let mut table_avail = 0.0_f32;
     let card_h = ui.available_height().max(180.0);
     let mut actions: Vec<RowAction> = Vec::new();
     let mut sort_click: Option<SortColumn> = None;
@@ -272,6 +280,14 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
                                 &p,
                                 &crate::localization::format(lang, "StatusBar_ActiveRules", &[&app.active_rule_count.to_string()]),
                             );
+                            if app.columns.customized
+                                && ui
+                                    .add(compact_button(text(lang, "Columns_Reset")))
+                                    .on_hover_text(text(lang, "Columns_ResizeHint"))
+                                    .clicked()
+                            {
+                                reset_columns_requested = true;
+                            }
                         });
                     });
                 });
@@ -288,48 +304,92 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
                 .filter(|(_, r)| matches_process_filter(r, &app.process_search, app.active_only, now))
                 .map(|(i, _)| i)
                 .collect();
-            let total_w = (ui.available_width() - 14.0).max(640.0);
-            let c = widths(total_w);
+            let card_avail = ui.available_width();
+            table_avail = (card_avail - 8.0).max(240.0);
+            let (eff, total_w) = app.columns.effective(table_avail);
+            let c = column_widths(&eff);
+            let content_w = total_w + 8.0;
+            let list_h = ui.available_height().max(120.0);
 
-            // Header row
-            Frame::new().fill(p.grid_header).inner_margin(Margin::symmetric(4, 3)).corner_radius(CornerRadius::same(4)).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let sort_arrow = |col: SortColumn, app_col: SortColumn, app_dir: SortDirection| -> &'static str {
-                        if app_col == col {
-                            if app_dir == SortDirection::Ascending { " ▲" } else { " ▼" }
-                        } else {
-                            ""
-                        }
-                    };
-                    let mut header = |ui: &mut Ui, w: f32, label: String, col: Option<SortColumn>| {
-                        cell(ui, w, |ui| {
-                            let text_el = RichText::new(label).size(11.5).color(p.muted).strong();
-                            if let Some(col) = col {
-                                let resp = ui.add(egui::Label::new(text_el).sense(Sense::click()));
-                                if resp.clicked() {
-                                    sort_click = Some(col);
-                                }
+            // Both axes scroll, so no column can be cut off in a narrow window and the header's
+            // resize handles move with the columns.
+            ScrollArea::both()
+                .id_salt("process_list_scroll")
+                .auto_shrink([false, false])
+                .max_height(list_h)
+                .show(ui, |ui| {
+                ui.set_width(content_w);
+                // Header row
+                let header = Frame::new().fill(p.grid_header).inner_margin(Margin::symmetric(4, 3)).corner_radius(CornerRadius::same(4)).show(ui, |ui| {
+                    ui.set_width(total_w);
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let sort_arrow = |col: SortColumn, app_col: SortColumn, app_dir: SortDirection| -> &'static str {
+                            if app_col == col {
+                                if app_dir == SortDirection::Ascending { " ▲" } else { " ▼" }
                             } else {
-                                ui.label(text_el);
+                                ""
                             }
-                        });
-                    };
-                    header(ui, c.expand, String::new(), None);
-                    header(ui, c.name, format!("{}{}", text(lang, "Column_Process"), sort_arrow(SortColumn::Name, app.sort_column, app.sort_dir)), Some(SortColumn::Name));
-                    header(ui, c.pid, format!("{}{}", text(lang, "Column_PID"), sort_arrow(SortColumn::Pid, app.sort_column, app.sort_dir)), Some(SortColumn::Pid));
-                    header(ui, c.down, format!("{}{}", text(lang, "Column_DownloadPerSecond"), sort_arrow(SortColumn::Download, app.sort_column, app.sort_dir)), Some(SortColumn::Download));
-                    header(ui, c.up, format!("{}{}", text(lang, "Column_UploadPerSecond"), sort_arrow(SortColumn::Upload, app.sort_column, app.sort_dir)), Some(SortColumn::Upload));
-                    header(ui, c.total_down, format!("{}{}", text(lang, "Column_TotalDown"), sort_arrow(SortColumn::TotalDown, app.sort_column, app.sort_dir)), Some(SortColumn::TotalDown));
-                    header(ui, c.total_up, format!("{}{}", text(lang, "Column_TotalUp"), sort_arrow(SortColumn::TotalUp, app.sort_column, app.sort_dir)), Some(SortColumn::TotalUp));
-                    header(ui, c.limit, text(lang, "Column_LimitKbps"), None);
-                    header(ui, c.priority, text(lang, "Column_Priority"), None);
-                    header(ui, c.block, String::new(), None);
+                        };
+                        let mut header = |ui: &mut Ui, w: f32, label: String, col: Option<SortColumn>| {
+                            cell(ui, w, |ui| {
+                                let text_el = RichText::new(label).size(11.0).color(p.muted).strong();
+                                if let Some(col) = col {
+                                    let resp = ui.add(egui::Label::new(text_el).truncate().sense(Sense::click()));
+                                    if resp.clicked() {
+                                        sort_click = Some(col);
+                                    }
+                                } else {
+                                    ui.add(egui::Label::new(text_el).truncate());
+                                }
+                            });
+                        };
+                        header(ui, c.expand, String::new(), None);
+                        header(ui, c.name, format!("{}{}", text(lang, "Column_Process"), sort_arrow(SortColumn::Name, app.sort_column, app.sort_dir)), Some(SortColumn::Name));
+                        header(ui, c.pid, format!("{}{}", text(lang, "Column_PID"), sort_arrow(SortColumn::Pid, app.sort_column, app.sort_dir)), Some(SortColumn::Pid));
+                        header(ui, c.down, format!("{}{}", text(lang, "Column_DownloadPerSecond"), sort_arrow(SortColumn::Download, app.sort_column, app.sort_dir)), Some(SortColumn::Download));
+                        header(ui, c.up, format!("{}{}", text(lang, "Column_UploadPerSecond"), sort_arrow(SortColumn::Upload, app.sort_column, app.sort_dir)), Some(SortColumn::Upload));
+                        header(ui, c.total_down, format!("{}{}", text(lang, "Column_TotalDown"), sort_arrow(SortColumn::TotalDown, app.sort_column, app.sort_dir)), Some(SortColumn::TotalDown));
+                        header(ui, c.total_up, format!("{}{}", text(lang, "Column_TotalUp"), sort_arrow(SortColumn::TotalUp, app.sort_column, app.sort_dir)), Some(SortColumn::TotalUp));
+                        header(ui, c.limit, text(lang, "Column_LimitKbps"), None);
+                        header(ui, c.priority, text(lang, "Column_Priority"), None);
+                        header(ui, c.block, String::new(), None);
+                    });
                 });
-            });
 
-            ui.add_space(2.0);
-            let list_h = ui.available_height().max(80.0);
-            ScrollArea::vertical().id_salt("process_list_scroll").auto_shrink([false, false]).max_height(list_h).show(ui, |ui| {
+                // Resize handles along the right edge of every header column: drag to resize,
+                // double-click to restore the designed widths.
+                let header_rect = header.response.rect;
+                let mut x = header_rect.left() + 4.0;
+                for col in 0..table_columns::COLUMN_COUNT - 1 {
+                    x += eff[col];
+                    let handle = Rect::from_min_max(pos2(x - 3.0, header_rect.top()), pos2(x + 3.0, header_rect.bottom()));
+                    let resp = ui.interact(handle, Id::new(("proc_col_handle", col)), Sense::drag());
+                    if resp.hovered() || resp.dragged() {
+                        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                    }
+                    let stroke = Stroke::new(
+                        if resp.dragged() { 2.0 } else if resp.hovered() { 1.5 } else { 1.0 },
+                        if resp.dragged() { p.accent } else if resp.hovered() { p.muted } else { p.grid_line },
+                    );
+                    ui.painter().line_segment([pos2(x, header_rect.top() + 3.0), pos2(x, header_rect.bottom() - 3.0)], stroke);
+                    if resp.dragged() {
+                        let delta = resp.drag_delta().x;
+                        if delta != 0.0 {
+                            drags.push((col, delta));
+                        }
+                    }
+                    if resp.drag_stopped() {
+                        drag_done = true;
+                    }
+                    if resp.double_clicked() {
+                        reset_columns_requested = true;
+                    }
+                    resp.on_hover_text(text(lang, "Columns_ResizeHint"));
+                }
+
+                ui.add_space(2.0);
                 if visible.is_empty() {
                     ui.add_space(24.0);
                     ui.vertical_centered(|ui| {
@@ -346,11 +406,12 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
                         .inner_margin(Margin::symmetric(4, 2))
                         .corner_radius(CornerRadius::same(4))
                         .show(ui, |ui| {
+                            ui.set_width(total_w);
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
                                 // Expand toggle
                                 cell(ui, c.expand, |ui| {
-                                    let glyph = if row.expanded { "▾" } else { "▸" };
-                                    let btn = ui.add(egui::Button::new(RichText::new(glyph).size(12.0).color(if row.expanded { p.accent } else { p.muted })).frame(false).small());
+                                    let btn = ui::expand_toggle(ui, row.expanded, p.muted, p.control_hover, p.accent);
                                     if btn.on_hover_text(text(lang, "Connections_Expand")).clicked() {
                                         toggle_expand = Some(row.pid);
                                     }
@@ -382,12 +443,24 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
                                     let services_clone = if row.services.is_empty() { None } else { Some(row.services.clone()) };
                                     let pid = row.pid;
                                     resp.context_menu(|ui| {
-                                        ui.set_min_width(200.0);
-                                        if ui.add_enabled(can_edit, egui::Button::new(text(lang, "Menu_SetBandwidthLimit"))).clicked() {
+                                        ui.set_min_width(210.0);
+                                        if admin_restart_needed {
+                                            if ui
+                                                .add(egui::Button::new(RichText::new(text(lang, "Menu_RestartAsAdmin")).color(p.accent)))
+                                                .clicked()
+                                            {
+                                                relaunch_admin = true;
+                                                ui.close();
+                                            }
+                                            ui.separator();
+                                        }
+                                        let resp = ui.add_enabled(can_edit, egui::Button::new(text(lang, "Menu_SetBandwidthLimit")));
+                                        let resp = if can_edit { resp } else { resp.on_disabled_hover_text(&disabled_hint) };
+                                        if resp.clicked() {
                                             actions.push(RowAction { kind: RowActionKind::OpenLimit, pid, ..Default::default() });
                                             ui.close();
                                         }
-                                        ui.add_enabled_ui(can_edit, |ui| {
+                                        let resp = ui.add_enabled_ui(can_edit, |ui| {
                                             ui.menu_button(text(lang, "Menu_LimitTo"), |ui| {
                                                 for (label, bytes) in LIMIT_PRESETS {
                                                     if ui.button(*label).clicked() {
@@ -406,8 +479,13 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
                                                 }
                                             });
                                         });
+                                        if !can_edit {
+                                            resp.response.on_disabled_hover_text(&disabled_hint);
+                                        }
                                         let block_label = if row.is_blocked { "Inline_Unblock" } else { "Inline_Block" };
-                                        if ui.add_enabled(can_edit, egui::Button::new(text(lang, block_label))).clicked() {
+                                        let resp = ui.add_enabled(can_edit, egui::Button::new(text(lang, block_label)));
+                                        let resp = if can_edit { resp } else { resp.on_disabled_hover_text(&disabled_hint) };
+                                        if resp.clicked() {
                                             actions.push(RowAction {
                                                 kind: RowActionKind::ToggleBlock,
                                                 pid,
@@ -420,7 +498,9 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
                                             });
                                             ui.close();
                                         }
-                                        if ui.add_enabled(can_edit, egui::Button::new(text(lang, "Menu_RemoveLimit"))).clicked() {
+                                        let resp = ui.add_enabled(can_edit, egui::Button::new(text(lang, "Menu_RemoveLimit")));
+                                        let resp = if can_edit { resp } else { resp.on_disabled_hover_text(&disabled_hint) };
+                                        if resp.clicked() {
                                             actions.push(RowAction {
                                                 kind: RowActionKind::RemoveAll,
                                                 pid,
@@ -462,7 +542,7 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
                                         let hint = row.limit_hint(lang, edit_hint.as_deref());
                                         let down_id = Id::new(("inline_down", row.pid));
                                         let up_id = Id::new(("inline_up", row.pid));
-                                        ui.label(RichText::new("↓").size(12.0).color(p.download));
+                                        ui::arrow_icon(ui, false, p.download);
                                         let down_resp = ui.add(
                                             egui::TextEdit::singleline(&mut row.down_limit_text)
                                                 .id(down_id)
@@ -470,7 +550,7 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
                                                 .font(egui::TextStyle::Small)
                                                 .horizontal_align(Align::RIGHT),
                                         );
-                                        ui.label(RichText::new("↑").size(12.0).color(p.upload));
+                                        ui::arrow_icon(ui, true, p.upload);
                                         let up_resp = ui.add(
                                             egui::TextEdit::singleline(&mut row.up_limit_text)
                                                 .id(up_id)
@@ -651,6 +731,18 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
             });
         });
 
+    // ----- Apply column width changes -------------------------------------------------------
+    if reset_columns_requested {
+        app.columns.reset();
+    } else if !drags.is_empty() {
+        for (col, delta) in drags.drain(..) {
+            app.columns.drag(col, delta, table_avail);
+        }
+        if drag_done {
+            app.columns.save();
+        }
+    }
+
     // ----- Apply deferred UI actions -------------------------------------------------------
     if let Some(pid) = select_pid {
         app.selected_pid = Some(pid);
@@ -685,6 +777,10 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
     }
     if let Some(enabled) = ask_toggle {
         app.send(Job::ToggleAskMode(enabled));
+    }
+    if relaunch_admin {
+        let ctx = ui.ctx().clone();
+        app.relaunch_as_admin(&ctx);
     }
     let lang = app.lang;
     for action in actions {

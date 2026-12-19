@@ -255,6 +255,116 @@ pub fn cell(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
     );
 }
 
+/// A painted triangle toggle for expanding a row's connections. Painted rather than a font glyph
+/// so it renders with every font setup.
+pub fn expand_toggle(ui: &mut Ui, expanded: bool, idle: Color32, hover_bg: Color32, accent: Color32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+    if resp.hovered() || resp.dragged() {
+        ui.painter().rect_filled(rect.shrink(1.0), CornerRadius::same(3), hover_bg);
+    }
+    let color = if expanded || resp.hovered() { accent } else { idle };
+    let c = rect.center();
+    let points = if expanded {
+        vec![
+            egui::pos2(c.x - 4.0, c.y - 2.0),
+            egui::pos2(c.x + 4.0, c.y - 2.0),
+            egui::pos2(c.x, c.y + 3.0),
+        ]
+    } else {
+        vec![
+            egui::pos2(c.x - 2.0, c.y - 4.0),
+            egui::pos2(c.x + 3.0, c.y),
+            egui::pos2(c.x - 2.0, c.y + 4.0),
+        ]
+    };
+    ui.painter().add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+    resp
+}
+
+/// A painted down/up arrow, used before the inline download/upload limit boxes.
+pub fn arrow_icon(ui: &mut Ui, up: bool, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 16.0), egui::Sense::hover());
+    let c = rect.center();
+    let stroke = Stroke::new(1.5, color);
+    if up {
+        ui.painter().line_segment([egui::pos2(c.x, c.y + 4.5), egui::pos2(c.x, c.y - 3.0)], stroke);
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(c.x - 3.5, c.y - 2.0),
+                egui::pos2(c.x + 3.5, c.y - 2.0),
+                egui::pos2(c.x, c.y - 6.0),
+            ],
+            color,
+            Stroke::NONE,
+        ));
+    } else {
+        ui.painter().line_segment([egui::pos2(c.x, c.y - 4.5), egui::pos2(c.x, c.y + 3.0)], stroke);
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(c.x - 3.5, c.y + 2.0),
+                egui::pos2(c.x + 3.5, c.y + 2.0),
+                egui::pos2(c.x, c.y + 6.0),
+            ],
+            color,
+            Stroke::NONE,
+        ));
+    }
+}
+
+/// A painted status dot (font independent).
+pub fn status_dot(ui: &mut Ui, color: Color32, size: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), (size * 0.32).max(2.5), color);
+    resp
+}
+
+/// The header badge: a rounded accent tile with "ON" painted in it.
+pub fn logo_badge(ui: &mut Ui, p: &Palette) {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
+    ui.painter().rect_filled(rect, CornerRadius::same(10), p.accent_soft);
+    ui.painter().circle_stroke(rect.center(), 16.0, Stroke::new(1.0, p.accent));
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        "ON",
+        egui::FontId::proportional(15.0),
+        p.accent,
+    );
+    let _ = resp;
+}
+
+/// A banner shown when the UI isn't elevated: explains why editing controls are disabled and
+/// offers to relaunch with the UAC prompt.
+pub fn draw_admin_banner(app: &mut crate::app::OnlApp, ui: &mut Ui) {
+    if app.is_admin || app.backend.is_demo() {
+        return;
+    }
+    let p = palette(app.theme);
+    let lang = app.lang;
+    let mut restart = false;
+    Frame::new()
+        .fill(p.raised)
+        .stroke(Stroke::new(1.0, p.warning))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                status_dot(ui, p.warning, 16.0);
+                ui.add(egui::Label::new(RichText::new(text(lang, "AdminBanner_Text")).size(12.5).color(p.text)).wrap());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(primary_button(&p, text(lang, "AdminBanner_Button"))).clicked() {
+                        restart = true;
+                    }
+                });
+            });
+        });
+    ui.add_space(6.0);
+    if restart {
+        app.relaunch_as_admin(ui.ctx());
+    }
+}
+
 /// A muted single-line label that truncates and shows the full text on hover.
 pub fn ellipsis_label(ui: &mut Ui, text: &str, color: Color32, size: f32) {
     if text.is_empty() {
@@ -337,13 +447,7 @@ pub fn draw_header(app: &mut crate::app::OnlApp, root: &mut Ui) {
         )
         .show(root, |ui| {
             ui.horizontal(|ui| {
-                Frame::new()
-                    .fill(p.accent_soft)
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(Margin::same(8))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("⇅").size(24.0).strong().color(p.accent));
-                    });
+                logo_badge(ui, &p);
                 ui.add_space(4.0);
                 ui.vertical(|ui| {
                     ui.label(RichText::new(text(lang, "Main_Title")).size(22.0).strong().color(p.text));
@@ -365,7 +469,7 @@ pub fn draw_header(app: &mut crate::app::OnlApp, root: &mut Ui) {
                         .show(ui, |ui| {
                             ui.set_max_width(400.0);
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("●").size(12.0).color(dot_color));
+                                status_dot(ui, dot_color, 14.0);
                                 ui.vertical(|ui| {
                                     eyebrow(ui, &p, &text(lang, "Service_Label"));
                                     ui.label(RichText::new(&pill.text).strong().color(p.text));

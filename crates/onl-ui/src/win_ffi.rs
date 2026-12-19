@@ -139,6 +139,42 @@ mod imp {
         };
         result as usize > 32
     }
+
+    /// Starts a new copy of this program elevated through the UAC prompt (`runas`). Returns true
+    /// when Windows accepted the request, in which case this non-elevated copy should exit.
+    pub fn relaunch_as_admin() -> bool {
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        let op = wide("runas");
+        let file = wide(&exe.to_string_lossy());
+        let args: Vec<String> = std::env::args()
+            .skip(1)
+            .map(|arg| {
+                if arg.contains(' ') || arg.contains('"') {
+                    format!("\"{}\"", arg.replace('"', "\\\""))
+                } else {
+                    arg
+                }
+            })
+            .collect();
+        let params = wide(&args.join(" "));
+        let directory = exe
+            .parent()
+            .map(|p| wide(&p.to_string_lossy()))
+            .unwrap_or_else(|| wide(""));
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                params.as_ptr(),
+                directory.as_ptr(),
+                1,
+            )
+        };
+        result as usize > 32
+    }
 }
 
 #[cfg(not(windows))]
@@ -152,9 +188,12 @@ mod imp {
     pub fn open_url(_url: &str) -> bool {
         false
     }
+    pub fn relaunch_as_admin() -> bool {
+        false
+    }
     pub fn system_language_tag() -> &'static str {
         "en"
     }
 }
 
-pub use imp::{is_admin, open_url, service_installed, system_language_tag};
+pub use imp::{is_admin, open_url, relaunch_as_admin, service_installed, system_language_tag};

@@ -19,6 +19,7 @@ mod process_view;
 mod rules_view;
 mod settings;
 mod sink;
+mod table_columns;
 mod ui;
 mod win_ffi;
 mod window_fit;
