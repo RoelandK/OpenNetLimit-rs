@@ -221,6 +221,12 @@ mod imp {
     const ID_STAY: u32 = 3;
     const ID_EXIT: u32 = 4;
 
+    const WM_SETICON: u32 = 0x0080;
+    const ICON_SMALL: usize = 0;
+    const ICON_BIG: usize = 1;
+    const SM_CXICON: i32 = 11;
+    const SM_CXSMICON: i32 = 49;
+
     const SW_HIDE: i32 = 0;
     const SW_SHOW: i32 = 5;
     const SW_RESTORE: i32 = 9;
@@ -372,6 +378,18 @@ mod imp {
         fn GetWindow(hwnd: Hwnd, cmd: u32) -> Hwnd;
         fn GetClassNameW(hwnd: Hwnd, name: *mut u16, max: i32) -> i32;
         fn GetWindowTextLengthW(hwnd: Hwnd) -> i32;
+        fn CreateIconFromResourceEx(
+            bits: *const u8,
+            size: u32,
+            is_icon: i32,
+            version: u32,
+            width: i32,
+            height: i32,
+            flags: u32,
+        ) -> Hicon;
+        fn DestroyIcon(icon: Hicon) -> i32;
+        fn SendMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn GetSystemMetrics(index: i32) -> i32;
     }
 
     #[link(name = "kernel32")]
@@ -382,6 +400,63 @@ mod imp {
     }
 
     static GLOBAL: OnceLock<Arc<TrayShared>> = OnceLock::new();
+
+    /// The original OpenNetLimit application icon (a multi-size .ico), embedded so the tray and
+    /// window icons don't depend on loose files.
+    const APP_ICON: &[u8] = include_bytes!("../assets/OpenNetLimit.ico");
+
+    /// Creates an HICON from the embedded .ico: the smallest image at least `target_px` wide,
+    /// or the largest one when none is that big.
+    unsafe fn load_app_icon(target_px: i32) -> Hicon {
+        if APP_ICON.len() < 6 {
+            return 0;
+        }
+        let count = u16::from_le_bytes([APP_ICON[4], APP_ICON[5]]) as usize;
+        let target = if target_px <= 0 { 32 } else { target_px };
+        let mut best: Option<(i32, usize, usize)> = None;
+        for index in 0..count {
+            let entry = 6 + 16 * index;
+            if entry + 16 > APP_ICON.len() {
+                break;
+            }
+            let width = if APP_ICON[entry] == 0 { 256 } else { APP_ICON[entry] as i32 };
+            let size = u32::from_le_bytes(APP_ICON[entry + 8..entry + 12].try_into().unwrap()) as usize;
+            let offset = u32::from_le_bytes(APP_ICON[entry + 12..entry + 16].try_into().unwrap()) as usize;
+            if offset.checked_add(size).is_none_or(|end| end > APP_ICON.len()) {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some((best_width, _, _)) => {
+                    let best_big_enough = best_width >= target;
+                    let big_enough = width >= target;
+                    if big_enough && best_big_enough {
+                        width < best_width
+                    } else if big_enough != best_big_enough {
+                        big_enough
+                    } else {
+                        width > best_width
+                    }
+                }
+            };
+            if better {
+                best = Some((width, offset, size));
+            }
+        }
+        let Some((_, offset, size)) = best else {
+            return 0;
+        };
+        // 0x00030000 is the icon resource version; bit 0 of flags is LR_DEFAULTCOLOR.
+        CreateIconFromResourceEx(
+            APP_ICON.as_ptr().add(offset),
+            size as u32,
+            1,
+            0x00030000,
+            0,
+            0,
+            0,
+        )
+    }
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -468,15 +543,28 @@ mod imp {
     /// Watches the main window: remembers its handle and hides it once it is minimized, which is
     /// what makes minimizing go to the tray instead of the taskbar. Runs on the tray thread so it
     /// works even when egui stops repainting a minimized window.
-    fn watch_main_window(shared: &TrayShared) {
+    fn watch_main_window(shared: &TrayShared, small_icon: Hicon, big_icon: Hicon, icons_applied: &mut bool) {
         unsafe {
-            let main = shared.main_hwnd.load(Ordering::SeqCst);
+            let mut main = shared.main_hwnd.load(Ordering::SeqCst);
             if main == 0 || !is_window(main) {
                 let found = find_main_window();
                 if found != 0 {
                     shared.main_hwnd.store(found, Ordering::SeqCst);
                 }
-                return;
+                if found == 0 {
+                    return;
+                }
+                main = found;
+            }
+            // Give the window (title bar, taskbar button, Alt+Tab) the OpenNetLimit icon.
+            if !*icons_applied {
+                if big_icon != 0 {
+                    SendMessageW(main, WM_SETICON, ICON_BIG, big_icon);
+                }
+                if small_icon != 0 {
+                    SendMessageW(main, WM_SETICON, ICON_SMALL, small_icon);
+                }
+                *icons_applied = true;
             }
             if IsIconic(main) != 0 {
                 ShowWindow(main, SW_HIDE);
@@ -656,7 +744,16 @@ mod imp {
             }
             shared.hwnd.store(hwnd, Ordering::SeqCst);
 
-            let icon = LoadIconW(0, IDI_APPLICATION as *const u16);
+            let small_target = GetSystemMetrics(SM_CXSMICON).max(16);
+            let big_target = GetSystemMetrics(SM_CXICON).max(32);
+            let small_icon = load_app_icon(small_target);
+            let big_icon = load_app_icon(big_target);
+            let tray_icon = load_app_icon(small_target);
+            let icon = if tray_icon != 0 {
+                tray_icon
+            } else {
+                LoadIconW(0, IDI_APPLICATION as *const u16)
+            };
             let tip = state_snapshot(&shared).tooltip;
             let mut data = NotifyIconDataW::new(hwnd, icon, &tip);
             if Shell_NotifyIconW(NIM_ADD, &mut data) == 0 {
@@ -665,7 +762,8 @@ mod imp {
                 return;
             }
 
-            // Pump messages, waking four times a second to watch the main window for minimize.
+            // Pump messages, waking five times a second to watch the main window for minimize.
+            let mut icons_applied = false;
             let mut msg: Msg = std::mem::zeroed();
             'pump: loop {
                 while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
@@ -675,10 +773,15 @@ mod imp {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
-                watch_main_window(&shared);
+                watch_main_window(&shared, small_icon, big_icon, &mut icons_applied);
                 MsgWaitForMultipleObjects(0, ptr::null(), 0, 200, QS_ALLINPUT);
             }
             Shell_NotifyIconW(NIM_DELETE, &mut data);
+            for handle in [tray_icon, small_icon, big_icon] {
+                if handle != 0 {
+                    DestroyIcon(handle);
+                }
+            }
             shared.hwnd.store(0, Ordering::SeqCst);
         }
     }

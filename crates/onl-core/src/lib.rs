@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Shared models, wire protocol definitions and utilities for OpenNetLimit.
 
 pub mod byte_formatting;
