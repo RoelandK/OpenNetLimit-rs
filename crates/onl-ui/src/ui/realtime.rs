@@ -204,6 +204,23 @@ fn draw_chart(app: &OnlApp, ui: &mut Ui, height: f32) {
     });
 }
 
+/// Drops keyboard focus from any inline limit box and forgets half-typed text, so an explicit
+/// reorder (a column header click, a pin toggle) always takes effect instead of being held back
+/// by a text box that still has focus. (egui clickable labels don't steal focus from a
+/// TextEdit, so clicking a header alone would leave the box focused.)
+fn stop_inline_editing(app: &mut OnlApp, ui: &Ui) {
+    for row in app.rows.iter_mut() {
+        if row.is_editing_limit {
+            row.is_editing_limit = false;
+            row.revert_limit_text();
+            ui.memory_mut(|m| {
+                m.surrender_focus(Id::new(("inline_down", row.pid)));
+                m.surrender_focus(Id::new(("inline_up", row.pid)));
+            });
+        }
+    }
+}
+
 fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
     let p = app.palette();
     let lang = app.lang;
@@ -219,6 +236,8 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
     let card_h = ui.available_height().max(180.0);
     let mut actions: Vec<RowAction> = Vec::new();
     let mut sort_click: Option<SortColumn> = None;
+    let mut toggle_pin: Option<String> = None;
+    let mut toggle_list_pin = false;
     let mut toggle_expand: Option<u32> = None;
     let mut ask_toggle: Option<bool> = None;
     let mut open_ask_panel = false;
@@ -267,6 +286,27 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
                             }
                             ui.checkbox(&mut app.active_only, text(lang, "ProcessList_ActiveOnly"))
                                 .on_hover_text(text(lang, "ProcessList_ActiveOnlyHint"));
+                            // Whole-overview pin: freezes the order of every row at once.
+                            let pin_list_label = text(lang, "ProcessList_PinList");
+                            let pin_list_resp = ui
+                                .horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    let icon = ui::pin_toggle(ui, app.pin_overview, p.disabled, p.control_hover, p.accent)
+                                        .on_hover_cursor(CursorIcon::PointingHand);
+                                    let label_color = if app.pin_overview { p.accent } else { p.text };
+                                    let label = ui
+                                        .add(
+                                            egui::Label::new(RichText::new(&pin_list_label).size(12.0).color(label_color))
+                                                .sense(Sense::click()),
+                                        )
+                                        .on_hover_cursor(CursorIcon::PointingHand);
+                                    icon.union(label)
+                                })
+                                .inner
+                                .on_hover_text(text(lang, "ProcessList_PinListHint"));
+                            if pin_list_resp.clicked() {
+                                toggle_list_pin = true;
+                            }
                             let search_w = (ui.available_width() * 0.22).clamp(110.0, 170.0);
                             ui.add(
                                 egui::TextEdit::singleline(&mut app.process_search)
@@ -400,8 +440,9 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
                     let row = &mut app.rows[*row_index];
                     let alt = vis_index % 2 == 1;
                     let selected = app.selected_pid == Some(row.pid);
+                    let pinned = app.pins.contains(&row.process_name);
                     let fill = if selected { p.selection } else if alt { p.grid_alt } else { p.grid_bg };
-                    Frame::new()
+                    let frame = Frame::new()
                         .fill(fill)
                         .inner_margin(Margin::symmetric(4, 2))
                         .corner_radius(CornerRadius::same(4))
@@ -419,6 +460,14 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
 
                                 // Process name + indicators + right-click menu
                                 cell(ui, c.name, |ui| {
+                                    // Pin toggle: locked rows stay at the top of the list.
+                                    let pin = ui::pin_toggle(ui, pinned, p.disabled, p.control_hover, p.accent);
+                                    let pin = pin
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text(text(lang, if pinned { "ProcessList_UnpinHint" } else { "ProcessList_PinHint" }));
+                                    if pin.clicked() {
+                                        toggle_pin = Some(row.process_name.clone());
+                                    }
                                     let name_text = row.display_name();
                                     let mut resp = ui.add(
                                         egui::Label::new(RichText::new(&name_text).size(12.5).color(p.text))
@@ -444,6 +493,12 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
                                     let pid = row.pid;
                                     resp.context_menu(|ui| {
                                         ui.set_min_width(210.0);
+                                        let pin_label = text(lang, if pinned { "Menu_Unpin" } else { "Menu_Pin" });
+                                        if ui.button(pin_label).clicked() {
+                                            toggle_pin = Some(name_clone.clone());
+                                            ui.close();
+                                        }
+                                        ui.separator();
                                         if admin_restart_needed {
                                             if ui
                                                 .add(egui::Button::new(RichText::new(text(lang, "Menu_RestartAsAdmin")).color(p.accent)))
@@ -727,6 +782,15 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
                                     });
                             }
                         });
+                    if pinned {
+                        // Accent bar along the left edge marks the locked rows.
+                        let r = frame.response.rect;
+                        ui.painter().rect_filled(
+                            Rect::from_min_max(pos2(r.left(), r.top() + 2.0), pos2(r.left() + 2.0, r.bottom() - 2.0)),
+                            CornerRadius::same(1),
+                            p.accent,
+                        );
+                    }
                 }
             });
         });
@@ -766,8 +830,41 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
                 _ => SortDirection::Descending,
             };
         }
-        let hold = app.rows.iter().any(|r| r.is_editing_limit);
-        crate::process_view::sort_rows(&mut app.rows, app.sort_column, app.sort_dir, hold);
+        // A header click is an explicit reorder request: end any inline edit first so a limit box
+        // that kept keyboard focus can't hold the sort back.
+        stop_inline_editing(app, ui);
+        if app.pin_overview {
+            // An explicit column sort re-orders the pinned overview: its base order becomes the
+            // chosen column's order (ignoring pins), then per-app pins still lead on top.
+            let no_pins = crate::process_pins::ProcessPins::default();
+            crate::process_view::sort_rows(&mut app.rows, app.sort_column, app.sort_dir, false, &no_pins);
+            app.overview_order = app.rows.iter().map(crate::process_view::row_order_key).collect();
+            crate::process_view::sort_rows_frozen(&mut app.rows, &app.overview_order, &app.pins);
+        } else {
+            crate::process_view::sort_rows(&mut app.rows, app.sort_column, app.sort_dir, false, &app.pins);
+        }
+    }
+    if let Some(name) = toggle_pin {
+        stop_inline_editing(app, ui);
+        app.pins.toggle(&name);
+        app.pins.save();
+        if app.pin_overview {
+            crate::process_view::sort_rows_frozen(&mut app.rows, &app.overview_order, &app.pins);
+        } else {
+            crate::process_view::sort_rows(&mut app.rows, app.sort_column, app.sort_dir, false, &app.pins);
+        }
+    }
+    if toggle_list_pin {
+        app.pin_overview = !app.pin_overview;
+        crate::process_pins::save_list_pinned(app.pin_overview);
+        if app.pin_overview {
+            // Freeze the overview exactly as it is on screen right now.
+            app.overview_order = app.rows.iter().map(crate::process_view::row_order_key).collect();
+        } else {
+            stop_inline_editing(app, ui);
+            app.overview_order.clear();
+            crate::process_view::sort_rows(&mut app.rows, app.sort_column, app.sort_dir, false, &app.pins);
+        }
     }
     if inline_error {
         app.limit_message = Some((crate::rules_view::Msg::new("Inline_BadNumber", &[]), true));

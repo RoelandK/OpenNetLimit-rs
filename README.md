@@ -27,7 +27,7 @@ MinGW-w64 gcc; this machine uses the `x86_64-pc-windows-gnu` toolchain with MinG
 `the MinGW-w64 bin folder` in `PATH`).
 
 ```powershell
-cargo test --workspace          # 674 tests
+cargo test --workspace          # 683 tests
 cargo build --release --workspace
 ./scripts/build-release.ps1     # assembles .\dist with WinDivert 2.2.2 x64 DLL/driver + install scripts
 ```
@@ -64,7 +64,11 @@ dist\
   notification-area icon (Show / Pause for games / Resume / Stay paused / Exit); double-clicking
   the icon brings the window back. Real-time table with inline limits and
   Block, whole-PC limit card, Ask prompts, rules editor, history charts + CSV export, pause for
-  games, diagnostics, themes, three languages.
+  games, diagnostics, themes, three languages. The pushpin icon on a process (or right-click
+  "Pin to top") keeps that app at the top of the list in pin order; the "Pin list" toggle freezes
+  the order of the whole overview (new apps appear at the bottom, pinned apps stay on top).
+  Pins are saved per user in `%LOCALAPPDATA%\OpenNetLimit\process-pins.txt` and
+  `process-list-pin.txt`.
 - **REST API**: disabled unless `OPENNETLIMIT_API_URLS` / options enable it; see the original
   `docs/automation-api.md` for endpoints and authentication. Mutations from non-loopback clients
   always require the configured API key; API keys are stored with DPAPI.
@@ -81,7 +85,7 @@ dist\
 
 ## Tests
 
-674 tests across the workspace (`cargo test --workspace`), covering rule matching and validation,
+683 tests across the workspace (`cargo test --workspace`), covering rule matching and validation,
 token buckets / fair share / whole-PC limits, quota periods and persistence, Ask mode, flow
 tracking with clock-rollback-safe forget cutoffs, packet parsing/classification and the
 interceptor's pure logic, DNS parsing/caching, tunnel helpers, driver preflight/unloader logic,

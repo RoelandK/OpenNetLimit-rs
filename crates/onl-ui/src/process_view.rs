@@ -3,12 +3,14 @@
 
 use crate::format;
 use crate::localization::{format as tr, text, Lang};
+use crate::process_pins::ProcessPins;
 use chrono::{DateTime, Utc};
 use onl_core::ipc::DiagnosticInfo;
 use onl_core::models::{
     AskPrompt, OpenConnection, ProcessTrafficInfo, TrafficPriority, WholePcLimit,
 };
 use onl_core::format_rate;
+use std::collections::HashMap;
 use std::time::Duration;
 
 /// The process Windows runs shared services in. Rules reach it only through a service.
@@ -451,12 +453,95 @@ pub fn compare_rows(a: &ProcessRow, b: &ProcessRow, column: SortColumn, directio
     }
 }
 
-/// Sorts the rows in place. Held while the user is editing a limit box so the cursor stays put.
-pub fn sort_rows(rows: &mut [ProcessRow], column: SortColumn, direction: SortDirection, hold: bool) {
+/// The full list order: pinned rows first, in the order the user pinned them (so they stay put
+/// no matter how fast they download or which column is sorted), then the rest by the column's
+/// order. Several rows of one pinned app (multiple instances) go by process ID.
+fn compare_rows_with_pins(
+    a: &ProcessRow,
+    b: &ProcessRow,
+    column: SortColumn,
+    direction: SortDirection,
+    pins: &ProcessPins,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (pins.rank(&a.process_name), pins.rank(&b.process_name)) {
+        (Some(rank_a), Some(rank_b)) => rank_a.cmp(&rank_b).then_with(|| a.pid.cmp(&b.pid)),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => compare_rows(a, b, column, direction),
+    }
+}
+
+/// Sorts the rows in place (pinned rows stay on top in pin order). Held while the user is
+/// editing a limit box so the cursor stays put.
+pub fn sort_rows(
+    rows: &mut [ProcessRow],
+    column: SortColumn,
+    direction: SortDirection,
+    hold: bool,
+    pins: &ProcessPins,
+) {
     if hold {
         return;
     }
-    rows.sort_by(|a, b| compare_rows(a, b, column, direction));
+    rows.sort_by(|a, b| compare_rows_with_pins(a, b, column, direction, pins));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Whole-overview pin (order frozen)
+// ---------------------------------------------------------------------------------------------
+
+/// Stable identity of a row across polls (process ID, first sighting, lowercased name), used
+/// to keep the whole overview in place while it is pinned.
+pub fn row_order_key(row: &ProcessRow) -> String {
+    format!(
+        "{}|{}|{}",
+        row.pid,
+        row.first_seen_at.timestamp_millis(),
+        row.process_name.to_lowercase()
+    )
+}
+
+/// Keeps the frozen base order in step with the rows that exist now: rows that exited drop
+/// out, rows that appeared while pinned join at the bottom in the order they arrived.
+pub fn update_frozen_order(order: &mut Vec<String>, rows: &[ProcessRow]) {
+    let current: Vec<String> = rows.iter().map(row_order_key).collect();
+    order.retain(|key| current.iter().any(|k| k == key));
+    for key in current {
+        if !order.contains(&key) {
+            order.push(key);
+        }
+    }
+}
+
+/// Sorts rows while the overview is pinned: pinned apps first in pin order, then every other
+/// row in its frozen base order (`frozen`; rows not in it yet go to the end, keeping their
+/// arrival order). Rates and the chosen sort column do not move rows in this mode.
+pub fn sort_rows_frozen(rows: &mut [ProcessRow], frozen: &[String], pins: &ProcessPins) {
+    use std::cmp::Ordering;
+    let mut base: HashMap<String, usize> = frozen
+        .iter()
+        .enumerate()
+        .map(|(index, key)| (key.clone(), index))
+        .collect();
+    let mut next = frozen.len();
+    for row in rows.iter() {
+        let key = row_order_key(row);
+        base.entry(key).or_insert_with(|| {
+            let slot = next;
+            next += 1;
+            slot
+        });
+    }
+    rows.sort_by(|a, b| match (pins.rank(&a.process_name), pins.rank(&b.process_name)) {
+        (Some(rank_a), Some(rank_b)) => rank_a.cmp(&rank_b).then_with(|| a.pid.cmp(&b.pid)),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => {
+            let slot = |row: &ProcessRow| base.get(&row_order_key(row)).copied().unwrap_or(usize::MAX);
+            slot(a).cmp(&slot(b))
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -904,17 +989,164 @@ mod tests {
         a.held_until = None;
         b.held_until = None;
         let mut rows = vec![a, b, c];
-        sort_rows(&mut rows, SortColumn::Download, SortDirection::Descending, false);
+        let no_pins = ProcessPins::default();
+        sort_rows(&mut rows, SortColumn::Download, SortDirection::Descending, false, &no_pins);
         let pids: Vec<u32> = rows.iter().map(|r| r.pid).collect();
         assert_eq!(pids, vec![3, 1, 2]);
-        sort_rows(&mut rows, SortColumn::Name, SortDirection::Ascending, false);
+        sort_rows(&mut rows, SortColumn::Name, SortDirection::Ascending, false, &no_pins);
         let names: Vec<String> = rows.iter().map(|r| r.process_name.clone()).collect();
         assert_eq!(names, vec!["amazon", "steam", "zoom"]);
         // Held order doesn't change while editing.
-        sort_rows(&mut rows, SortColumn::Pid, SortDirection::Ascending, true);
+        sort_rows(&mut rows, SortColumn::Pid, SortDirection::Ascending, true, &no_pins);
         assert_eq!(rows.iter().map(|r| r.pid).collect::<Vec<_>>(), vec![1, 3, 2]);
-        sort_rows(&mut rows, SortColumn::Pid, SortDirection::Ascending, false);
+        sort_rows(&mut rows, SortColumn::Pid, SortDirection::Ascending, false, &no_pins);
         assert_eq!(rows.iter().map(|r| r.pid).collect::<Vec<_>>(), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn pinned_rows_hold_the_top_in_pin_order_whatever_the_rates_or_sort() {
+        let mut pins = ProcessPins::default();
+        pins.toggle("zoom");
+        pins.toggle("steam");
+        let zoom = ProcessRow::from_info(&ProcessTrafficInfo { current_download_bytes_per_second: 10, ..info(2, "zoom") });
+        let steam = ProcessRow::from_info(&ProcessTrafficInfo { current_download_bytes_per_second: 500, ..info(3, "steam") });
+        let amazon = ProcessRow::from_info(&ProcessTrafficInfo { current_download_bytes_per_second: 100, ..info(1, "amazon") });
+        let mut rows = vec![amazon, zoom, steam];
+
+        // zoom was pinned first, so it leads even though steam downloads faster.
+        sort_rows(&mut rows, SortColumn::Download, SortDirection::Descending, false, &pins);
+        assert_eq!(
+            rows.iter().map(|r| r.process_name.as_str()).collect::<Vec<_>>(),
+            vec!["zoom", "steam", "amazon"]
+        );
+
+        // Rates change wildly on the next poll: pinned rows must not swap places.
+        let mut zoom_busy = info(2, "zoom");
+        zoom_busy.current_download_bytes_per_second = 9_000_000;
+        let mut steam_quiet = info(3, "steam");
+        steam_quiet.current_download_bytes_per_second = 1;
+        ProcessRow::merge_poll(&mut rows, &[info(1, "amazon"), steam_quiet, zoom_busy]);
+        sort_rows(&mut rows, SortColumn::Download, SortDirection::Descending, false, &pins);
+        assert_eq!(
+            rows.iter().map(|r| (r.process_name.as_str(), r.pid)).collect::<Vec<_>>(),
+            vec![("zoom", 2), ("steam", 3), ("amazon", 1)]
+        );
+
+        // Sorting by another column keeps the pinned group on top too.
+        sort_rows(&mut rows, SortColumn::Name, SortDirection::Ascending, false, &pins);
+        assert_eq!(
+            rows.iter().map(|r| r.process_name.as_str()).collect::<Vec<_>>(),
+            vec!["zoom", "steam", "amazon"]
+        );
+
+        // Unpinning a row puts it back into the normal sort position: steam stays pinned on top,
+        // then zoom (busiest) and amazon.
+        pins.toggle("zoom");
+        assert!(!pins.contains("zoom"));
+        sort_rows(&mut rows, SortColumn::Download, SortDirection::Descending, false, &pins);
+        assert_eq!(
+            rows.iter().map(|r| r.process_name.as_str()).collect::<Vec<_>>(),
+            vec!["steam", "zoom", "amazon"]
+        );
+    }
+
+    fn info_with(pid: u32, name: &str, rate: i64) -> ProcessTrafficInfo {
+        ProcessTrafficInfo {
+            first_seen_at: DateTime::from_timestamp(100, 0).unwrap(),
+            current_download_bytes_per_second: rate,
+            ..info(pid, name)
+        }
+    }
+
+    fn row_with(pid: u32, name: &str, rate: i64) -> ProcessRow {
+        ProcessRow::from_info(&info_with(pid, name, rate))
+    }
+
+    fn names_of(rows: &[ProcessRow]) -> Vec<&str> {
+        rows.iter().map(|r| r.process_name.as_str()).collect()
+    }
+
+    #[test]
+    fn overview_pin_keeps_the_list_in_place_when_rates_change_and_appends_new_rows() {
+        let no_pins = ProcessPins::default();
+        let mut rows = vec![row_with(3, "steam", 500), row_with(2, "zoom", 10), row_with(1, "amazon", 100)];
+        // The user pins the overview in the order shown now.
+        let mut order: Vec<String> = rows.iter().map(row_order_key).collect();
+
+        // Next poll: rates change wildly, the service sends another order, firefox appears.
+        let incoming = vec![
+            info_with(1, "amazon", 9_000_000),
+            info_with(9, "firefox", 4000),
+            info_with(2, "zoom", 500_000),
+            info_with(3, "steam", 1),
+        ];
+        ProcessRow::merge_poll(&mut rows, &incoming);
+        update_frozen_order(&mut order, &rows);
+        sort_rows_frozen(&mut rows, &order, &no_pins);
+        assert_eq!(names_of(&rows), vec!["steam", "zoom", "amazon", "firefox"]);
+
+        // Firefox stays at the bottom even when it becomes the busiest process.
+        let incoming = vec![
+            info_with(9, "firefox", 99_000_000),
+            info_with(3, "steam", 1),
+            info_with(2, "zoom", 1),
+            info_with(1, "amazon", 1),
+        ];
+        ProcessRow::merge_poll(&mut rows, &incoming);
+        update_frozen_order(&mut order, &rows);
+        sort_rows_frozen(&mut rows, &order, &no_pins);
+        assert_eq!(names_of(&rows), vec!["steam", "zoom", "amazon", "firefox"]);
+
+        // Steam exits: its slot drops out and the remaining rows keep their relative order.
+        let incoming = vec![info_with(9, "firefox", 1), info_with(1, "amazon", 1), info_with(2, "zoom", 1)];
+        ProcessRow::merge_poll(&mut rows, &incoming);
+        update_frozen_order(&mut order, &rows);
+        sort_rows_frozen(&mut rows, &order, &no_pins);
+        assert_eq!(names_of(&rows), vec!["zoom", "amazon", "firefox"]);
+        assert_eq!(order.len(), 3, "the exited row is dropped from the frozen order");
+    }
+
+    #[test]
+    fn overview_pin_keeps_pinned_apps_on_top_and_unpin_returns_to_the_frozen_slot() {
+        let mut pins = ProcessPins::default();
+        pins.toggle("steam");
+        let mut rows = vec![row_with(2, "zoom", 50), row_with(3, "steam", 10), row_with(1, "amazon", 20)];
+        // Frozen base order is zoom, steam, amazon (steam sits in the middle underneath its pin).
+        let mut order: Vec<String> = rows.iter().map(row_order_key).collect();
+        sort_rows_frozen(&mut rows, &order, &pins);
+        assert_eq!(names_of(&rows), vec!["steam", "zoom", "amazon"]);
+
+        // Rates change and the service order flips: display order stays put.
+        let incoming = vec![info_with(1, "amazon", 9999), info_with(2, "zoom", 1), info_with(3, "steam", 1)];
+        ProcessRow::merge_poll(&mut rows, &incoming);
+        update_frozen_order(&mut order, &rows);
+        sort_rows_frozen(&mut rows, &order, &pins);
+        assert_eq!(names_of(&rows), vec!["steam", "zoom", "amazon"]);
+
+        // Pinning an app while frozen lifts it to the top without disturbing the base order.
+        pins.toggle("amazon");
+        sort_rows_frozen(&mut rows, &order, &pins);
+        assert_eq!(names_of(&rows), vec!["steam", "amazon", "zoom"]);
+
+        // Unpinning puts each app back into its frozen base slot.
+        pins.toggle("steam");
+        pins.toggle("amazon");
+        sort_rows_frozen(&mut rows, &order, &pins);
+        assert_eq!(names_of(&rows), vec!["zoom", "steam", "amazon"]);
+    }
+
+    #[test]
+    fn several_rows_of_a_pinned_app_stay_together_by_process_id() {
+        let mut pins = ProcessPins::default();
+        pins.toggle("Chrome");
+        let first = ProcessRow::from_info(&ProcessTrafficInfo { current_download_bytes_per_second: 10, ..info(20, "chrome") });
+        let second = ProcessRow::from_info(&ProcessTrafficInfo { current_download_bytes_per_second: 999, ..info(10, "chrome") });
+        let other = ProcessRow::from_info(&ProcessTrafficInfo { current_download_bytes_per_second: 5000, ..info(1, "steam") });
+        let mut rows = vec![first, second, other];
+        sort_rows(&mut rows, SortColumn::Download, SortDirection::Descending, false, &pins);
+        // Chrome is pinned once by name (case-insensitively): both instances lead, by PID.
+        assert_eq!(rows.iter().map(|r| r.pid).collect::<Vec<_>>(), vec![10, 20, 1]);
+        assert_eq!(pins.rank("chrome"), Some(0));
     }
 
     fn connection(local_port: i32, remote_port: i32, received: i64, sent: i64, host: Option<&str>) -> OpenConnection {

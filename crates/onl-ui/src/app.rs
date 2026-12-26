@@ -3,6 +3,7 @@
 use crate::engine_pause::paused_detail;
 use crate::history::{self, HistoryEntry, ALL_PROCESSES};
 use crate::localization::{format as tr, text, Lang};
+use crate::process_pins::ProcessPins;
 use crate::process_view::{
     self, sort_rows, update_connections, PcLimitCard, ProcessRow, RowOverride, SortColumn, SortDirection,
 };
@@ -219,6 +220,13 @@ pub struct OnlApp {
     pub active_only: bool,
     /// Column widths of the Applications table: resizable, saved per user (see `table_columns`).
     pub columns: crate::table_columns::ProcessColumns,
+    /// Pinned ("sticky") processes: their rows stay at the top in pin order, saved per user
+    /// (see `process_pins`).
+    pub pins: ProcessPins,
+    /// Whole-list pin: rows keep their order as speeds change, saved per user.
+    pub pin_overview: bool,
+    /// Base order of rows while the whole list is pinned (row keys, see `row_order_key`).
+    pub overview_order: Vec<String>,
     /// The notification-area icon (None when it couldn't be created).
     pub tray: Option<crate::tray::Tray>,
     pub total_down: i64,
@@ -334,6 +342,9 @@ impl OnlApp {
             process_search: String::new(),
             active_only: false,
             columns: crate::table_columns::ProcessColumns::load(),
+            pins: ProcessPins::load(),
+            pin_overview: crate::process_pins::load_list_pinned(),
+            overview_order: Vec::new(),
             tray,
             total_down: 0,
             total_up: 0,
@@ -780,6 +791,7 @@ impl OnlApp {
     /// After (re)connecting to the real service, stale demo data must not linger.
     fn reconnect_reset(&mut self) {
         self.rows.clear();
+        self.overview_order.clear();
         self.chart_down.clear();
         self.chart_up.clear();
         self.selected_pid = None;
@@ -859,8 +871,31 @@ impl OnlApp {
             push_sample(&mut self.chart_down, snapshot.total_download_bytes_per_second as f64);
             push_sample(&mut self.chart_up, snapshot.total_upload_bytes_per_second as f64);
             let hold = self.rows.iter().any(|r| r.is_editing_limit);
+            let previous_order: Vec<String> = if hold && !self.pin_overview {
+                self.rows.iter().map(process_view::row_order_key).collect()
+            } else {
+                Vec::new()
+            };
             ProcessRow::merge_poll(&mut self.rows, &snapshot.processes);
-            sort_rows(&mut self.rows, self.sort_column, self.sort_dir, hold);
+            if self.pin_overview {
+                // Whole-overview pin: keep the base order (new apps at the bottom), pinned apps
+                // still lead. The first poll after starting/reconnecting builds the base order
+                // from the chosen column sort.
+                if self.overview_order.is_empty() {
+                    let no_pins = ProcessPins::default();
+                    sort_rows(&mut self.rows, self.sort_column, self.sort_dir, false, &no_pins);
+                    self.overview_order = self.rows.iter().map(process_view::row_order_key).collect();
+                } else {
+                    process_view::update_frozen_order(&mut self.overview_order, &self.rows);
+                }
+                process_view::sort_rows_frozen(&mut self.rows, &self.overview_order, &self.pins);
+            } else if hold {
+                // While a limit box is being edited, keep rows where they are (pinned apps still
+                // lead) instead of letting the service's poll order shuffle them under the cursor.
+                process_view::sort_rows_frozen(&mut self.rows, &previous_order, &self.pins);
+            } else {
+                sort_rows(&mut self.rows, self.sort_column, self.sort_dir, false, &self.pins);
+            }
             self.active_apps = snapshot.processes.len() as i32;
             if let Some(pid) = self.selected_pid {
                 if !self.rows.iter().any(|r| r.pid == pid) {

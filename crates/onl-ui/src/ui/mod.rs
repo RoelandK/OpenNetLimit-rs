@@ -281,6 +281,39 @@ pub fn expand_toggle(ui: &mut Ui, expanded: bool, idle: Color32, hover_bg: Color
     resp
 }
 
+/// A painted pushpin toggle for the application list. Pinned rows stay at the top of the list.
+/// The pin is upright (flat head cap, tapered body, needle) so it doesn't read as a magnifying
+/// glass: accent when pinned or hovered, a quiet grey otherwise.
+pub fn pin_toggle(ui: &mut Ui, pinned: bool, idle: Color32, hover_bg: Color32, accent: Color32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+    if resp.hovered() || resp.dragged() {
+        ui.painter().rect_filled(rect.shrink(1.0), CornerRadius::same(3), hover_bg);
+    }
+    let color = if pinned || resp.hovered() { accent } else { idle };
+    let c = rect.center();
+    let painter = ui.painter();
+    // Head cap.
+    painter.rect_filled(
+        egui::Rect::from_min_max(egui::pos2(c.x - 4.4, c.y - 6.0), egui::pos2(c.x + 4.4, c.y - 3.6)),
+        CornerRadius::same(1),
+        color,
+    );
+    // Tapered body with a little gap under the cap so the two shapes read separately.
+    let body = vec![
+        egui::pos2(c.x - 3.3, c.y - 2.6),
+        egui::pos2(c.x + 3.3, c.y - 2.6),
+        egui::pos2(c.x + 1.1, c.y + 2.0),
+        egui::pos2(c.x - 1.1, c.y + 2.0),
+    ];
+    painter.add(egui::Shape::convex_polygon(body, color, Stroke::NONE));
+    // Needle.
+    painter.line_segment(
+        [egui::pos2(c.x, c.y + 2.0), egui::pos2(c.x, c.y + 6.4)],
+        Stroke::new(1.5, color),
+    );
+    resp
+}
+
 /// A painted down/up arrow, used before the inline download/upload limit boxes.
 pub fn arrow_icon(ui: &mut Ui, up: bool, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 16.0), egui::Sense::hover());
