@@ -7,6 +7,7 @@ pub mod console;
 pub mod diagnose;
 pub mod jsonc;
 pub mod jsonfmt;
+pub mod mcp;
 pub mod pipe;
 pub mod selftest;
 pub mod transport;

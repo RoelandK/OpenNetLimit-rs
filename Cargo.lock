@@ -1777,6 +1777,7 @@ version = "1.1.0"
 dependencies = [
  "chrono",
  "onl-core",
+ "onl-mcp",
  "serde",
  "serde_json",
  "sha2",
@@ -1807,6 +1808,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "onl-mcp"
+version = "1.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "onl-service"
 version = "1.1.0"
 dependencies = [
@@ -1814,6 +1822,7 @@ dependencies = [
  "native-tls",
  "onl-core",
  "onl-engine",
+ "onl-mcp",
  "parking_lot",
  "rusqlite",
  "serde",

@@ -1,4 +1,5 @@
 use serde::Serialize;
+use std::collections::HashMap;
 
 /// One REST request as the router sees it. Mirrors `API/RestApiRequest.cs`.
 #[derive(Debug, Clone)]
@@ -9,6 +10,10 @@ pub struct RestApiRequest {
     pub body: String,
     pub is_loopback: bool,
     pub api_key: Option<String>,
+    /// Request headers with lowercased names, as received by the HTTP server. Empty for
+    /// requests built directly by callers and tests. The MCP endpoint uses these for the
+    /// mirrored `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` headers.
+    pub headers: Vec<(String, String)>,
 }
 
 impl RestApiRequest {
@@ -27,7 +32,34 @@ impl RestApiRequest {
             body: body.into(),
             is_loopback,
             api_key,
+            headers: Vec::new(),
         }
+    }
+
+    /// Attaches received request headers (`(name, value)` pairs, any case).
+    pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.headers = headers
+            .into_iter()
+            .map(|(name, value)| (name.trim().to_ascii_lowercase(), value))
+            .collect();
+        self
+    }
+
+    /// Looks up a request header (case-insensitive). When a header was sent more than once the
+    /// server joins values with ", ".
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Request headers as a map, for callers that prefer one.
+    pub fn header_map(&self) -> HashMap<&str, &str> {
+        self.headers
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect()
     }
 }
 
@@ -39,6 +71,8 @@ pub struct RestApiResponse {
     pub body: String,
     /// Sent as `Retry-After` when set.
     pub retry_after_seconds: Option<u32>,
+    /// Additional response headers sent verbatim (for example `WWW-Authenticate` or `Allow`).
+    pub extra_headers: Vec<(String, String)>,
 }
 
 impl RestApiResponse {
@@ -51,6 +85,7 @@ impl RestApiResponse {
             content_type: content_type.into(),
             body: body.into(),
             retry_after_seconds: None,
+            extra_headers: Vec::new(),
         }
     }
 
@@ -75,6 +110,12 @@ impl RestApiResponse {
 
     pub fn with_retry_after(mut self, seconds: u32) -> Self {
         self.retry_after_seconds = Some(seconds);
+        self
+    }
+
+    /// Adds one response header (sent as-is on the wire).
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_headers.push((name.into(), value.into()));
         self
     }
 }

@@ -1497,8 +1497,81 @@ mod tests {
         assert!(host.rest_handle.lock().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn non_admin_host_serves_mcp_on_rest_listener_with_loopback_exemption() {
+        let dir = temp_dir("mcp_rest");
+        let options = crate::api::RestApiOptions::create(
+            Some("http://127.0.0.1:0/"),
+            None,
+            false,
+            false,
+        );
+        let host = EngineHost::with_admin_and_options(dir.clone(), false, options);
+        let pipe_name = format!("OpenNetLimit-mcp-test-{}", Uuid::new_v4().simple());
+        host.with_pipe_name(pipe_name);
+        host.start();
+        let rest_address = host
+            .rest_handle
+            .lock()
+            .as_ref()
+            .expect("REST server started")
+            .local_addr()
+            .expect("REST address");
+
+        let post = |message: &str, extra_headers: &str| -> String {
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{message}",
+                message.len()
+            )
+        };
+
+        // Legacy initialize: loopback needs no token, even though this non-admin host refuses
+        // changes on the REST API.
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#;
+        let response = http_call(rest_address, &post(body, ""));
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(response.contains("\"protocolVersion\":\"2025-11-25\""), "{response}");
+        assert!(response.contains("\"name\":\"opennetlimit\""), "{response}");
+
+        // tools/list over MCP works without a key or elevation (loopback exemption).
+        let body = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
+        let response = http_call(rest_address, &post(body, ""));
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(response.contains("\"get_status\""), "{response}");
+
+        // A write tool on a non-admin host comes back as a tool error with the reason.
+        let body = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"add_rule","arguments":{"processName":"steam","downloadKBps":1024}}}"#;
+        let response = http_call(rest_address, &post(body, ""));
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(response.contains("\"isError\":true"), "{response}");
+        assert!(response.contains("isn't running as administrator"), "{response}");
+
+        // Modern request without the mirrored headers: 400 HeaderMismatch (the headers from
+        // the TCP connection reached the router).
+        let body = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"get_status","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#;
+        let response = http_call(rest_address, &post(body, ""));
+        assert!(response.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{response}");
+        assert!(response.contains("\"code\":-32020"), "{response}");
+        // With the headers: 200 and a complete modern result.
+        let headers = "MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: tools/call\r\nMcp-Name: get_status\r\n";
+        let response = http_call(rest_address, &post(body, headers));
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(response.contains("\"resultType\":\"complete\""), "{response}");
+        assert!(response.contains("\"isError\":false"), "{response}");
+
+        // Notifications get 202 Accepted with no body.
+        let body = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        let response = http_call(rest_address, &post(body, ""));
+        assert!(response.starts_with("HTTP/1.1 202 Accepted\r\n"), "{response}");
+        assert!(response.ends_with("\r\n\r\n"), "{response}");
+
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
+#[cfg(test)]
 impl EngineHost {
     /// Test helper kept for existing tests: applies the same prerequisite failure a non-admin
     /// `start()` records, without opening the driver, pipe or REST listeners.

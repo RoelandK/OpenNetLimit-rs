@@ -1,4 +1,5 @@
-//! Loopback HTTP server for the REST API, mirroring `API/RestApiServer.cs`.
+//! Loopback HTTP server for the REST API (and the `POST /mcp` MCP endpoint), mirroring
+//! `API/RestApiServer.cs`.
 //!
 //! The listener is a plain `std::net::TcpListener` (HTTP/1.1, one request per connection,
 //! `Connection: close`). It enforces per-client request/handler/wrong-key limits before reading
@@ -626,7 +627,8 @@ fn handle_connection(
         String::new(),
         is_loopback,
         api_key,
-    );
+    )
+    .with_headers(head.headers);
 
     let outcome = inner.handle_request(&client, request, || read_body(&mut reader, body_kind));
     if shutdown.load(Ordering::SeqCst) && outcome.is_err() {
@@ -879,6 +881,7 @@ fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
         201 => "Created",
+        202 => "Accepted",
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
@@ -906,6 +909,9 @@ fn write_response(stream: &mut TcpStream, response: &RestApiResponse) {
     head.push_str(&format!("Content-Length: {}\r\n", body.len()));
     if let Some(retry) = response.retry_after_seconds {
         head.push_str(&format!("Retry-After: {retry}\r\n"));
+    }
+    for (name, value) in &response.extra_headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
     }
     head.push_str("Connection: close\r\n\r\n");
     let _ = stream.write_all(head.as_bytes());

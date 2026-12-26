@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 onl-core = { path = "../onl-core" }
 onl-engine = { path = "../onl-engine" }
+onl-mcp = { path = "../onl-mcp" }
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true

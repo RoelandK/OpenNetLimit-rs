@@ -2,7 +2,8 @@
 
 A Rust rewrite of [OpenNetLimit](https://github.com/SysAdminDoc/OpenNetLimit) v1.1.0 (MIT): Windows
 per-application bandwidth control, live per-process traffic monitoring, rules, quotas, schedules,
-Ask mode, history, a CLI and a loopback REST API — enforced through the signed WinDivert driver.
+Ask mode, history, a CLI, a loopback REST API and an MCP server for AI agents - enforced through
+the signed WinDivert driver.
 
 The original C# source is kept read-only at `OpenNetLimit-main`
 as the reference. Wire formats (named-pipe protocol, REST JSON, `rules.json`, `alerts.json`,
@@ -15,8 +16,9 @@ as the reference. Wire formats (named-pipe protocol, REST JSON, `rules.json`, `a
 | `crates/onl-core` | lib `onl_core` | `OpenNetLimit.Core` — models, JSON enums, rule matching, helpers, IPC protocol |
 | `crates/onl-engine` | lib `onl_engine` | `OpenNetLimit.Engine` — rate limiting, rules/quotas/alerts/Ask mode, monitoring, WinDivert packet loop, DNS, tunnels, driver lifecycle |
 | `crates/onl-service` | lib + `onl-service.exe` | `OpenNetLimit.Service` — Windows service host, state files, SQLite history, named-pipe server, REST API, plugins, GeoIP/VirusTotal |
-| `crates/onl-cli` | `onl.exe` | `OpenNetLimit.CLI` — full scriptable CLI |
-| `crates/onl-ui` | `onl-ui.exe` | `OpenNetLimit.UI` — eframe/egui desktop dashboard (English / Spanish / Simplified Chinese) |
+| `crates/onl-cli` | `onl.exe` | `OpenNetLimit.CLI` - full scriptable CLI, plus `onl mcp` (MCP stdio server) |
+| `crates/onl-ui` | `onl-ui.exe` | `OpenNetLimit.UI` - eframe/egui desktop dashboard (English / Spanish / Simplified Chinese) |
+| `crates/onl-mcp` | lib `onl_mcp` | (new, not in the C# original) Model Context Protocol server: 26 tools, resources and prompts; legacy handshake revisions and the stateless `2026-07-28` revision, shared by `onl mcp` and the service's `POST /mcp` endpoint |
 
 ## Build and test
 
@@ -25,7 +27,7 @@ MinGW-w64 gcc; this machine uses the `x86_64-pc-windows-gnu` toolchain with MinG
 `the MinGW-w64 bin folder` in `PATH`).
 
 ```powershell
-cargo test --workspace          # 659 tests
+cargo test --workspace          # 674 tests
 cargo build --release --workspace
 ./scripts/build-release.ps1     # assembles .\dist with WinDivert 2.2.2 x64 DLL/driver + install scripts
 ```
@@ -66,16 +68,27 @@ dist\
 - **REST API**: disabled unless `OPENNETLIMIT_API_URLS` / options enable it; see the original
   `docs/automation-api.md` for endpoints and authentication. Mutations from non-loopback clients
   always require the configured API key; API keys are stored with DPAPI.
+- **MCP / AI agents**: two ways to connect an agent host - `onl.exe mcp` (stdio, newline-delimited
+  JSON-RPC) or `POST http://127.0.0.1:47719/mcp` (Streamable HTTP, plain JSON responses).
+  **Loopback requests from `127.0.0.1` / `::1` need no token; every other client must send the API
+  key as `Authorization: Bearer <key>` or `X-OpenNetLimit-Key: <key>`** (`401` + `WWW-Authenticate`
+  when missing or wrong, `403` when no key is configured). Create the key with
+  `onl api-key set --generate` in an Administrator terminal. Tools cover status, live snapshot,
+  rules CRUD/import, quotas, alert rules/events, whole-PC limit, stats, connections, Ask mode,
+  pause/resume, plus resources (`opennetlimit://status`, `rules`, `snapshot`, `pc-limit`,
+  `docs/mcp`) and prompts. See [`docs/mcp.md`](docs/mcp.md) (also shipped as `dist\mcp.md`) for
+  agent-host configuration, curl examples and the protocol details.
 
 ## Tests
 
-659 tests across the workspace (`cargo test --workspace`), covering rule matching and validation,
+674 tests across the workspace (`cargo test --workspace`), covering rule matching and validation,
 token buckets / fair share / whole-PC limits, quota periods and persistence, Ask mode, flow
 tracking with clock-rollback-safe forget cutoffs, packet parsing/classification and the
 interceptor's pure logic, DNS parsing/caching, tunnel helpers, driver preflight/unloader logic,
 traffic monitor, socket owners, SCM service enumeration, Network List Manager reading, packet
 scheduler pacing, state files, SQLite history, REST router/server, named-pipe server, plugins,
-API-key protection, CLI parsing/formatting/transport, and the UI's view-model logic.
+API-key protection, CLI parsing/formatting/transport, the MCP server (protocol eras, tools,
+resources, prompts, token policy, HTTP headers, stdio bridge), and the UI's view-model logic.
 
 Not covered by automated tests on this machine: live WinDivert interception and driver unload
 (needs an elevated service install), SCM control of the installed service, and interactive UI

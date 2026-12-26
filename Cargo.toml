@@ -6,6 +6,7 @@ members = [
     "crates/onl-service",
     "crates/onl-cli",
     "crates/onl-ui",
+    "crates/onl-mcp",
 ]
 
 [workspace.package]

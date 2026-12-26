@@ -30,8 +30,9 @@ cargo build --release --workspace
 | `crates/onl-service` | `OpenNetLimit.Service` | Complete: `EngineHost` (`ServiceBackend`), Windows service host + console mode (`onl-service.exe`), state files (`rules.json`, `rules.removed.json`, `alerts.json`, `quotas.json`, `pc-limit.json`, `ask-mode.json`, `last-error.txt`, stay-paused marker), SQLite `traffic.db`, named-pipe server with admin checks, REST API router/server + API-key protection (DPAPI), plugins/webhooks, GeoIP (FreeIPAPI), VirusTotal, control-plane/lifecycle/pause-resume logic |
 | `crates/onl-cli` | `OpenNetLimit.CLI` (`onl.exe`) | Complete: full command set, Win32 named-pipe transport, API-key commands, `selftest`, `diagnose` (redacted zip), exit codes |
 | `crates/onl-ui` | `OpenNetLimit.UI` | Complete desktop app on eframe/egui 0.38 + egui_plot + rfd: real-time table with inline limits/Block/priority, connections, Ask mode, whole-PC limit card, rules editor + alerts, history charts + CSV export, settings (pause for games, diagnose, update toggle, language, theme), first-run wizard, demo fallback, notification-area icon (the original OpenNetLimit.ico, also set as the window/taskbar icon) with minimize-to-tray, Show / Pause / Resume / Stay paused / Exit menu and live tooltips; tests cover the pure view-model logic |
+| `crates/onl-mcp` | (new) | MCP server for AI agents: 26 tools, 5 resources, 4 prompts; legacy handshake revisions `2024-11-05`..`2025-11-25` and stateless `2026-07-28` (`server/discover`, per-request `_meta`, `resultType`, HTTP header validation `-32020`/`-32022`). Served over stdio by `onl mcp` (proxies to the service's `/mcp`, falling back to the CLI's REST/pipe transport for services without `/mcp`) and over Streamable HTTP by the service's `POST /mcp`. Security: loopback (`127.0.0.1`/`::1`) requests need no token; all other clients must send the API key token (Bearer or `X-OpenNetLimit-Key`) on every call; 401 carries `WWW-Authenticate: Bearer`, 403 when no key is configured. See `docs/mcp.md` |
 
-Tests: **659 passing** (`cargo test --workspace`).
+Tests: **674 passing** (`cargo test --workspace`).
 
 ## Compatibility notes
 
@@ -65,5 +66,12 @@ Tests: **659 passing** (`cargo test --workspace`).
 - **Monitoring:** `ServiceHosts` refreshes on its timer and on fast-refresh rather than watching
   each svchost's exit handle; `NlmNetworks` polls every 4 seconds instead of subscribing to COM
   connection-point events.
-- **Packaging:** `scripts/build-release.ps1` assembles `dist/` with WinDivert 2.2.2 x64 files
-  and PowerShell install/uninstall scripts; there is no Inno Setup `.iss` installer yet.
+- **Packaging:** `scripts/build-release.ps1` assembles `dist/` with WinDivert 2.2.2 x64 files,
+  `mcp.md` and PowerShell install/uninstall scripts; there is no Inno Setup `.iss` installer yet.
+- **MCP (new feature, not in the C# original):** `POST /mcp` answers `application/json` only
+  (no SSE response stream; `GET`/`DELETE /mcp` return `405`, no sessions, no pagination, no
+  list-changed notifications or `subscriptions/listen`). Auth uses the existing REST API key as
+  the Bearer token rather than OAuth discovery/registration. `onl mcp` falls back to the CLI's
+  REST/pipe transport when a service has no `/mcp`; against the service's `/mcp` on loopback no
+  token or elevation is needed for writes, while the CLI fallback keeps the CLI's rules
+  (Administrator prompt or API key for changes).

@@ -37,6 +37,8 @@ foreach ($doc in 'README.md', 'PORTING.md', 'LICENSE') {
     $path = Join-Path $root $doc
     if (Test-Path -LiteralPath $path) { Copy-Item $path $dist }
 }
+$mcpDoc = Join-Path $root 'docs\mcp.md'
+if (Test-Path -LiteralPath $mcpDoc) { Copy-Item $mcpDoc $dist }
 
 if (-not $SkipDriverDownload) {
     # WinDivert 2.2.2 (LGPLv3 / dual BSD) ships the signed driver and DLL the service loads.

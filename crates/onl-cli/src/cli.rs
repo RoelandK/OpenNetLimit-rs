@@ -86,6 +86,14 @@ Commands:
                                   once lets it through until it exits
   alerts                          Recent alert events
 
+  mcp                             Run a Model Context Protocol (MCP) server on
+                                  stdin/stdout for AI agents. Exposes status,
+                                  rules, quotas, stats, Ask mode and the PC limit
+                                  as MCP tools. The service's HTTP endpoint is
+                                  POST <OPENNETLIMIT_API_URL>/mcp: loopback
+                                  (127.0.0.1) needs no token, other clients must
+                                  send the API key as a Bearer token
+
   api-key set                     Save the REST API key where only the service can
                                   read it. Pipe the key in, or type it at the
                                   prompt. Needs an Administrator terminal
@@ -197,6 +205,7 @@ impl<'a> App<'a> {
             "resume" => self.resume_engine(),
             "pc-limit" => self.handle_pc_limit(&args[1..]),
             "api-key" => self.run_api_key(&args[1..]),
+            "mcp" => return self.run_mcp(),
             "help" | "--help" | "-h" => return self.print_usage(),
             _ => return self.print_usage(),
         };
@@ -221,6 +230,22 @@ impl<'a> App<'a> {
     fn print_usage(&mut self) -> i32 {
         let _ = writeln!(self.console.stdout, "{USAGE}");
         1
+    }
+
+    /// `onl mcp`: serve MCP on stdin/stdout until stdin closes.
+    fn run_mcp(&mut self) -> i32 {
+        let base_url = self.base_url.clone();
+        let api_key = self.api_key.clone();
+        let timeout = self.http_timeout;
+        crate::mcp::serve_stdio(
+            self.backend,
+            &base_url,
+            api_key.as_deref(),
+            &mut *self.console.stdin,
+            &mut *self.console.stdout,
+            &mut *self.console.stderr,
+            timeout,
+        )
     }
 
     fn print_formatted(&mut self, json: &str) {
@@ -1803,5 +1828,32 @@ mod tests {
         assert!(r.err.starts_with("Error: "), "{}", r.err);
         assert_eq!(r.out, "");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mcp_command_proxies_stdin_messages_to_the_service_mcp_endpoint() {
+        let reply = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"opennetlimit","version":"1.1.0"}}}"#;
+        let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{}}}\n";
+        let r = run_with(
+            &["mcp"],
+            MockBackend::ok(reply),
+            None,
+            DEFAULT_BASE_URL,
+            input,
+        );
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert_eq!(r.out, format!("{reply}\n"));
+        assert_eq!(r.err, "");
+        let calls = r.backend.http_calls.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, HttpMethod::Post);
+        assert_eq!(calls[0].1, format!("{DEFAULT_BASE_URL}/mcp"));
+        assert_eq!(calls[0].3.as_deref(), Some(input.trim_end()));
+    }
+
+    #[test]
+    fn mcp_appears_in_usage() {
+        assert!(USAGE.contains("  mcp "));
+        assert!(USAGE.contains("Model Context Protocol"));
     }
 }

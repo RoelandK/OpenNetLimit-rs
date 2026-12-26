@@ -54,14 +54,31 @@ impl RestApiRouter {
         method: &str,
         path: &str,
     ) -> Option<RestApiResponse> {
-        if request.is_loopback && !requires_api_key(method, path) {
+        // The MCP endpoint needs the API key token only beyond loopback: requests arriving from
+        // 127.0.0.1 / ::1 are trusted, every other client must present the key on every call
+        // (reads included). The REST routes keep their own rule: a key is needed for mutations
+        // and for every non-loopback request.
+        let is_mcp = path.eq_ignore_ascii_case("/mcp");
+        if is_mcp {
+            if request.is_loopback {
+                return None;
+            }
+        } else if request.is_loopback && !requires_api_key(method, path) {
             return None;
         }
         if !self.options.has_api_key() {
-            return Some(RestApiResponse::error(403, "api key not configured"));
+            return Some(if is_mcp {
+                mcp_auth_error(403, "api key not configured")
+            } else {
+                RestApiResponse::error(403, "api key not configured")
+            });
         }
         if !self.has_valid_api_key(request.api_key.as_deref()) {
-            return Some(RestApiResponse::error(401, "api key required"));
+            return Some(if is_mcp {
+                mcp_auth_error(401, "api key required")
+            } else {
+                RestApiResponse::error(401, "api key required")
+            });
         }
         None
     }
@@ -89,6 +106,53 @@ impl RestApiRouter {
         if let Some(refusal) = self.authorize_parts(&request, &method, &path) {
             return refusal;
         }
+        if path == "/mcp" {
+            return self.handle_mcp(&request);
+        }
+        self.dispatch_authorized(&request)
+    }
+
+    /// Serves the MCP Streamable HTTP endpoint (`POST /mcp`). Authorization already ran in
+    /// [`authorize_parts`](Self::authorize_parts): loopback callers are exempt from the token,
+    /// other callers presented the API key. Responses are plain JSON-RPC (no SSE stream).
+    fn handle_mcp(&self, request: &RestApiRequest) -> RestApiResponse {
+        let method = request.method.to_ascii_uppercase();
+        if method != "POST" {
+            return RestApiResponse::json_value(
+                405,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": {
+                        "code": -32600,
+                        "message": "Method not allowed: POST JSON-RPC messages to /mcp"
+                    }
+                }),
+            )
+            .with_header("Allow", "POST");
+        }
+        let meta = onl_mcp::HttpMeta {
+            protocol_version: request.header("mcp-protocol-version").map(str::to_string),
+            method: request.header("mcp-method").map(str::to_string),
+            name: request.header("mcp-name").map(str::to_string),
+        };
+        let backend = RouterMcpBackend { router: self };
+        let reply = onl_mcp::handle_http_message(&backend, &request.body, Some(&meta));
+        let body = reply.body.unwrap_or_default();
+        RestApiResponse::new(
+            reply.status,
+            RestApiResponse::JSON_CONTENT_TYPE,
+            body,
+        )
+        .with_header("Cache-Control", "no-store")
+    }
+
+    /// Handles one request whose authorization was already decided. The MCP endpoint calls
+    /// this for the REST routes behind its tools (loopback callers are exempt from the token
+    /// there, so the REST mutation key rule must not be applied a second time).
+    fn dispatch_authorized(&self, request: &RestApiRequest) -> RestApiResponse {
+        let method = request.method.to_ascii_uppercase();
+        let path = normalize_path(&request.path);
 
         if path == "/health" && method == "GET" {
             return RestApiResponse::json_value(200, serde_json::json!({ "ok": true }));
@@ -459,6 +523,81 @@ impl RestApiRouter {
         } else {
             text
         }
+    }
+}
+
+/// JSON-RPC-shaped refusal for the MCP endpoint. The HTTP status stays 401/403 so MCP clients
+/// see the transport-level refusal; a 401 carries `WWW-Authenticate: Bearer`.
+fn mcp_auth_error(status: u16, message: &str) -> RestApiResponse {
+    let label = if status == 401 { "Unauthorized" } else { "Forbidden" };
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": { "code": -1001, "message": format!("{label}: {message}") }
+    });
+    let response = RestApiResponse::json_value(status, body);
+    if status == 401 {
+        response.with_header("WWW-Authenticate", "Bearer realm=\"OpenNetLimit\"")
+    } else {
+        response
+    }
+}
+
+/// Adapts the REST router to the MCP tool handlers: each tool's REST-style call is dispatched
+/// in-process (authorization already happened at the `/mcp` boundary).
+struct RouterMcpBackend<'a> {
+    router: &'a RestApiRouter,
+}
+
+impl onl_mcp::McpBackend for RouterMcpBackend<'_> {
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        let (route, query_string) = match path.split_once('?') {
+            Some((route, query)) => (route, format!("?{query}")),
+            None => (path, String::new()),
+        };
+        let request = RestApiRequest::new(
+            method,
+            route,
+            query_string,
+            body.unwrap_or(""),
+            true,
+            None,
+        );
+        let response = self.router.dispatch_authorized(&request);
+        if (200..300).contains(&response.status_code) {
+            match serde_json::from_str::<serde_json::Value>(&response.body) {
+                Ok(value) => Ok(value),
+                Err(_) => Ok(serde_json::Value::String(response.body)),
+            }
+        } else {
+            Err(response_error_message(&response))
+        }
+    }
+}
+
+fn response_error_message(response: &RestApiResponse) -> String {
+    if let Ok(serde_json::Value::Object(map)) =
+        serde_json::from_str::<serde_json::Value>(&response.body)
+    {
+        if let Some(serde_json::Value::String(message)) = map.get("error") {
+            if !message.trim().is_empty() {
+                return message.clone();
+            }
+        }
+    }
+    let body = response.body.trim();
+    if body.is_empty() {
+        format!(
+            "The service refused the request (HTTP {}).",
+            response.status_code
+        )
+    } else {
+        body.to_string()
     }
 }
 
