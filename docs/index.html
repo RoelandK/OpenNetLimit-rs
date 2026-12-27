@@ -39,7 +39,7 @@
         <p class="meta">Windows 10 / 11 · x64 · MIT · v1.1.0</p>
         <h1>See what each app is doing to your connection. Cap it or block it.</h1>
         <p class="lead">OpenNetLimit is a Windows service, desktop app and command-line tool that show live per-process bandwidth and enforce the limits you set, through the signed WinDivert driver.</p>
-        <p class="lead secondary">This repository is a from-scratch Rust rewrite of <a href="https://github.com/SysAdminDoc/OpenNetLimit">OpenNetLimit</a> (C# / .NET), keeping its rules, data files and pipe protocol. It adds a local REST API and an MCP server, so scripts and AI agents can use it too.</p>
+        <p class="lead secondary">This repository is a from-scratch Rust rewrite of <a href="https://github.com/SysAdminDoc/OpenNetLimit">OpenNetLimit</a> (C# / .NET), keeping its rules, data files, pipe protocol and local REST API, and adding an MCP server so AI agents can use it too.</p>
         <div class="actions">
           <a class="button primary" href="https://github.com/RoelandK/OpenNetLimit-rs/releases/latest">Download from GitHub Releases</a>
           <a class="button" href="https://github.com/RoelandK/OpenNetLimit-rs">Source code</a>
@@ -71,7 +71,7 @@
         </div>
         <div class="fact">
           <dt>Tests &amp; languages</dt>
-          <dd>683 automated tests; UI in English, Español and 简体中文</dd>
+          <dd>685 automated tests; UI in English, Español and 简体中文</dd>
         </div>
       </dl>
     </div>
@@ -189,7 +189,8 @@ onl snapshot</code></pre>
         </div>
         <div>
           <h3>MCP for AI agents</h3>
-          <p>Add the stdio bridge to an MCP host, or point an HTTP-capable client at the service:</p>
+          <p>OpenNetLimit is also an MCP server, so an agent can check traffic, add rules, answer Ask prompts or pause limiting with its own tools. Pick the transport your MCP host supports:</p>
+          <p><strong>1. stdio</strong> — desktop hosts such as Claude Desktop, Cursor, VS Code and OpenCode launch the bridge themselves. Add this to the host's MCP config:</p>
           <pre><code>{
   "mcpServers": {
     "opennetlimit": {
@@ -198,14 +199,15 @@ onl snapshot</code></pre>
     }
   }
 }</code></pre>
+          <p><strong>2. Streamable HTTP</strong> — any host that takes a URL uses the service directly:</p>
           <pre><code>POST http://127.0.0.1:47719/mcp</code></pre>
-          <p>The 26 tools cover status, live snapshots, rules, quotas, alert rules and events, the whole-PC limit, statistics, connections, Ask mode and pause/resume. Agents can also read resources and prompts.</p>
+          <p>With the service running and the host pointed at either one, ask in plain language: <em>"What is using my bandwidth right now?"</em>, <em>"Limit steam to 2 MB/s download"</em>, <em>"Which rules are active?"</em> or <em>"Pause limiting for gaming and stay paused."</em> The 26 tools cover status, live snapshots, rules, quotas, alert rules and events, the whole-PC limit, statistics, connections, Ask mode and pause/resume; 5 resources (<code>opennetlimit://status</code>, <code>snapshot</code>, <code>rules</code>, <code>pc-limit</code>, <code>docs/mcp</code>) and 4 prompts come with them.</p>
         </div>
       </div>
 
       <div class="callout">
-        <p><strong>Token rule.</strong> Requests to <code>/mcp</code> from <code>127.0.0.1</code> or <code>::1</code> need no token. Every other client must send the API key as <code>Authorization: Bearer &lt;key&gt;</code> (or <code>X-OpenNetLimit-Key</code>), even for read-only calls. Remote listening is opt-in through <code>OPENNETLIMIT_API_URLS</code> and <code>OPENNETLIMIT_ENABLE_REMOTE_API=1</code>.</p>
-        <p>The server speaks the handshake-based MCP revisions (2024-11-05 through 2025-11-25) and the stateless 2026-07-28 revision. Full details and curl examples are in the <a href="mcp.md">MCP guide</a>.</p>
+        <p><strong>Token rule.</strong> Requests to <code>/mcp</code> from <code>127.0.0.1</code> or <code>::1</code> need no token, so a local host works out of the box. Every other client must send the API key as <code>Authorization: Bearer &lt;key&gt;</code> (or <code>X-OpenNetLimit-Key</code>), even for read-only calls; create one with <code>onl api-key set --generate</code> in an Administrator terminal. Remote listening is opt-in through <code>OPENNETLIMIT_API_URLS</code> and <code>OPENNETLIMIT_ENABLE_REMOTE_API=1</code>.</p>
+        <p>The server speaks the handshake-based MCP revisions (2024-11-05 through 2025-11-25) and the stateless 2026-07-28 revision (<code>server/discover</code>, per-request metadata). Full setup notes, tool reference and curl examples are in the <a href="mcp.md">MCP guide</a>.</p>
       </div>
     </div>
   </section>

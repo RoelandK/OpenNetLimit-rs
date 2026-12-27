@@ -206,7 +206,7 @@ impl<'a> App<'a> {
             "pc-limit" => self.handle_pc_limit(&args[1..]),
             "api-key" => self.run_api_key(&args[1..]),
             "mcp" => return self.run_mcp(),
-            "help" | "--help" | "-h" => return self.print_usage(),
+            "help" | "--help" | "-h" => return self.print_help(),
             _ => return self.print_usage(),
         };
         match result {
@@ -227,9 +227,16 @@ impl<'a> App<'a> {
         }
     }
 
+    /// Prints the usage and exits 1 (no command, unknown command, bad subcommand).
     fn print_usage(&mut self) -> i32 {
         let _ = writeln!(self.console.stdout, "{USAGE}");
         1
+    }
+
+    /// `onl help` / `--help` / `-h` prints the usage and succeeds (OpenNetLimit 1.3.1).
+    fn print_help(&mut self) -> i32 {
+        let _ = writeln!(self.console.stdout, "{USAGE}");
+        0
     }
 
     /// `onl mcp`: serve MCP on stdin/stdout until stdin closes.
@@ -978,10 +985,16 @@ mod tests {
     }
 
     #[test]
-    fn no_args_unknown_command_and_help_print_usage_and_exit_one() {
-        for args in [vec![], vec!["bogus"], vec!["help"], vec!["--help"], vec!["-h"]] {
+    fn no_args_and_unknown_command_exit_one_while_help_exits_zero() {
+        for (args, expected) in [
+            (vec![], 1),
+            (vec!["bogus"], 1),
+            (vec!["help"], 0),
+            (vec!["--help"], 0),
+            (vec!["-h"], 0),
+        ] {
             let r = run(&args, MockBackend::ok("{}"));
-            assert_eq!(r.code, 1, "{args:?}");
+            assert_eq!(r.code, expected, "{args:?}");
             assert!(r.out.starts_with("OpenNetLimit CLI: scriptable bandwidth rule management\n"), "{args:?}");
             assert!(r.out.contains("Usage: onl <command> [options]"));
             assert!(r.out.ends_with("local Named Pipe automatically)\n"));

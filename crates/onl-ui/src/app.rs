@@ -348,6 +348,9 @@ impl OnlApp {
         let update_available = if updates_enabled { checker.cached_newer(settings::current_version()) } else { None };
 
         let now = Instant::now();
+        // OpenNetLimit 1.3.1: the Applications table remembers the column it was sorted by.
+        let (sort_column, sort_dir) = crate::process_sort::load()
+            .unwrap_or((SortColumn::Download, SortDirection::Descending));
         let worker_handle = worker::spawn();
         let tray = crate::tray::Tray::start(worker_handle.tx.clone());
         let mut app = Self {
@@ -360,8 +363,8 @@ impl OnlApp {
             tab: Tab::Realtime,
             edit_ctx: Some(ctx.clone()),
             rows: Vec::new(),
-            sort_column: SortColumn::Download,
-            sort_dir: SortDirection::Descending,
+            sort_column,
+            sort_dir,
             process_search: String::new(),
             active_only: false,
             columns: crate::table_columns::ProcessColumns::load(),
@@ -445,6 +448,7 @@ impl OnlApp {
         };
         app.send(Job::SetLang(lang));
         app.send(Job::Connect);
+        app.seed_screenshot_demo_chart();
         // Screenshot mode should not print an "update available" banner into the saved frames.
         if app.updates_enabled && app.screenshot.is_none() {
             app.send(Job::UpdateCheck);
@@ -822,12 +826,30 @@ impl OnlApp {
         }
     }
 
+    /// Documentation screenshots: give the demo chart a full minute of sample data so the
+    /// filled area renders the way it does after a minute of polling. Normal runs start empty.
+    fn seed_screenshot_demo_chart(&mut self) {
+        if self.screenshot.is_none() || !settings::settings_file("demo-mode").exists() {
+            return;
+        }
+        if !self.chart_down.is_empty() || !self.chart_up.is_empty() {
+            return;
+        }
+        let mib = 1_048_576.0_f64;
+        for index in 0..60 {
+            let t = index as f64 / 59.0;
+            self.chart_down.push_back((7.0 + 3.2 * (t * 2.4).sin().powi(2) + 1.8 * t) * mib);
+            self.chart_up.push_back((0.7 + 0.35 * (t * 3.1 + 0.4).sin().abs()) * mib);
+        }
+    }
+
     /// After (re)connecting to the real service, stale demo data must not linger.
     fn reconnect_reset(&mut self) {
         self.rows.clear();
         self.overview_order.clear();
         self.chart_down.clear();
         self.chart_up.clear();
+        self.seed_screenshot_demo_chart();
         self.selected_pid = None;
         self.ask = AskStatus::default();
         self.ask_panel_open = false;

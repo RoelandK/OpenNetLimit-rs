@@ -10,7 +10,7 @@ use crate::rules_view::priority_name;
 use crate::ui::{self, cell, compact_button, eyebrow, section_title, subtitle};
 use crate::worker::Job;
 use eframe::egui::{self, pos2, Align, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
-use egui_plot::{Line, Plot, PlotPoints};
+use egui_plot::{FilledArea, Line, Plot, PlotPoints};
 use onl_core::models::TrafficPriority;
 use onl_core::{format_bytes, format_rate};
 
@@ -174,8 +174,22 @@ fn draw_chart(app: &OnlApp, ui: &mut Ui, height: f32) {
             .copied()
             .fold(0.0_f64, f64::max)
             .max(1024.0);
-        let down_pts: Vec<[f64; 2]> = app.chart_down.iter().enumerate().map(|(i, v)| [i as f64, *v]).collect();
-        let up_pts: Vec<[f64; 2]> = app.chart_up.iter().enumerate().map(|(i, v)| [i as f64, *v]).collect();
+        // The chart is always a minute wide with the newest sample at the right edge, so the
+        // line scrolls in from the right while the first minute fills (as in OpenNetLimit 1.3.1).
+        let samples = app.chart_down.len().max(app.chart_up.len());
+        let first_x = 59.0 - samples.saturating_sub(1) as f64;
+        let down_pts: Vec<[f64; 2]> = app
+            .chart_down
+            .iter()
+            .enumerate()
+            .map(|(i, v)| [first_x + i as f64, *v])
+            .collect();
+        let up_pts: Vec<[f64; 2]> = app
+            .chart_up
+            .iter()
+            .enumerate()
+            .map(|(i, v)| [first_x + i as f64, *v])
+            .collect();
         let down_name = text(lang, "Chart_Download");
         let up_name = text(lang, "Chart_Upload");
         let plot_h = (height - 58.0).max(70.0);
@@ -194,11 +208,32 @@ fn draw_chart(app: &OnlApp, ui: &mut Ui, height: f32) {
             .include_y(max_v * 1.15)
             .y_axis_formatter(|mark, _range| format::format_rate_axis(mark.value))
             .show(ui, |plot_ui| {
+                // Translucent fill under each line (same strengths as the original: 0x28
+                // download, 0x24 upload), drawn first so the strokes stay crisp on top.
+                let area = |color: egui::Color32, alpha: u8, pts: &[[f64; 2]], name: &'static str| {
+                    if pts.len() < 2 {
+                        return None;
+                    }
+                    let xs: Vec<f64> = pts.iter().map(|p| p[0]).collect();
+                    let ys: Vec<f64> = pts.iter().map(|p| p[1]).collect();
+                    let zeros = vec![0.0; ys.len()];
+                    Some(
+                        FilledArea::new(name, &xs, &zeros, &ys)
+                            .fill_color(egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha))
+                            .allow_hover(false),
+                    )
+                };
+                if let Some(fill) = area(p.upload, 0x24, &up_pts, "upload_area") {
+                    plot_ui.add(fill);
+                }
+                if let Some(fill) = area(p.download, 0x28, &down_pts, "download_area") {
+                    plot_ui.add(fill);
+                }
                 if !up_pts.is_empty() {
-                    plot_ui.line(Line::new(up_name, PlotPoints::from(up_pts)).color(p.upload).width(2.0));
+                    plot_ui.line(Line::new(up_name, PlotPoints::from(up_pts)).color(p.upload).width(2.2));
                 }
                 if !down_pts.is_empty() {
-                    plot_ui.line(Line::new(down_name, PlotPoints::from(down_pts)).color(p.download).width(2.0));
+                    plot_ui.line(Line::new(down_name, PlotPoints::from(down_pts)).color(p.download).width(2.2));
                 }
             });
     });
@@ -830,6 +865,7 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
                 _ => SortDirection::Descending,
             };
         }
+        crate::process_sort::save(app.sort_column, app.sort_dir);
         // A header click is an explicit reorder request: end any inline edit first so a limit box
         // that kept keyboard focus can't hold the sort back.
         stop_inline_editing(app, ui);

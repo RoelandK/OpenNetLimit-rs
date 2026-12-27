@@ -16,6 +16,7 @@ mod i18n;
 mod localization;
 mod pipe_client;
 mod process_pins;
+mod process_sort;
 mod process_view;
 mod rules_view;
 mod settings;

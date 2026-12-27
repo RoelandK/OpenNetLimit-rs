@@ -90,7 +90,7 @@ Requirements: Windows 10/11 x64, stable Rust and a C compiler for the bundled SQ
 MinGW-w64 gcc; the original port was developed with `x86_64-pc-windows-gnu` and MinGW in `PATH`).
 
 ```powershell
-cargo test --workspace          # 683 tests
+cargo test --workspace          # 685 tests
 cargo build --release --workspace
 ./scripts/build-release.ps1     # assembles .\dist and downloads WinDivert 2.2.2 x64
 ```
@@ -118,7 +118,7 @@ It walks the tabs, saves `realtime.png`, `rules.png`, `history.png` and `setting
 
 ## Tests
 
-683 tests pass with `cargo test --workspace`: rule matching and validation, token buckets / fair
+685 tests pass with `cargo test --workspace`: rule matching and validation, token buckets / fair
 share / whole-PC limits, quota periods and persistence, Ask mode, flow tracking with
 clock-rollback-safe forget cutoffs, packet parsing and classification, the interceptor's pure
 logic, DNS parsing and caching, tunnel helpers, driver preflight and unloader logic, traffic
