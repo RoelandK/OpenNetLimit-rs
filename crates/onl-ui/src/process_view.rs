@@ -1001,21 +1001,33 @@ pub fn status_from_diagnostics(
     }
 }
 
-/// What a paused engine's detail says: why a resume failed or was refused, and what still holds
-/// the driver.
-pub fn paused_detail(status: &DiagnosticInfo) -> Option<String> {
+/// What a paused engine's detail says: the auto-pause trigger, why a resume failed or was
+/// refused, and what still holds the driver (`EnginePause.PausedDetail`).
+pub fn paused_detail(lang: Lang, status: &DiagnosticInfo) -> Option<String> {
+    let auto_pause = status
+        .auto_paused_by_process
+        .as_deref()
+        .map(str::trim)
+        .filter(|process| !process.is_empty())
+        .map(|process| crate::localization::format(lang, "AutoPause_PausedDetail", &[process]));
     let error = status.engine_error.as_deref().filter(|e| !e.trim().is_empty());
     let reason = status.driver_loaded_reason.as_deref().filter(|r| !r.trim().is_empty());
-    match (error, reason) {
-        (None, r) => r.map(|s| s.to_string()),
-        (Some(e), None) => Some(e.to_string()),
-        (Some(e), Some(r)) => {
-            if e.contains(r) {
-                Some(e.to_string())
-            } else {
-                Some(format!("{e} {r}"))
-            }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(auto_pause) = auto_pause {
+        parts.push(auto_pause);
+    }
+    if let Some(error) = error {
+        parts.push(error.to_string());
+    }
+    if let Some(reason) = reason {
+        if error.is_none_or(|error| !error.contains(reason)) {
+            parts.push(reason.to_string());
         }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
     }
 }
 
@@ -1416,7 +1428,7 @@ mod tests {
             driver_loaded_reason: Some("game guard still holds the driver".into()),
             ..DiagnosticInfo::new()
         };
-        let pill = status_from_diagnostics(Lang::En, Some(&paused), paused_detail(&paused).as_deref(), None);
+        let pill = status_from_diagnostics(Lang::En, Some(&paused), paused_detail(Lang::En, &paused).as_deref(), None);
         assert_eq!(pill.text, "Paused");
         assert!(pill.detail.as_deref().unwrap().contains("game guard"));
         assert!(pill.paused);
@@ -1441,15 +1453,24 @@ mod tests {
             driver_loaded_reason: Some("holder pid 42".into()),
             ..DiagnosticInfo::new()
         };
-        assert_eq!(paused_detail(&both).as_deref(), Some("resume refused: holder pid 42"));
+        assert_eq!(paused_detail(Lang::En, &both).as_deref(), Some("resume refused: holder pid 42"));
         let different = DiagnosticInfo {
             engine_error: Some("driver busy".into()),
             driver_loaded_reason: Some("pid 42".into()),
             ..DiagnosticInfo::new()
         };
-        assert_eq!(paused_detail(&different).as_deref(), Some("driver busy pid 42"));
+        assert_eq!(paused_detail(Lang::En, &different).as_deref(), Some("driver busy pid 42"));
+        let auto = DiagnosticInfo { auto_paused_by_process: Some("vgc".into()), ..DiagnosticInfo::new() };
+        assert_eq!(
+            paused_detail(Lang::En, &auto).as_deref(),
+            Some("Auto-paused while vgc is running.")
+        );
+        assert_eq!(
+            paused_detail(Lang::En, &DiagnosticInfo { auto_paused_by_process: Some("vgc".into()), engine_error: Some("holder pid 42".into()), ..DiagnosticInfo::new() }).as_deref(),
+            Some("Auto-paused while vgc is running. holder pid 42")
+        );
         let none = DiagnosticInfo::new();
-        assert_eq!(paused_detail(&none), None);
+        assert_eq!(paused_detail(Lang::En, &none), None);
     }
 
     #[test]

@@ -147,6 +147,9 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
         ui.add_space(6.0);
     }
 
+    // ----- Power watch banner (while a transfer watch is running) -------------------------
+    crate::ui::power_watch_ui::draw_banner(app, ui);
+
     // ----- Applications card --------------------------------------------------------------
     draw_apps_card(app, ui);
 }
@@ -335,6 +338,8 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
     let mut open_ask_panel = false;
     let mut inline_error = false;
     let mut select_pid: Option<u32> = None;
+    let can_power_watch = crate::ui::power_watch_ui::can_start(app);
+    let mut power_watch_process: Option<String> = None;
 
     // Rows shown this frame: filtered, grouped one row per app (when shareable), with summed rates.
     let now = chrono::Utc::now();
@@ -733,6 +738,20 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
                                             });
                                             ui.close();
                                         }
+                                        ui.separator();
+                                        let pw = ui.add_enabled(
+                                            can_power_watch,
+                                            egui::Button::new(text(lang, "Menu_WhenTransferFinishes")),
+                                        );
+                                        let pw = if can_power_watch {
+                                            pw
+                                        } else {
+                                            pw.on_disabled_hover_text(text(lang, "PowerWatch_MenuDisabledHint"))
+                                        };
+                                        if pw.clicked() {
+                                            power_watch_process = Some(name_clone.clone());
+                                            ui.close();
+                                        }
                                     });
                                 });
 
@@ -1125,6 +1144,9 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
     if relaunch_admin {
         let ctx = ui.ctx().clone();
         app.relaunch_as_admin(&ctx);
+    }
+    if let Some(process_name) = power_watch_process {
+        crate::ui::power_watch_ui::open_dialog(app, &process_name);
     }
     let lang = app.lang;
     for action in actions {

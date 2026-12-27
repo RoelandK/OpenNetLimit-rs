@@ -1839,6 +1839,7 @@ dependencies = [
  "eframe",
  "egui_plot",
  "image",
+ "onl-cli",
  "onl-core",
  "rfd",
  "serde",

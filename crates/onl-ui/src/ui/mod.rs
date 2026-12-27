@@ -3,9 +3,13 @@
 
 pub mod dialogs;
 pub mod history_tab;
+pub mod power_watch_ui;
+pub mod profiles_ui;
 pub mod realtime;
 pub mod rules_tab;
+pub mod service_settings_ui;
 pub mod settings_tab;
+pub mod update_ui;
 
 use crate::localization::text;
 use crate::settings::Theme;
@@ -604,7 +608,7 @@ pub fn draw_status_bar(app: &mut crate::app::OnlApp, root: &mut Ui) {
     let lang = app.lang;
     let mut toggle_updates = false;
     let mut diagnose = false;
-    let mut open_release = false;
+    let mut open_update = false;
     egui::Panel::bottom("onl_status_bar")
         .resizable(false)
         .frame(
@@ -653,10 +657,10 @@ pub fn draw_status_bar(app: &mut crate::app::OnlApp, root: &mut Ui) {
                         );
                         if ui
                             .add(egui::Button::new(RichText::new(label).size(12.0).color(p.accent)).min_size(egui::vec2(0.0, 24.0)))
-                            .on_hover_text(text(lang, "Update_Available_Tooltip"))
+                            .on_hover_text(text(lang, "Update_Available_OpenHint"))
                             .clicked()
                         {
-                            open_release = true;
+                            open_update = true;
                         }
                     }
                     if ui
@@ -672,8 +676,8 @@ pub fn draw_status_bar(app: &mut crate::app::OnlApp, root: &mut Ui) {
     if toggle_updates {
         app.toggle_updates();
     }
-    if open_release {
-        crate::win_ffi::open_url(onl_core::update_checker::RELEASES_PAGE);
+    if open_update {
+        app.open_update_dialog();
     }
     if diagnose {
         app.diagnostics_working = true;

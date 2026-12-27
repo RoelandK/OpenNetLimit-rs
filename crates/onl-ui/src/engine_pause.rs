@@ -37,15 +37,15 @@ pub fn parse_diagnostics(reply: Option<&str>) -> Option<DiagnosticInfo> {
     serde_json::from_value::<DiagnosticInfo>(value).ok()
 }
 
-/// What to say about a paused engine: why a resume failed or was refused, and what still holds
-/// the driver. A refusal already names the holder, so it's said once.
-pub fn paused_detail(status: &DiagnosticInfo) -> Option<String> {
-    crate::process_view::paused_detail(status)
+/// What to say about a paused engine: the auto-pause trigger, why a resume failed or was
+/// refused, and what still holds the driver. A refusal already names the holder, so it's said once.
+pub fn paused_detail(lang: Lang, status: &DiagnosticInfo) -> Option<String> {
+    crate::process_view::paused_detail(lang, status)
 }
 
-fn reason_of(_lang: Lang, reply: Option<&str>, status: Option<&DiagnosticInfo>) -> Option<String> {
+fn reason_of(lang: Lang, reply: Option<&str>, status: Option<&DiagnosticInfo>) -> Option<String> {
     if let Some(s) = status.filter(|s| s.paused) {
-        if let Some(detail) = paused_detail(s) {
+        if let Some(detail) = paused_detail(lang, s) {
             return Some(detail);
         }
     }

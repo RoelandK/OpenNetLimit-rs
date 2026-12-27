@@ -170,7 +170,9 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                         }
                     });
                 });
-                ui.add_space(6.0);
+                ui.add_space(4.0);
+                crate::ui::profiles_ui::toolbar(app, ui, can_edit, edit_hint.as_deref());
+                ui.add_space(4.0);
                 let filter_needle = app.rules_filter.trim().to_lowercase();
                 let visible_rules: Vec<usize> = app
                     .rules

@@ -21,6 +21,10 @@ pub fn show(app: &mut OnlApp, ctx: &egui::Context) {
     draw_export_text(app, ctx);
     draw_notice(app, ctx);
     draw_wizard(app, ctx);
+    crate::ui::profiles_ui::show_dialogs(app, ctx);
+    crate::ui::power_watch_ui::show_dialogs(app, ctx);
+    crate::ui::update_ui::show_dialogs(app, ctx);
+    crate::ui::service_settings_ui::draw_restore_preview(app, ctx);
 }
 
 // ---------------------------------------------------------------------------------------------
