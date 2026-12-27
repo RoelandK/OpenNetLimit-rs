@@ -11,6 +11,10 @@ pub struct PluginManifest {
     pub enabled: bool,
     pub event_subscriptions: Vec<String>,
     pub webhook_url: Option<String>,
+    /// Whether the address goes on after what `webhook_url` shows. The pipe and REST list only
+    /// the scheme and host, since a webhook's address works like a password.
+    #[serde(default)]
+    pub webhook_path_hidden: bool,
 }
 
 impl Default for PluginManifest {
@@ -22,6 +26,7 @@ impl Default for PluginManifest {
             enabled: true,
             event_subscriptions: Vec::new(),
             webhook_url: None,
+            webhook_path_hidden: false,
         }
     }
 }

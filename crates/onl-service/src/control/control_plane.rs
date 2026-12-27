@@ -3,6 +3,7 @@
 
 use crate::api::ApiKeySettings;
 use crate::backend::BackendError;
+use crate::control::SaveProblems;
 use crate::storage::TrafficStatsDb;
 use onl_core::ipc::DiagnosticInfo;
 use onl_core::models::{AskAnswer, AskStatus, OpenConnection, WholePcLimit, WholePcLimitChange};
@@ -43,6 +44,7 @@ pub struct ControlPlaneState {
     ask_mode_handler: RwLock<Option<AskModeHandler>>,
     ask_answer_handler: RwLock<Option<AskAnswerHandler>>,
     api_keys: RwLock<Option<Arc<ApiKeySettings>>>,
+    save_problems: SaveProblems,
 }
 
 impl ControlPlaneState {
@@ -132,17 +134,22 @@ impl ControlPlaneState {
         self.api_keys.read().clone()
     }
 
+    /// What couldn't be saved, for the replies to changes and for the status.
+    pub fn save_problems(&self) -> &SaveProblems {
+        &self.save_problems
+    }
+
     // ---- Convenience accessors mirroring the C# class ----
 
     pub fn get_diagnostics(&self) -> DiagnosticInfo {
-        match self.diagnostic_provider.read().as_ref() {
+        let mut info = match self.diagnostic_provider.read().as_ref() {
             Some(provider) => provider(),
-            None => {
-                let mut info = DiagnosticInfo::new();
-                info.running = false;
-                info
-            }
+            None => DiagnosticInfo::new(),
+        };
+        if info.problem.is_none() {
+            info.problem = self.save_problems.newest();
         }
+        info
     }
 
     pub fn get_connection_log(&self) -> Vec<ConnectionLogEntry> {

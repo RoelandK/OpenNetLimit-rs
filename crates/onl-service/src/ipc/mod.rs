@@ -4,6 +4,6 @@
 pub mod pipe_server;
 
 pub use pipe_server::{
-    PipeClientIsElevatedFn, PipeError, PipeHandle, PipeIdentifyClientFn, PipeServer,
-    PipeServerHandle, MAX_REQUEST_LINE_LENGTH,
+    PipeClientIsElevatedFn, PipeError, PipeHandle, PipeIdentifyClientFn, PipeNameTakenFn,
+    PipeServer, PipeServerHandle, MAX_ELEVATED_REQUEST_LINE_LENGTH, MAX_REQUEST_LINE_LENGTH,
 };

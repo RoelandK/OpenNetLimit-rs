@@ -3,14 +3,18 @@
 //! stay-paused marker, and the multi-source `last-error.txt`.
 
 use crate::control::ControlPlaneState;
+use crate::storage::data_folder_access;
 use chrono::{NaiveDate, Utc};
-use onl_core::models::{AskStatus, QuotaPeriod, WholePcLimit};
+use onl_core::ipc::{service_problem_kinds, ServiceProblem};
+use onl_core::models::{
+    AskStatus, HistoryRetention, HistoryRetentionChange, QuotaPeriod, WholePcLimit,
+};
 use onl_engine::clock::monotonic_ms;
 use onl_engine::rules::{
     AskGate, BandwidthAlertTracker, QuotaTracker, RuleEngine, SavedQuota,
 };
-use parking_lot::Mutex;
-use serde::Deserialize;
+use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -86,8 +90,12 @@ pub struct StateFileStore {
     last_error_path: PathBuf,
     stay_paused_path: PathBuf,
     pc_limit_path: PathBuf,
+    history_path: PathBuf,
     ask_mode_path: PathBuf,
     quotas_path: PathBuf,
+    may_load: RwLock<Arc<dyn Fn(&Path) -> bool + Send + Sync>>,
+    unread: Mutex<Vec<PathBuf>>,
+    saved_ask_mode: Mutex<AskModeFile>,
 }
 
 impl StateFileStore {
@@ -100,8 +108,12 @@ impl StateFileStore {
             last_error_path: data_dir.join("last-error.txt"),
             stay_paused_path: data_dir.join("paused"),
             pc_limit_path: data_dir.join("pc-limit.json"),
+            history_path: data_dir.join("history.json"),
             ask_mode_path: data_dir.join("ask-mode.json"),
             quotas_path: data_dir.join("quotas.json"),
+            may_load: RwLock::new(Arc::new(|_| true)),
+            unread: Mutex::new(Vec::new()),
+            saved_ask_mode: Mutex::new(AskModeFile::default()),
             tracked: Mutex::new(TrackedFiles {
                 rules: TrackedFile {
                     path: rules_path.clone(),
@@ -155,6 +167,142 @@ impl StateFileStore {
     pub fn quotas_path(&self) -> &Path {
         &self.quotas_path
     }
+    pub fn history_path(&self) -> &Path {
+        &self.history_path
+    }
+
+    // ---- Data folder access ----
+
+    /// Locks the data folder so only SYSTEM and administrators can change files in it, and sets
+    /// files another account left there aside as `*.untrusted`. Returns the warnings for the log.
+    /// Without administrator rights this does nothing and files are judged by themselves.
+    pub fn secure_data_folder(&self) -> Vec<String> {
+        let state = data_folder_access::secure(&self.data_dir);
+        {
+            let mut slot = self.may_load.write();
+            let may_load = state.may_load.clone();
+            *slot = may_load;
+        }
+        for warning in &state.warnings {
+            eprintln!("{warning}");
+        }
+        state.warnings
+    }
+
+    /// Whether a state file was written by the service or an administrator.
+    pub fn may_load(&self, path: &Path) -> bool {
+        (self.may_load.read())(path)
+    }
+
+    /// None when `path` may be loaded, otherwise the message refusing it.
+    fn untrusted_refusal(&self, path: &Path) -> Option<String> {
+        if path.exists() && !self.may_load(path) {
+            Some(format!(
+                "Another account of this PC made or could change {}, so it isn't used. Delete it, then restart the OpenNetLimit service.",
+                path.display()
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn mark_unread(&self, path: &Path) {
+        let mut unread = self.unread.lock();
+        if !unread.iter().any(|p| p == path) {
+            unread.push(path.to_path_buf());
+        }
+    }
+
+    fn mark_read(&self, path: &Path) {
+        self.unread.lock().retain(|p| p != path);
+    }
+
+    /// Reads a JSON settings file (profiles, auto-pause, metered networks) from the data folder.
+    /// Returns None when it's missing or can't be used, recording the problem like the others.
+    pub fn load_json_section(&self, file_name: &str, key: &str) -> Option<serde_json::Value> {
+        let path = self.data_dir.join(file_name);
+        if !path.exists() {
+            return None;
+        }
+        let result = match self.untrusted_refusal(&path) {
+            Some(message) => Err(message),
+            None => self
+                .read_all_text_with_sharing_retry(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|text| {
+                    serde_json::from_str::<serde_json::Value>(&text)
+                        .map_err(|e| format!("invalid JSON: {e}"))
+                }),
+        };
+        match result {
+            Ok(value) => Some(value),
+            Err(problem) => {
+                eprintln!("Failed to load {} from {}: {problem}", key, path.display());
+                self.mark_unread(&path);
+                self.record_last_error(key, &format!("Failed to load {key}: {problem}"));
+                None
+            }
+        }
+    }
+
+    /// Saves a JSON settings file atomically and records any save problem under `key`.
+    pub fn save_json_section(
+        &self,
+        key: &str,
+        file_name: &str,
+        value: &serde_json::Value,
+    ) -> Result<(), String> {
+        let path = self.data_dir.join(file_name);
+        let temp = with_suffix(&path, ".tmp");
+        let result = (|| -> io::Result<()> {
+            std::fs::create_dir_all(&self.data_dir)?;
+            let json = serde_json::to_string_pretty(value)
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            std::fs::write(&temp, json)?;
+            std::fs::rename(&temp, &path)?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.mark_read(&path);
+                self.clear_last_error(Some(key));
+                self.control_plane.save_problems().saved(key);
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!("Failed to save {} to {}: {e}", key, path.display());
+                let message = e.to_string();
+                self.record_last_error(
+                    key,
+                    &format!("{key} is in effect but wasn't saved, so a restart will lose it: {message}"),
+                );
+                self.control_plane.save_problems().failed(
+                    key,
+                    ServiceProblem::of(
+                        service_problem_kinds::CHANGE,
+                        Some(&path.display().to_string()),
+                        &message,
+                    ),
+                );
+                Err(message)
+            }
+        }
+    }
+
+    /// The first setting file that didn't load and hasn't been saved over since, if any.
+    pub fn unread_file(&self) -> Option<PathBuf> {
+        if let Some(path) = self.unread.lock().first() {
+            return Some(path.clone());
+        }
+        let tracked = self.tracked.lock();
+        if tracked.rules.load_failed {
+            return Some(tracked.rules.path.clone());
+        }
+        if tracked.alerts.load_failed {
+            return Some(tracked.alerts.path.clone());
+        }
+        None
+    }
 
     pub fn tracked_state(&self, kind: TrackedFileKind) -> TrackedFileState {
         let tracked = self.tracked.lock();
@@ -178,14 +326,22 @@ impl StateFileStore {
     /// and marks the rules unreadable, keeping a copy before refusing any change.
     pub fn load_rules(&self, rule_engine: &RuleEngine) -> bool {
         let path = self.rules_path.clone();
-        let result = run_with_sharing_retry_message(|| {
-            rule_engine.load_rules(&path).map_err(|e| e.0)
-        });
+        let refusal = self.untrusted_refusal(&path);
+        let result = match refusal {
+            Some(message) => Err(message),
+            None => run_with_sharing_retry_message(|| {
+                rule_engine.load_rules(&path).map_err(|e| e.0)
+            }),
+        };
         match result {
-            Ok(()) => true,
+            Ok(()) => {
+                self.mark_read(&path);
+                true
+            }
             Err(message) => {
                 eprintln!("Failed to load rules from {}: {message}", path.display());
                 self.record_last_error("rules", &format!("Failed to load rules: {message}"));
+                self.mark_unread(&path);
                 self.mark_load_failed(TrackedFileKind::Rules);
                 false
             }
@@ -194,12 +350,20 @@ impl StateFileStore {
 
     pub fn load_alerts(&self, alert_tracker: &BandwidthAlertTracker) -> bool {
         let path = self.alerts_path.clone();
-        let result = run_with_sharing_retry_message(|| alert_tracker.load_rules(&path));
+        let refusal = self.untrusted_refusal(&path);
+        let result = match refusal {
+            Some(message) => Err(message),
+            None => run_with_sharing_retry_message(|| alert_tracker.load_rules(&path)),
+        };
         match result {
-            Ok(()) => true,
+            Ok(()) => {
+                self.mark_read(&path);
+                true
+            }
             Err(message) => {
                 eprintln!("Failed to load alert rules from {}: {message}", path.display());
                 self.record_last_error("alerts", &format!("Failed to load alert rules: {message}"));
+                self.mark_unread(&path);
                 self.mark_load_failed(TrackedFileKind::Alerts);
                 false
             }
@@ -245,6 +409,15 @@ impl StateFileStore {
                         "The {what} weren't saved: {} didn't load and no copy of it could be kept",
                         file.path.display()
                     );
+                    let path = file.path.clone();
+                    self.control_plane.save_problems().failed(
+                        file.error_key,
+                        ServiceProblem::of(
+                            service_problem_kinds::CHANGE,
+                            Some(&path.display().to_string()),
+                            &format!("{} didn't load and no copy of it could be kept", path.display()),
+                        ),
+                    );
                     return;
                 }
             }
@@ -259,10 +432,20 @@ impl StateFileStore {
                 file.load_failed = false;
                 file.copy_kept = copy_kept;
                 drop(tracked);
+                self.mark_read(&path);
                 self.clear_last_error(Some(error_key));
+                self.control_plane.save_problems().saved(error_key);
             }
             Err(e) => {
                 eprintln!("Failed to save {what} to {}: {e}", path.display());
+                self.control_plane.save_problems().failed(
+                    error_key,
+                    ServiceProblem::of(
+                        service_problem_kinds::CHANGE,
+                        Some(&path.display().to_string()),
+                        &e,
+                    ),
+                );
             }
         }
     }
@@ -273,10 +456,13 @@ impl StateFileStore {
         if !self.pc_limit_path.exists() {
             return WholePcLimit::OFF;
         }
-        let result = self
-            .read_all_text_with_sharing_retry(&self.pc_limit_path)
-            .map_err(|e| e.to_string())
-            .and_then(|text| WholePcLimit::parse(&text));
+        let result = match self.untrusted_refusal(&self.pc_limit_path) {
+            Some(message) => Err(message),
+            None => self
+                .read_all_text_with_sharing_retry(&self.pc_limit_path)
+                .map_err(|e| e.to_string())
+                .and_then(|text| WholePcLimit::parse(&text)),
+        };
         match result {
             Ok(limit) => limit,
             Err(problem) => {
@@ -284,6 +470,7 @@ impl StateFileStore {
                     "Failed to load the whole-PC limit from {}; starting without one: {problem}",
                     self.pc_limit_path.display()
                 );
+                self.mark_unread(&self.pc_limit_path);
                 self.record_last_error(
                     "pc-limit",
                     &format!(
@@ -329,7 +516,11 @@ impl StateFileStore {
             Ok(())
         })();
         match write_result {
-            Ok(()) => self.clear_last_error(Some("pc-limit")),
+            Ok(()) => {
+                self.mark_read(&self.pc_limit_path);
+                self.clear_last_error(Some("pc-limit"));
+                self.control_plane.save_problems().saved("pc-limit");
+            }
             Err(e) => {
                 eprintln!(
                     "Failed to save the whole-PC limit to {}: {e}",
@@ -339,6 +530,14 @@ impl StateFileStore {
                     "pc-limit",
                     &format!(
                         "The whole-PC limit is in effect but wasn't saved, so a restart will lose it: {e}"
+                    ),
+                );
+                self.control_plane.save_problems().failed(
+                    "pc-limit",
+                    ServiceProblem::of(
+                        service_problem_kinds::CHANGE,
+                        Some(&self.pc_limit_path.display().to_string()),
+                        &e.to_string(),
                     ),
                 );
             }
@@ -368,23 +567,27 @@ impl StateFileStore {
     /// Reads `ask-mode.json` and turns Ask mode on when it was saved on and not refused.
     /// Returns whether Ask mode was turned on.
     pub fn load_ask_mode(&self, ask_gate: Option<&AskGate>) -> bool {
-        let Some(gate) = ask_gate else {
-            return false;
-        };
         if !self.ask_mode_path.exists() {
             return false;
         }
-        let parsed = self
-            .read_all_text_with_sharing_retry(&self.ask_mode_path)
-            .map_err(|e| e.to_string())
-            .and_then(|text| {
-                serde_json::from_str::<Option<AskModeFile>>(&text)
-                    .map_err(|e| format!("invalid JSON: {e}"))
-                    .map(|file| file)
-            })
-            .and_then(|file| file.ok_or_else(|| "the file holds no setting".to_string()));
+        let Some(gate) = ask_gate else {
+            return false;
+        };
+        let parsed = match self.untrusted_refusal(&self.ask_mode_path) {
+            Some(message) => Err(message),
+            None => self
+                .read_all_text_with_sharing_retry(&self.ask_mode_path)
+                .map_err(|e| e.to_string())
+                .and_then(|text| {
+                    serde_json::from_str::<Option<AskModeFile>>(&text)
+                        .map_err(|e| format!("invalid JSON: {e}"))
+                        .map(|file| file)
+                })
+                .and_then(|file| file.ok_or_else(|| "the file holds no setting".to_string())),
+        };
         match parsed {
             Ok(file) => {
+                *self.saved_ask_mode.lock() = file.clone();
                 if !file.enabled {
                     return false;
                 }
@@ -400,6 +603,7 @@ impl StateFileStore {
                     "Failed to read Ask mode from {}; it's off: {message}",
                     self.ask_mode_path.display()
                 );
+                self.mark_unread(&self.ask_mode_path);
                 self.record_last_error(
                     "ask-mode",
                     &format!(
@@ -411,9 +615,23 @@ impl StateFileStore {
         }
     }
 
+    /// What Ask mode is set to, whether or not a metered connection has it on just now.
+    pub fn saved_ask_mode(&self) -> AskModeFile {
+        self.saved_ask_mode.lock().clone()
+    }
+
     pub fn save_ask_mode(&self, gate: &AskGate, enabled: bool) -> AskStatus {
+        let ask_when_metered = self.saved_ask_mode.lock().ask_when_metered;
+        self.save_ask_mode_file(gate, AskModeFile {
+            enabled,
+            ask_when_metered,
+        })
+    }
+
+    /// Saves both Ask mode settings, turning the gate on or off as `enabled` says.
+    pub fn save_ask_mode_file(&self, gate: &AskGate, file: AskModeFile) -> AskStatus {
         let _save_guard = self.save_lock.lock();
-        gate.set_enabled(enabled);
+        gate.set_enabled(file.enabled);
         let temp = with_suffix(&self.ask_mode_path, ".tmp");
         let result = (|| -> io::Result<()> {
             if let Some(dir) = self.ask_mode_path.parent() {
@@ -421,26 +639,148 @@ impl StateFileStore {
                     std::fs::create_dir_all(dir)?;
                 }
             }
-            let json = serde_json::to_string_pretty(&AskModeFile { enabled })
+            let json = serde_json::to_string_pretty(&file)
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
             std::fs::write(&temp, json)?;
             std::fs::rename(&temp, &self.ask_mode_path)?;
             Ok(())
         })();
         match result {
-            Ok(()) => self.clear_last_error(Some("ask-mode")),
+            Ok(()) => {
+                *self.saved_ask_mode.lock() = file.clone();
+                self.mark_read(&self.ask_mode_path);
+                self.clear_last_error(Some("ask-mode"));
+                self.control_plane.save_problems().saved("ask-mode");
+            }
             Err(e) => {
                 eprintln!("Failed to save Ask mode to {}: {e}", self.ask_mode_path.display());
                 self.record_last_error(
                     "ask-mode",
                     &format!(
                         "Ask mode is {} but that wasn't saved, so a restart will lose it: {e}",
-                        if enabled { "on" } else { "off" }
+                        if file.enabled { "on" } else { "off" }
+                    ),
+                );
+                self.control_plane.save_problems().failed(
+                    "ask-mode",
+                    ServiceProblem::of(
+                        service_problem_kinds::CHANGE,
+                        Some(&self.ask_mode_path.display().to_string()),
+                        &e.to_string(),
                     ),
                 );
             }
         }
         gate.status()
+    }
+
+    // ---- History retention ----
+
+    /// How long history is kept. With no file it's what every version before this did. One that
+    /// can't be read keeps everything instead: what the owner chose isn't known, and a shorter
+    /// guess would remove history for good.
+    pub fn load_history_retention(&self) -> HistoryRetention {
+        if !self.history_path.exists() {
+            return HistoryRetention::DEFAULT;
+        }
+        let result = match self.untrusted_refusal(&self.history_path) {
+            Some(message) => Err(message),
+            None => self
+                .read_all_text_with_sharing_retry(&self.history_path)
+                .map_err(|e| e.to_string())
+                .and_then(|text| {
+                    let change = HistoryRetentionChange::parse(&text)?;
+                    if change.hourly_days.is_none() || change.daily_days.is_none() {
+                        return Err("the file doesn't hold both hourlyDays and dailyDays".to_string());
+                    }
+                    Ok(change.apply_to(HistoryRetention::DEFAULT))
+                }),
+        };
+        match result {
+            Ok(kept) => {
+                eprintln!(
+                    "Keeping hourly history for {} days and daily totals for {} (0 is for good)",
+                    kept.hourly_days, kept.daily_days
+                );
+                kept
+            }
+            Err(problem) => {
+                eprintln!(
+                    "Failed to load how long to keep history from {}; keeping it as long as possible: {problem}",
+                    self.history_path.display()
+                );
+                self.mark_unread(&self.history_path);
+                self.record_last_error(
+                    "history",
+                    &format!(
+                        "Failed to load how long to keep history, so it's kept as long as possible until it's set again: {problem}"
+                    ),
+                );
+                HistoryRetention::LONGEST
+            }
+        }
+    }
+
+    /// Applies a change to what's set at that moment, keeps it for the next start and returns
+    /// what was set before.
+    pub fn update_history_retention(
+        &self,
+        get_current: impl FnOnce() -> HistoryRetention,
+        change: HistoryRetentionChange,
+        apply: impl FnOnce(HistoryRetention),
+    ) -> Result<HistoryRetention, String> {
+        let _save_guard = self.save_lock.lock();
+        let before = get_current();
+        let kept = change.apply_to(before);
+        if let Some(problem) = kept.problem() {
+            return Err(problem);
+        }
+        apply(kept);
+        let temp = with_suffix(&self.history_path, ".tmp");
+        let result = (|| -> io::Result<()> {
+            if let Some(dir) = self.history_path.parent() {
+                if !dir.as_os_str().is_empty() {
+                    std::fs::create_dir_all(dir)?;
+                }
+            }
+            let json = serde_json::to_string(&kept)
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            std::fs::write(&temp, json)?;
+            std::fs::rename(&temp, &self.history_path)?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.mark_read(&self.history_path);
+                self.clear_last_error(Some("history"));
+                self.control_plane.save_problems().saved("history");
+                eprintln!(
+                    "Now keeping hourly history for {} days and daily totals for {} (0 is for good)",
+                    kept.hourly_days, kept.daily_days
+                );
+            }
+            Err(e) => {
+                eprintln!(
+                    "Failed to save how long to keep history to {}: {e}",
+                    self.history_path.display()
+                );
+                self.record_last_error(
+                    "history",
+                    &format!(
+                        "How long history is kept is in effect but wasn't saved, so a restart will lose it: {e}"
+                    ),
+                );
+                self.control_plane.save_problems().failed(
+                    "history",
+                    ServiceProblem::of(
+                        service_problem_kinds::CHANGE,
+                        Some(&self.history_path.display().to_string()),
+                        &e.to_string(),
+                    ),
+                );
+            }
+        }
+        Ok(before)
     }
 
     // ---- Quotas ----
@@ -452,19 +792,24 @@ impl StateFileStore {
         if !self.quotas_path.exists() {
             return false;
         }
-        let result = self
-            .read_all_text_with_sharing_retry(&self.quotas_path)
-            .map_err(|e| e.to_string())
-            .and_then(|text| {
-                serde_json::from_str::<QuotaFile>(&text).map_err(|e| format!("invalid JSON: {e}"))
-            })
-            .map(|file| {
-                file.quotas
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|entry| entry.map(QuotaEntry::into_saved))
-                    .collect::<Vec<Option<SavedQuota>>>()
-            });
+        let refusal = self.untrusted_refusal(&self.quotas_path);
+        let result = match refusal {
+            Some(message) => Err(message),
+            None => self
+                .read_all_text_with_sharing_retry(&self.quotas_path)
+                .map_err(|e| e.to_string())
+                .and_then(|text| {
+                    serde_json::from_str::<QuotaFile>(&text)
+                        .map_err(|e| format!("invalid JSON: {e}"))
+                })
+                .map(|file| {
+                    file.quotas
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|entry| entry.map(QuotaEntry::into_saved))
+                        .collect::<Vec<Option<SavedQuota>>>()
+                }),
+        };
         match result {
             Ok(saved) => {
                 tracker.restore(&saved);
@@ -475,6 +820,7 @@ impl StateFileStore {
                     "Failed to load quota use from {}; quotas count from now: {message}",
                     self.quotas_path.display()
                 );
+                self.mark_unread(&self.quotas_path);
                 self.record_last_error(
                     "quotas",
                     &format!(
@@ -538,11 +884,23 @@ impl StateFileStore {
                 Ok(())
             })();
             match write_result {
-                Ok(()) => state.last_quota_json = Some(json),
+                Ok(()) => {
+                    state.last_quota_json = Some(json);
+                    self.mark_read(&self.quotas_path);
+                    self.control_plane.save_problems().saved("quotas");
+                }
                 Err(e) => {
                     eprintln!(
                         "Failed to save quota use to {}: {e}",
                         self.quotas_path.display()
+                    );
+                    self.control_plane.save_problems().failed(
+                        "quotas",
+                        ServiceProblem::of(
+                            service_problem_kinds::QUOTA_USE,
+                            Some(&self.quotas_path.display().to_string()),
+                            &e.to_string(),
+                        ),
                     );
                     return;
                 }
@@ -555,7 +913,14 @@ impl StateFileStore {
     // ---- Stay paused marker ----
 
     pub fn stay_paused_marker_exists(&self) -> bool {
-        self.stay_paused_path.exists()
+        if !self.stay_paused_path.exists() {
+            return false;
+        }
+        if let Some(message) = self.untrusted_refusal(&self.stay_paused_path) {
+            eprintln!("Ignoring the stay-paused marker: {message}");
+            return false;
+        }
+        true
     }
 
     /// Writes or removes the stay-paused marker. Returns whether the marker exists afterwards.
@@ -643,10 +1008,12 @@ impl StateFileStore {
     }
 }
 
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+/// What the user set, not that a metered connection has it on just now.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-struct AskModeFile {
-    enabled: bool,
+pub struct AskModeFile {
+    pub enabled: bool,
+    pub ask_when_metered: bool,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -867,6 +1234,134 @@ pub fn is_kept_copy(candidate: &str, name: &str) -> bool {
         return false;
     }
     digits.parse::<u32>().map(|n| n >= 2).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests_131 {
+    use super::*;
+    use onl_engine::rules::RuleEngine;
+    use std::sync::Arc;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("onl_sfs_{tag}_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn untrusted_rules_file_is_refused_and_never_loaded() {
+        let dir = temp_dir("untrusted");
+        std::fs::write(
+            dir.join("rules.json"),
+            r#"{"version":1,"rules":[{"id":"11111111-1111-4111-8111-111111111111","processName":"planted"}]}"#,
+        )
+        .unwrap();
+        let control = Arc::new(ControlPlaneState::new());
+        let store = StateFileStore::new(&dir, control.clone());
+        // Pretend another account owns or can change the file.
+        *store.may_load.write() = Arc::new(|_| false);
+        let engine = RuleEngine::new();
+        assert!(!store.load_rules(&engine));
+        assert!(engine.get_all_rules().is_empty(), "an untrusted file must not be loaded");
+        assert!(store.unread_file().is_some());
+        assert!(store
+            .last_errors()
+            .iter()
+            .any(|(source, line)| source == "rules" && line.contains("Another account")));
+        // Other loading paths refuse it too: the whole-PC limit and Ask mode stay as if missing.
+        std::fs::write(dir.join("pc-limit.json"), r#"{"downloadBytesPerSecond":1000}"#).unwrap();
+        assert_eq!(store.load_pc_limit(), WholePcLimit::OFF);
+        std::fs::write(dir.join("history.json"), r#"{"hourlyDays":30,"dailyDays":0}"#).unwrap();
+        assert_eq!(store.load_history_retention(), HistoryRetention::LONGEST);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trusting_store_loads_files_it_wrote() {
+        let dir = temp_dir("trusted");
+        let control = Arc::new(ControlPlaneState::new());
+        let store = StateFileStore::new(&dir, control.clone());
+        let engine = RuleEngine::new();
+        assert!(store.load_rules(&engine));
+        std::fs::write(dir.join("history.json"), r#"{"hourlyDays":30,"dailyDays":0}"#).unwrap();
+        let kept = store.load_history_retention();
+        assert_eq!(kept, HistoryRetention { hourly_days: 30, daily_days: 0 });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_retention_loads_defaults_longest_and_updates_with_problems() {
+        let dir = temp_dir("history");
+        let control = Arc::new(ControlPlaneState::new());
+        let store = StateFileStore::new(&dir, control.clone());
+        assert_eq!(store.load_history_retention(), HistoryRetention::DEFAULT);
+
+        std::fs::write(dir.join("history.json"), r#"{"hourlyDays":7,"dailyDays":90}"#).unwrap();
+        assert_eq!(store.load_history_retention(), HistoryRetention::LONGEST);
+        assert!(store
+            .last_errors()
+            .iter()
+            .any(|(source, _)| source == "history"));
+
+        let current = std::sync::Mutex::new(HistoryRetention::DEFAULT);
+        let before = store
+            .update_history_retention(
+                || *current.lock().unwrap(),
+                HistoryRetentionChange::parse(r#"{"dailyDays":0}"#).unwrap(),
+                |kept| *current.lock().unwrap() = kept,
+            )
+            .unwrap();
+        assert_eq!(before, HistoryRetention::DEFAULT);
+        assert_eq!(*current.lock().unwrap(), HistoryRetention { hourly_days: 90, daily_days: 0 });
+        let saved = std::fs::read_to_string(dir.join("history.json")).unwrap();
+        assert!(saved.contains("\"dailyDays\":0"), "{saved}");
+        assert!(control.save_problems().newest().is_none());
+
+        let error = store
+            .update_history_retention(
+                || *current.lock().unwrap(),
+                HistoryRetentionChange { hourly_days: Some(7), daily_days: None },
+                |_| panic!("validated before applying"),
+            )
+            .unwrap_err();
+        assert!(error.contains("30 to 365"), "{error}");
+
+        // A save that can't write is in force and reported as a change problem.
+        std::fs::remove_file(dir.join("history.json")).unwrap();
+        std::fs::create_dir(dir.join("history.json")).unwrap();
+        store
+            .update_history_retention(
+                || *current.lock().unwrap(),
+                HistoryRetentionChange::parse(r#"{"hourlyDays":30}"#).unwrap(),
+                |kept| *current.lock().unwrap() = kept,
+            )
+            .unwrap();
+        assert_eq!(current.lock().unwrap().hourly_days, 30);
+        let problem = control.save_problems().newest().unwrap();
+        assert_eq!(problem.kind, service_problem_kinds::CHANGE);
+        assert!(problem.file.unwrap().ends_with("history.json"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_ask_mode_keeps_ask_when_metered() {
+        let dir = temp_dir("askmetered");
+        let control = Arc::new(ControlPlaneState::new());
+        let store = StateFileStore::new(&dir, control.clone());
+        let gate = AskGate::for_service(&Arc::new(onl_engine::interception::FlowTracker::new()), &dir);
+        let status = store.save_ask_mode_file(
+            &gate,
+            AskModeFile { enabled: true, ask_when_metered: true },
+        );
+        assert!(status.enabled);
+        let saved = std::fs::read_to_string(dir.join("ask-mode.json")).unwrap();
+        assert!(saved.contains("\"enabled\": true"), "{saved}");
+        assert!(saved.contains("\"askWhenMetered\": true"), "{saved}");
+        let fresh = StateFileStore::new(&dir, Arc::new(ControlPlaneState::new()));
+        assert!(fresh.load_ask_mode(Some(&gate)));
+        assert!(fresh.saved_ask_mode().ask_when_metered);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Keeps a copy of a file that couldn't be loaded, reusing an identical existing copy.

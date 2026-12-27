@@ -4,16 +4,19 @@
 //! the lookup services. [`InMemoryBackend`] is the simple test/demo implementation.
 
 use crate::api::{ApiKeyError, ApiKeySettings};
+use crate::control::SaveProblems;
 use crate::plugins::PluginManager;
-use crate::storage::{ProcessTotalEntry, TrafficStatEntry, TrafficStatsDb};
+use crate::storage::{ProcessTotalEntry, SetupBackup, TrafficStatEntry, TrafficStatsDb};
 use crate::util::enrich_json_message;
-use onl_core::ipc::{is_valid_command, requires_admin, DiagnosticInfo, RULE_NOT_FOUND};
+use onl_core::ipc::{
+    is_valid_command, requires_admin, DiagnosticInfo, CONNECTION_NOT_OPEN, RULE_NOT_FOUND,
+};
 use onl_core::normalize_process_name;
 use onl_core::models::{
     AskAnswer, AskChoice, AskStatus, BandwidthAlertEvent, BandwidthAlertRule, BandwidthRule,
-    GeoIpInfo, GeoIpStatus, OpenConnection, PluginManifest, ProcessTrafficInfo,
-    ProcessVerificationInfo, ProcessVerificationStatus, TrafficSnapshot, WholePcLimit,
-    WholePcLimitChange,
+    GeoIpInfo, GeoIpStatus, HistoryRetention, HistoryRetentionChange, HistoryRetentionStatus,
+    NetworkState, OpenConnection, PluginManifest, ProcessTrafficInfo, ProcessVerificationInfo,
+    ProcessVerificationStatus, RestoreResult, TrafficSnapshot, WholePcLimit, WholePcLimitChange,
 };
 use onl_engine::monitoring::ConnectionLogEntry;
 use onl_engine::rules::QuotaState;
@@ -98,15 +101,41 @@ pub(crate) fn error_response(error: BackendError) -> crate::api::RestApiResponse
 pub trait ServiceBackend: Send + Sync {
     // ---- Diagnostics / monitoring ----
     fn diagnostics(&self) -> DiagnosticInfo {
-        let mut info = DiagnosticInfo::new();
-        info.running = false;
-        info
+        DiagnosticInfo::new()
     }
     fn snapshot(&self) -> TrafficSnapshot {
         TrafficSnapshot::default()
     }
     fn processes(&self) -> Vec<ProcessTrafficInfo> {
         Vec::new()
+    }
+    /// The network the service last read, for rule explanations.
+    fn network_state(&self) -> Option<NetworkState> {
+        self.diagnostics().network
+    }
+
+    /// Answers "which rule applies to this program, and why not the others".
+    fn explain_rules(&self, program: &str) -> Vec<crate::control::RuleExplanation> {
+        crate::control::program_rules::explain(self, program)
+    }
+
+    /// Checks that a rule list would import cleanly, without changing any rule.
+    fn validate_rules_import(&self, json: &str) -> Result<(), BackendError> {
+        let parsed: Vec<Option<BandwidthRule>> = serde_json::from_str(json).map_err(|e| {
+            BackendError::invalid(format!("invalid JSON: {}", enrich_json_message(&e.to_string())))
+        })?;
+        if parsed.iter().any(Option::is_none) {
+            return Err(BackendError::invalid("A rule in the list is empty."));
+        }
+        for rule in parsed.into_iter().flatten() {
+            validate_rule(&rule)?;
+        }
+        Ok(())
+    }
+
+    /// What couldn't be saved, for `notSaved` in replies.
+    fn save_problems(&self) -> Option<&SaveProblems> {
+        None
     }
 
     // ---- Rules ----
@@ -165,6 +194,10 @@ pub trait ServiceBackend: Send + Sync {
     }
     fn open_connections(&self, _process_id: Option<u32>) -> Vec<OpenConnection> {
         Vec::new()
+    }
+    /// Closes one open TCP connection; Ok(false) when it isn't open any more.
+    fn close_connection(&self, _connection: &OpenConnection) -> Result<bool, BackendError> {
+        Err(BackendError::unavailable("engine control unavailable"))
     }
     fn ask_status(&self) -> AskStatus {
         AskStatus::default()
@@ -229,6 +262,23 @@ pub trait ServiceBackend: Send + Sync {
         Err(BackendError::unavailable("engine control unavailable"))
     }
     fn resume(&self) -> Result<DiagnosticInfo, BackendError> {
+        Err(BackendError::unavailable("engine control unavailable"))
+    }
+
+    // ---- History retention / backup / restore ----
+    fn history_retention(&self) -> HistoryRetentionStatus {
+        HistoryRetentionStatus::default()
+    }
+    fn change_history_retention(
+        &self,
+        _change: HistoryRetentionChange,
+    ) -> Result<HistoryRetentionStatus, BackendError> {
+        Err(BackendError::unavailable("history settings unavailable"))
+    }
+    fn backup(&self) -> Result<serde_json::Value, BackendError> {
+        Err(BackendError::unavailable("engine control unavailable"))
+    }
+    fn restore(&self, _json: &str, _preview: bool) -> Result<RestoreResult, BackendError> {
         Err(BackendError::unavailable("engine control unavailable"))
     }
 
@@ -310,6 +360,64 @@ pub trait ServiceBackend: Send + Sync {
                     return Err(BackendError::invalid("group name is required"));
                 }
                 to_json(&self.rules_by_group(payload.trim()))
+            }
+            "EXPLAIN_RULES" => {
+                let program = payload.trim();
+                if program.is_empty() {
+                    return Err(BackendError::invalid("name a program"));
+                }
+                if crate::control::program_rules::is_too_long(program) {
+                    return Err(BackendError::invalid(
+                        crate::control::program_rules::NAME_TOO_LONG,
+                    ));
+                }
+                to_json(&self.explain_rules(program))
+            }
+            "HISTORY" => to_json(&self.history_retention()),
+            "SET_HISTORY" => {
+                let change = HistoryRetentionChange::parse(payload).map_err(BackendError::invalid)?;
+                to_json(&self.change_history_retention(change)?)
+            }
+            "BACKUP" => {
+                let backup = self.backup()?;
+                serde_json::to_string(&backup).map_err(|e| BackendError::internal(e.to_string()))
+            }
+            "RESTORE" => to_json(&self.restore(payload, false)?),
+            "PREVIEW_RESTORE" => to_json(&self.restore(payload, true)?),
+            "CLOSE_CONNECTION" => {
+                let connection = match serde_json::from_str::<Option<OpenConnection>>(payload) {
+                    Ok(Some(connection)) => connection,
+                    Ok(None) => {
+                        return Err(BackendError::invalid(
+                            "only a TCP connection can be closed: send one as connections/open lists it",
+                        ))
+                    }
+                    Err(e) => {
+                        return Err(BackendError::invalid(format!(
+                            "invalid JSON: {}",
+                            enrich_json_message(&e.to_string())
+                        )))
+                    }
+                };
+                if !connection.protocol.eq_ignore_ascii_case("Tcp") {
+                    return Err(BackendError::invalid(
+                        "only a TCP connection can be closed: send one as connections/open lists it",
+                    ));
+                }
+                if self.close_connection(&connection)? {
+                    to_json(&serde_json::json!({ "ok": true }))
+                } else {
+                    Err(BackendError::not_found(CONNECTION_NOT_OPEN))
+                }
+            }
+            "AUTO_PAUSE" | "METERED_NETWORKS" | "PROFILES" | "SET_AUTO_PAUSE"
+            | "SET_METERED_NETWORKS" | "ADD_PROFILE" | "USE_PROFILE" | "DELETE_PROFILE"
+            | "SET_PROFILE_TRIGGERS" | "SET_PROFILE_PC_LIMIT" => {
+                Err(BackendError::unavailable("engine control unavailable"))
+            }
+            "PC_LIMIT_SUGGESTION" => Err(BackendError::unavailable("stats unavailable")),
+            "SET_VIRUSTOTAL_KEY" | "CLEAR_VIRUSTOTAL_KEY" => {
+                Err(BackendError::unavailable("VirusTotal key settings unavailable"))
             }
             "ADD_RULE" => {
                 let rule = parse_rule_payload(payload, "invalid rule")?;
@@ -641,6 +749,12 @@ pub struct InMemoryBackend {
     api_keys: RwLock<Option<Arc<ApiKeySettings>>>,
     changes_refused: RwLock<Option<String>>,
     engine_control: AtomicBool,
+    save_problems: SaveProblems,
+    history: RwLock<HistoryRetention>,
+    profiles: RwLock<serde_json::Value>,
+    auto_pause: RwLock<serde_json::Value>,
+    metered_networks: RwLock<serde_json::Value>,
+    ask_when_metered: AtomicBool,
 }
 
 impl Default for InMemoryBackend {
@@ -674,6 +788,12 @@ impl InMemoryBackend {
             api_keys: RwLock::new(None),
             changes_refused: RwLock::new(None),
             engine_control: AtomicBool::new(true),
+            save_problems: SaveProblems::new(),
+            history: RwLock::new(HistoryRetention::DEFAULT),
+            profiles: RwLock::new(crate::storage::setup_backup::default_profiles()),
+            auto_pause: RwLock::new(crate::storage::setup_backup::default_auto_pause()),
+            metered_networks: RwLock::new(crate::storage::setup_backup::default_metered_networks()),
+            ask_when_metered: AtomicBool::new(false),
         }
     }
 
@@ -743,12 +863,40 @@ impl InMemoryBackend {
     pub fn set_changes_refused(&self, reason: Option<&str>) {
         *self.changes_refused.write() = reason.map(str::to_string);
     }
+
+    /// The whole setup as a backup holds it, for tests and restore previews.
+    pub fn current_backup(&self) -> SetupBackup {
+        SetupBackup {
+            version: crate::storage::setup_backup::CURRENT_VERSION,
+            rules: Some(self.rules()),
+            alerts: Some(self.alert_rules()),
+            profiles: Some(self.profiles.read().clone()),
+            pc_limit: Some(*self.pc_limit.read()),
+            auto_pause: Some(self.auto_pause.read().clone()),
+            ask_mode: Some(crate::storage::state_file_store::AskModeFile {
+                enabled: self.ask_status.read().enabled,
+                ask_when_metered: self.ask_when_metered.load(Ordering::SeqCst),
+            }),
+            metered_networks: Some(self.metered_networks.read().clone()),
+        }
+    }
+
+    pub fn set_history_retention_value(&self, retention: HistoryRetention) {
+        *self.history.write() = retention;
+    }
 }
 
 impl ServiceBackend for InMemoryBackend {
     fn diagnostics(&self) -> DiagnosticInfo {
         let mut diag = self.diagnostics.read().clone();
         diag.active_rules = self.rules.read().len() as i32;
+        diag.changes_refused = self.changes_refused.read().clone();
+        if diag.problem.is_none() {
+            diag.problem = self.save_problems.newest();
+        }
+        let kept = *self.history.read();
+        diag.stats_retention_days = kept.daily_days;
+        diag.stats_hourly_retention_days = kept.hourly_days;
         diag
     }
 
@@ -909,6 +1057,23 @@ impl ServiceBackend for InMemoryBackend {
             .filter(|c| process_id.is_none_or(|id| c.process_id == id))
             .cloned()
             .collect()
+    }
+
+    fn close_connection(&self, connection: &OpenConnection) -> Result<bool, BackendError> {
+        if !self.engine_control.load(Ordering::SeqCst) {
+            return Err(BackendError::unavailable("engine control unavailable"));
+        }
+        let mut open = self.open_connections.write();
+        let before = open.len();
+        open.retain(|candidate| {
+            !(candidate.process_id == connection.process_id
+                && candidate.protocol.eq_ignore_ascii_case(&connection.protocol)
+                && candidate.local_address.eq_ignore_ascii_case(&connection.local_address)
+                && candidate.local_port == connection.local_port
+                && candidate.remote_address.eq_ignore_ascii_case(&connection.remote_address)
+                && candidate.remote_port == connection.remote_port)
+        });
+        Ok(open.len() != before)
     }
 
     fn ask_status(&self) -> AskStatus {
@@ -1123,5 +1288,101 @@ impl ServiceBackend for InMemoryBackend {
 
     fn changes_refused(&self) -> Option<String> {
         self.changes_refused.read().clone()
+    }
+
+    fn save_problems(&self) -> Option<&SaveProblems> {
+        Some(&self.save_problems)
+    }
+
+    fn history_retention(&self) -> HistoryRetentionStatus {
+        let kept = *self.history.read();
+        HistoryRetentionStatus {
+            hourly_days: kept.hourly_days,
+            daily_days: kept.daily_days,
+            next_cleanup_at: None,
+            last_cleanup_at: None,
+            previous: None,
+        }
+    }
+
+    fn change_history_retention(
+        &self,
+        change: HistoryRetentionChange,
+    ) -> Result<HistoryRetentionStatus, BackendError> {
+        if let Some(refused) = self.changes_refused.read().clone() {
+            return Err(BackendError::unavailable(refused));
+        }
+        let mut kept = self.history.write();
+        let before = *kept;
+        let next = change.apply_to(before);
+        if let Some(problem) = next.problem() {
+            return Err(BackendError::invalid(problem));
+        }
+        *kept = next;
+        Ok(HistoryRetentionStatus {
+            hourly_days: next.hourly_days,
+            daily_days: next.daily_days,
+            next_cleanup_at: None,
+            last_cleanup_at: None,
+            previous: Some(before),
+        })
+    }
+
+    fn backup(&self) -> Result<serde_json::Value, BackendError> {
+        if let Some(refused) = self.changes_refused.read().clone() {
+            return Err(BackendError::unavailable(refused));
+        }
+        Ok(self.current_backup().to_json())
+    }
+
+    fn restore(&self, json: &str, preview: bool) -> Result<RestoreResult, BackendError> {
+        let backup = SetupBackup::parse(json).map_err(BackendError::invalid)?;
+        if let Some(refused) = self.changes_refused.read().clone() {
+            return Err(BackendError::unavailable(refused));
+        }
+        if backup.rules.is_none()
+            && backup.ask_mode.as_ref().is_some_and(|ask| ask.enabled)
+            && !self.engine_control.load(Ordering::SeqCst)
+        {
+            return Err(BackendError::unavailable("engine control unavailable"));
+        }
+        let current = self.current_backup();
+        let before = current.counts_over(&current);
+        if let Some(rules) = &backup.rules {
+            if preview {
+                if let Ok(text) = serde_json::to_string(rules) {
+                    self.validate_rules_import(&text)?;
+                }
+            }
+        }
+        let after = backup.counts_over(&current);
+        let result = RestoreResult { preview, before, after };
+        if preview {
+            return Ok(result);
+        }
+        if let Some(rules) = &backup.rules {
+            let text = serde_json::to_string(rules).map_err(|e| BackendError::internal(e.to_string()))?;
+            self.import_rules(&text, true)?;
+        }
+        if let Some(alerts) = backup.alerts {
+            *self.alert_rules.write() = alerts;
+        }
+        if let Some(profiles) = backup.profiles {
+            *self.profiles.write() = profiles;
+        }
+        if let Some(limit) = backup.pc_limit {
+            self.set_pc_limit(limit)?;
+        }
+        if let Some(auto_pause) = backup.auto_pause {
+            *self.auto_pause.write() = auto_pause;
+        }
+        if let Some(ask) = backup.ask_mode {
+            self.ask_status.write().enabled = ask.enabled;
+            self.ask_when_metered.store(ask.ask_when_metered, Ordering::SeqCst);
+        }
+        if let Some(metered) = backup.metered_networks {
+            *self.metered_networks.write() = metered;
+        }
+        Ok(result)
     }
 }
