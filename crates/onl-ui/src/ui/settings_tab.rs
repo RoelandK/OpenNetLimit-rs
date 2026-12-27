@@ -44,6 +44,7 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
     let mut open_folder = false;
     let mut open_wizard = false;
     let mut open_data = false;
+    let mut save_history = false;
     let mut scroll_target: Option<usize> = None;
 
     // ----- Header row: title, saved confirmation, Save ------------------------------------
@@ -135,7 +136,7 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                                 &mut updates_check,
                                 &mut open_release,
                             ),
-                            3 => history_retention_card(app, ui, &p, lang),
+                            3 => history_retention_card(app, ui, &p, lang, &mut save_history),
                             4 => service_card(app, ui, &p, lang, &mut send_demo, &mut reconnect),
                             _ => diagnostics_card(
                                 app,
@@ -208,6 +209,9 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
     }
     if open_wizard {
         app.wizard = Some(WizardState::default());
+    }
+    if save_history {
+        app.save_history_retention();
     }
 }
 
@@ -430,14 +434,144 @@ fn updates_card(
 // History retention
 // ---------------------------------------------------------------------------------------------
 
-fn history_retention_card(app: &mut OnlApp, ui: &mut Ui, p: &ui::Palette, lang: Lang) {
+fn retention_combo(
+    ui: &mut Ui,
+    id_salt: &str,
+    lang: Lang,
+    choices: &[i32],
+    kept: i32,
+    enabled: bool,
+) -> Option<i32> {
+    use crate::history_retention::{choice_label, choice_values};
+    let mut picked = None;
+    ui.add_enabled_ui(enabled, |ui| {
+        egui::ComboBox::from_id_salt(id_salt)
+            .selected_text(choice_label(lang, kept))
+            .width(180.0)
+            .show_ui(ui, |ui| {
+                if let Some(values) = choice_values(choices, Some(kept)) {
+                    for value in values {
+                        if ui
+                            .selectable_label(kept == value, choice_label(lang, value))
+                            .clicked()
+                            && kept != value
+                        {
+                            picked = Some(value);
+                        }
+                    }
+                }
+            });
+    });
+    picked
+}
+
+fn history_retention_card(
+    app: &mut OnlApp,
+    ui: &mut Ui,
+    p: &ui::Palette,
+    lang: Lang,
+    save_clicked: &mut bool,
+) {
+    use crate::history_retention::{change_between, current_retention, DAILY_CHOICES, HOURLY_CHOICES};
     ui::card(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         section_title(ui, p, &text(lang, "Settings_HistoryRetention"));
-        // The service chooses retention; when it doesn't report it (or isn't there) say so plainly.
-        ui.label(RichText::new(text(lang, "Settings_HistoryUnknown")).strong().color(p.text));
-        subtitle_wrapped(ui, p, &text(lang, "Settings_HistoryRetentionHint"));
-        let _ = app;
+        subtitle_wrapped(ui, p, &text(lang, "Settings_HistoryHint"));
+        ui.add_space(4.0);
+
+        // Prefer the service's HISTORY answer (it has the cleanup times); before it arrives, or
+        // from a service that only reports the days in STATUS, show the status values.
+        if app.history_retention_draft.is_none() {
+            app.history_retention_draft = app.history_retention_current();
+        }
+        let from_status = match &app.last_status {
+            Some(status) => Some((status.stats_hourly_retention_days, status.stats_retention_days)),
+            None => None,
+        };
+        let shown = current_retention(
+            app.history_retention.as_ref(),
+            from_status.map(|(hourly, _)| hourly),
+            from_status.map(|(_, daily)| daily),
+        );
+        let Some(shown) = shown else {
+            ui.label(RichText::new(text(lang, "Settings_HistoryUnknown")).strong().color(p.text));
+            if !app.backend.is_demo() {
+                subtitle_wrapped(ui, p, &text(lang, "Settings_AutoPauseReadOnly"));
+            }
+            return;
+        };
+        let draft = app.history_retention_draft.unwrap_or(shown);
+        let can_edit = app.history_retention.as_ref().is_some_and(|_| app.can_edit()) && !app.history_retention_pending;
+        let mut next = draft;
+
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(170.0, 24.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.label(RichText::new(text(lang, "Settings_HistoryHourly")).color(p.muted));
+                },
+            );
+            if let Some(picked) = retention_combo(
+                ui,
+                "history_hourly_combo",
+                lang,
+                &HOURLY_CHOICES,
+                draft.hourly_days,
+                can_edit,
+            ) {
+                next.hourly_days = picked;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(170.0, 24.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.label(RichText::new(text(lang, "Settings_HistoryDaily")).color(p.muted));
+                },
+            );
+            if let Some(picked) = retention_combo(
+                ui,
+                "history_daily_combo",
+                lang,
+                &DAILY_CHOICES,
+                draft.daily_days,
+                can_edit,
+            ) {
+                next.daily_days = picked;
+            }
+        });
+        if next != draft {
+            app.history_retention_draft = Some(next);
+        }
+
+        let changed = app
+            .history_retention
+            .as_ref()
+            .map(|status| !change_between(status.retention(), next).is_empty())
+            .unwrap_or(false);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    can_edit && changed,
+                    primary_button(p, text(lang, "Settings_Save")),
+                )
+                .clicked()
+            {
+                *save_clicked = true;
+            }
+            if !can_edit && app.history_retention.is_some() && !app.history_retention_pending {
+                ui.label(RichText::new(text(lang, "Settings_AutoPauseReadOnly")).size(11.5).color(p.warning));
+            }
+            if app.history_retention_pending {
+                ui.label(RichText::new(text(lang, "Settings_Pending")).size(11.5).color(p.warning));
+            }
+        });
+        if let Some((message, is_error)) = &app.history_retention_message {
+            let color = if *is_error { p.danger } else { p.success };
+            ui.add(egui::Label::new(RichText::new(message).size(12.0).color(color)).wrap());
+        }
     });
 }
 
