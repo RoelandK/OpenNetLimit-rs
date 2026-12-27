@@ -1,15 +1,14 @@
 //! Rows and pure helpers for the Real-time tab: process rows, inline limit boxes, open
 //! connections, filtering, ordering, the whole-PC limit card and the tray tooltip.
 
-use crate::format;
 use crate::localization::{format as tr, text, Lang};
 use crate::process_pins::ProcessPins;
+use crate::speed::{self, RateDisplayUnit};
 use chrono::{DateTime, Utc};
 use onl_core::ipc::DiagnosticInfo;
 use onl_core::models::{
-    AskPrompt, OpenConnection, ProcessTrafficInfo, TrafficPriority, WholePcLimit,
+    AskPrompt, BandwidthRule, OpenConnection, ProcessTrafficInfo, TrafficPriority, WholePcLimit,
 };
-use onl_core::format_rate;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -26,6 +25,69 @@ pub fn display_name(process_name: &str, services: &[String]) -> String {
     } else {
         process_name.to_string()
     }
+}
+
+/// The name a row shows: the service list for svchost, else the program's own Windows file
+/// description when it says more than the process name, else the process name.
+pub fn app_display_label(process_name: &str, services: &[String], description: Option<&str>) -> String {
+    if is_service_host(process_name) && !services.is_empty() {
+        return format!("{process_name} ({})", services.join(", "));
+    }
+    match description.map(str::trim).filter(|d| !d.is_empty()) {
+        Some(desc) => desc.to_string(),
+        None => process_name.to_string(),
+    }
+}
+
+/// Whether a row should be folded into its app's single row. Programs whose processes share one
+/// limit are grouped by process name; service hosts, protected processes, host programs (Java,
+/// Python, Node.js, ...) and processes under a rule that gives each process the whole limit keep
+/// rows of their own.
+pub fn row_is_groupable(row: &ProcessRow, rules: &[BandwidthRule]) -> bool {
+    if row.is_protected || is_service_host(&row.process_name) {
+        return false;
+    }
+    if is_host_program(&row.process_name, row.process_path.as_deref()) {
+        return false;
+    }
+    !rules.iter().any(|rule| {
+        rule.limit_each_process && rule.matches_process(&row.process_name, row.process_path.as_deref())
+    })
+}
+
+/// One displayed row of the Applications list: either a single process or an app grouping
+/// several of its processes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppGroup {
+    pub key: String,
+    /// Indices into the row list, in display order.
+    pub rows: Vec<usize>,
+}
+
+impl AppGroup {
+    pub fn is_multi(&self) -> bool {
+        self.rows.len() > 1
+    }
+}
+
+/// Folds the visible rows into one entry per app (grouped by process name, preserving the order
+/// the first process of each app appears in). Rows that must stay separate keep their own entry.
+pub fn group_visible_rows(rows: &[ProcessRow], visible: &[usize], rules: &[BandwidthRule]) -> Vec<AppGroup> {
+    let mut groups: Vec<AppGroup> = Vec::new();
+    for &index in visible {
+        let Some(row) = rows.get(index) else { continue };
+        if !row_is_groupable(row, rules) {
+            groups.push(AppGroup { key: format!("row:{}", row.pid), rows: vec![index] });
+            continue;
+        }
+        let key = format!("app:{}", row.process_name.to_lowercase());
+        if let Some(existing) = groups.iter_mut().find(|g| g.key == key) {
+            existing.rows.push(index);
+        } else {
+            groups.push(AppGroup { key, rows: vec![index] });
+        }
+    }
+    groups
 }
 
 /// Why no rule slows the process, or None when rules apply to it.
@@ -58,6 +120,10 @@ pub fn inline_hint(lang: Lang, process: &ProcessTrafficInfo, edit_hint: Option<&
 
 /// The Limit column: the limit in force, or that rules leave the process alone.
 pub fn limit_text(lang: Lang, process: &ProcessTrafficInfo) -> String {
+    limit_text_unit(lang, process, RateDisplayUnit::BytesPerSecond)
+}
+
+pub fn limit_text_unit(lang: Lang, process: &ProcessTrafficInfo, unit: RateDisplayUnit) -> String {
     if process.is_protected {
         return text(lang, "Limit_Protected");
     }
@@ -66,16 +132,62 @@ pub fn limit_text(lang: Lang, process: &ProcessTrafficInfo) -> String {
     }
     let mut parts: Vec<String> = Vec::new();
     if let Some(down) = process.download_limit_bytes_per_second.filter(|d| *d > 0) {
-        parts.push(format!("↓{}", format_rate(down)));
+        parts.push(format!("↓{}", speed::format_rate(down, unit)));
     }
     if let Some(up) = process.upload_limit_bytes_per_second.filter(|u| *u > 0) {
-        parts.push(format!("↑{}", format_rate(up)));
+        parts.push(format!("↑{}", speed::format_rate(up, unit)));
     }
     if parts.is_empty() {
         text(lang, "Limit_None")
     } else {
         parts.join(" ")
     }
+}
+
+/// Programs that do nothing of their own (Java, Python, Node.js, .NET, PowerShell, WebView2):
+/// each process runs a different app, so each always gets the whole limit to itself and is never
+/// folded into one app row.
+pub fn is_host_program(process_name: &str, process_path: Option<&str>) -> bool {
+    const NAMES: [&str; 9] = [
+        "dotnet",
+        "java",
+        "javaw",
+        "msedgewebview2",
+        "node",
+        "powershell",
+        "pwsh",
+        "python",
+        "pythonw",
+    ];
+    let source = match process_path {
+        Some(path) if !path.trim().is_empty() => {
+            path.trim().trim_matches('"').rsplit(['\\', '/']).next().unwrap_or("")
+        }
+        _ => process_name,
+    };
+    let file = source.trim();
+    let stem = file
+        .rsplit_once('.')
+        .filter(|(_, ext)| ext.eq_ignore_ascii_case("exe"))
+        .map(|(stem, _)| stem)
+        .unwrap_or(file)
+        .to_ascii_lowercase();
+    if NAMES.contains(&stem.as_str()) {
+        return true;
+    }
+    // Python from the Microsoft Store runs as python3.12 (and free-threaded builds as python3.14t).
+    if let Some(rest) = stem.strip_prefix("python").or_else(|| stem.strip_prefix("pythonw")) {
+        let rest = rest.trim_end_matches('t');
+        let mut parts = rest.split('.');
+        let first = parts.next().unwrap_or("");
+        if !first.is_empty()
+            && first.bytes().all(|b| b.is_ascii_digit())
+            && parts.all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Which other services a limit on `service` slows: every service in the same svchost shares it.
@@ -151,8 +263,8 @@ impl ProcessRow {
             priority: info.traffic_priority,
             active_connections: info.active_connection_count,
             last_traffic_at: if rate_active { Utc::now() } else { info.last_activity_at },
-            down_limit_text: format::kilobytes_text(down_limit),
-            up_limit_text: format::kilobytes_text(up_limit),
+            down_limit_text: speed::limit_box_text(down_limit, RateDisplayUnit::BytesPerSecond),
+            up_limit_text: speed::limit_box_text(up_limit, RateDisplayUnit::BytesPerSecond),
             is_editing_limit: false,
             expanded: false,
             connections: Vec::new(),
@@ -201,6 +313,10 @@ impl ProcessRow {
     }
 
     pub fn limit_text(&self, lang: Lang) -> String {
+        self.limit_text_unit(lang, RateDisplayUnit::BytesPerSecond)
+    }
+
+    pub fn limit_text_unit(&self, lang: Lang, unit: RateDisplayUnit) -> String {
         if self.is_protected {
             return text(lang, "Limit_Protected");
         }
@@ -209,10 +325,10 @@ impl ProcessRow {
         }
         let mut parts: Vec<String> = Vec::new();
         if self.down_limit > 0 {
-            parts.push(format!("↓{}", format_rate(self.down_limit)));
+            parts.push(format!("↓{}", speed::format_rate(self.down_limit, unit)));
         }
         if self.up_limit > 0 {
-            parts.push(format!("↑{}", format_rate(self.up_limit)));
+            parts.push(format!("↑{}", speed::format_rate(self.up_limit, unit)));
         }
         if parts.is_empty() {
             text(lang, "Limit_None")
@@ -238,8 +354,20 @@ impl ProcessRow {
     }
 
     pub fn revert_limit_text(&mut self) {
-        self.down_limit_text = format::kilobytes_text(self.down_limit);
-        self.up_limit_text = format::kilobytes_text(self.up_limit);
+        self.revert_limit_text_unit(RateDisplayUnit::BytesPerSecond);
+    }
+
+    /// Puts the typed limit boxes back to the limit in force, in the chosen unit.
+    pub fn revert_limit_text_unit(&mut self, unit: RateDisplayUnit) {
+        self.down_limit_text = speed::limit_box_text(self.down_limit, unit);
+        self.up_limit_text = speed::limit_box_text(self.up_limit, unit);
+    }
+
+    /// Re-renders the boxes when the speed unit setting changes (unless the user is typing).
+    pub fn apply_speed_unit(&mut self, unit: RateDisplayUnit) {
+        if !self.is_editing_limit {
+            self.revert_limit_text_unit(unit);
+        }
     }
 
     /// The limits the service reports. The boxes follow unless the user is typing in one.
@@ -632,15 +760,19 @@ pub fn update_connections(rows: &mut Vec<ConnectionRow>, open: &[OpenConnection]
 
 /// How the whole-PC limit reads on the Realtime tab.
 pub fn pc_limit_rates(lang: Lang, limit: &WholePcLimit) -> String {
+    pc_limit_rates_unit(lang, limit, RateDisplayUnit::BytesPerSecond)
+}
+
+pub fn pc_limit_rates_unit(lang: Lang, limit: &WholePcLimit, unit: RateDisplayUnit) -> String {
     if limit.is_off() {
         return text(lang, "PcLimit_Off");
     }
     let mut parts: Vec<String> = Vec::new();
     if limit.download_bytes_per_second > 0 {
-        parts.push(format!("↓ {}", format_rate(limit.download_bytes_per_second)));
+        parts.push(format!("↓ {}", speed::format_rate(limit.download_bytes_per_second, unit)));
     }
     if limit.upload_bytes_per_second > 0 {
-        parts.push(format!("↑ {}", format_rate(limit.upload_bytes_per_second)));
+        parts.push(format!("↑ {}", speed::format_rate(limit.upload_bytes_per_second, unit)));
     }
     parts.join("  ")
 }
@@ -723,10 +855,19 @@ pub fn ask_destination(prompt: &AskPrompt) -> String {
     }
 }
 
-/// The parsed KB/s boxes for "Allow with limit": at least one direction must be above zero.
+/// The parsed speed boxes for "Allow with limit": at least one direction must be above zero.
 pub fn ask_limit_answer(id: uuid::Uuid, download_kbps: &str, upload_kbps: &str) -> Result<onl_core::models::AskAnswer, &'static str> {
-    let down = format::try_bytes(download_kbps, format::BYTES_PER_KB, 0).ok_or("Inline_BadNumber")?;
-    let up = format::try_bytes(upload_kbps, format::BYTES_PER_KB, 0).ok_or("Inline_BadNumber")?;
+    ask_limit_answer_unit(id, download_kbps, upload_kbps, RateDisplayUnit::BytesPerSecond)
+}
+
+pub fn ask_limit_answer_unit(
+    id: uuid::Uuid,
+    download_kbps: &str,
+    upload_kbps: &str,
+    unit: RateDisplayUnit,
+) -> Result<onl_core::models::AskAnswer, &'static str> {
+    let down = speed::try_bytes(download_kbps, unit, 0).ok_or("Inline_BadNumber")?;
+    let up = speed::try_bytes(upload_kbps, unit, 0).ok_or("Inline_BadNumber")?;
     if down == 0 && up == 0 {
         return Err("Ask_PromptNeedLimit");
     }
@@ -1180,7 +1321,7 @@ mod tests {
         update_connections(&mut rows, &[newer, web_more], Some(2.0));
         let remotes: Vec<String> = rows.iter().map(|r| r.remote.clone()).collect();
         assert_eq!(remotes, vec!["93.184.216.34:80", "example.com:443"]);
-        assert_eq!(format_rate(rows[1].download_rate), "2.0 KB/s");
+        assert_eq!(speed::format_rate(rows[1].download_rate, RateDisplayUnit::BytesPerSecond), "2.0 KB/s");
         assert_eq!(rows[1].upload_rate, 0);
         assert_eq!(rows[1].remote_address, "93.184.216.34:443");
 
@@ -1316,5 +1457,81 @@ mod tests {
         assert_eq!(shared_note(Lang::En, "BITS", &services).as_deref(), Some("DoSvc, wuauserv run in the same process as BITS, so this limit slows them too."));
         assert_eq!(shared_note(Lang::En, "BITS", &["BITS".to_string()]), None);
         let _ = NetworkState::default();
+    }
+
+    #[test]
+    fn speed_unit_applies_to_row_limits_and_whole_pc_text() {
+        let mut row = ProcessRow::from_info(&ProcessTrafficInfo {
+            download_limit_bytes_per_second: Some(2_500_000),
+            upload_limit_bytes_per_second: Some(125_000),
+            ..info(1, "steam")
+        });
+        assert_eq!(row.limit_text_unit(Lang::En, RateDisplayUnit::BitsPerSecond), "↓20.0 Mbps ↑1.0 Mbps");
+        row.apply_speed_unit(RateDisplayUnit::BitsPerSecond);
+        assert_eq!(row.down_limit_text, "20000");
+        assert_eq!(row.up_limit_text, "1000");
+        row.is_editing_limit = true;
+        row.down_limit_text = "5 Mbps".into();
+        row.apply_speed_unit(RateDisplayUnit::BytesPerSecond);
+        assert_eq!(row.down_limit_text, "5 Mbps", "typing is not overwritten by a unit change");
+        let limit = WholePcLimit { download_bytes_per_second: 2_500_000, upload_bytes_per_second: 0, include_lan: false };
+        assert_eq!(pc_limit_rates_unit(Lang::En, &limit, RateDisplayUnit::BitsPerSecond), "↓ 20.0 Mbps");
+    }
+
+    #[test]
+    fn host_programs_are_recognized() {
+        assert!(is_host_program("java", None));
+        assert!(is_host_program("javaw.exe", None));
+        assert!(is_host_program("node", Some(r"C:\Program Files\nodejs\node.exe")));
+        assert!(is_host_program("python", None));
+        assert!(is_host_program("python", Some(r"C:\Users\x\AppData\Local\Microsoft\WindowsApps\python3.12.exe")));
+        assert!(is_host_program("python3.14t", None));
+        assert!(is_host_program("msedgewebview2", Some(r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\1\msedgewebview2.exe")));
+        assert!(is_host_program("pwsh", None));
+        assert!(!is_host_program("steam", None));
+        assert!(!is_host_program("pythonista", None));
+        assert!(!is_host_program("msedge", None));
+    }
+
+    #[test]
+    fn app_rows_group_by_process_name_with_exceptions() {
+        let rows = vec![
+            row_with(1, "chrome", 100),
+            row_with(2, "chrome", 200),
+            row_with(3, "steam", 50),
+            row_with(4, "java", 10),
+            row_with(5, "java", 20),
+            row_with(6, "firefox", 30),
+            row_with(7, "firefox", 40),
+        ];
+        let mut separate = BandwidthRule { process_name: Some("firefox".into()), limit_each_process: true, ..BandwidthRule::default() };
+        separate.enabled = true;
+        let visible: Vec<usize> = (0..rows.len()).collect();
+        let groups = group_visible_rows(&rows, &visible, &[separate]);
+        let summary: Vec<(String, usize)> = groups.iter().map(|g| (g.key.clone(), g.rows.len())).collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("app:chrome".to_string(), 2),
+                ("app:steam".to_string(), 1),
+                ("row:4".to_string(), 1),
+                ("row:5".to_string(), 1),
+                ("row:6".to_string(), 1),
+                ("row:7".to_string(), 1),
+            ]
+        );
+        assert!(groups[0].is_multi());
+        assert!(!groups[1].is_multi());
+        // Without the each-process rule, firefox groups too.
+        let groups = group_visible_rows(&rows, &visible, &[]);
+        assert!(groups.iter().any(|g| g.key == "app:firefox" && g.rows == vec![5, 6]));
+    }
+
+    #[test]
+    fn display_label_prefers_file_description_but_keeps_service_names() {
+        assert_eq!(app_display_label("msedge", &[], Some("Microsoft Edge")), "Microsoft Edge");
+        assert_eq!(app_display_label("msedge", &[], Some("  ")), "msedge");
+        assert_eq!(app_display_label("msedge", &[], None), "msedge");
+        assert_eq!(app_display_label("svchost", &["BITS".into()], Some("Host Process")), "svchost (BITS)");
     }
 }

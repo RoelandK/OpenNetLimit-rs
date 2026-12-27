@@ -1,5 +1,6 @@
 //! Application state, backend event handling and the eframe `App` implementation.
 
+use crate::app_info::AppInfoCache;
 use crate::engine_pause::paused_detail;
 use crate::history::{self, HistoryEntry, ALL_PROCESSES};
 use crate::localization::{format as tr, text, Lang};
@@ -11,6 +12,10 @@ use crate::rules_view::{
     sort_alerts_for_display, sort_rules_for_display, AlertDraft, DraftField, Msg, QuotaState, RuleDraft,
 };
 use crate::settings::{self, Theme};
+use crate::single_instance::Guard;
+use crate::speed::{self, RateDisplayUnit};
+use crate::speed_window::{SpeedWindow, SpeedWindowContent};
+use crate::toast::{Toast, ToastState};
 use crate::ui;
 use crate::win_ffi;
 use crate::worker::{
@@ -23,6 +28,17 @@ use onl_core::update_checker;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+/// The Display card's unsaved choices in Settings; they take effect when Save is selected.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingsDraft {
+    pub theme: Theme,
+    pub lang: Lang,
+    pub speed_unit: RateDisplayUnit,
+    /// The chosen text size in percent, or `None` to follow Windows' Accessibility text size.
+    pub text_size: Option<u32>,
+    pub speed_window_open: bool,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Tab {
@@ -67,15 +83,24 @@ pub struct RuleEditorState {
     pub original: Option<BandwidthRule>,
     pub draft: RuleDraft,
     pub error: Option<(&'static str, DraftField)>,
+    /// Which collapsible sections are open: Schedule, Connections, Networks, Data cap, Grouping.
+    pub open_sections: [bool; 5],
 }
 
 impl RuleEditorState {
-    pub fn new(original: Option<BandwidthRule>) -> Self {
+    pub fn new(original: Option<BandwidthRule>, unit: RateDisplayUnit) -> Self {
         let draft = match &original {
-            Some(rule) => RuleDraft::from_rule(rule),
-            None => RuleDraft::default(),
+            Some(rule) => RuleDraft::from_rule_unit(rule, unit),
+            None => RuleDraft::new_for_unit(unit),
         };
-        Self { original, draft, error: None }
+        Self { original, draft, error: None, open_sections: [false; 5] }
+    }
+
+    /// Opens the section that holds `field`, so a mistake in a closed section shows on save.
+    pub fn open_section_for(&mut self, field: DraftField) {
+        if let Some(section) = crate::rules_view::section_of_field(field) {
+            self.open_sections[section.index()] = true;
+        }
     }
 }
 
@@ -87,10 +112,10 @@ pub struct AlertEditorState {
 }
 
 impl AlertEditorState {
-    pub fn new(original: Option<BandwidthAlertRule>) -> Self {
+    pub fn new(original: Option<BandwidthAlertRule>, unit: RateDisplayUnit) -> Self {
         let draft = match &original {
-            Some(alert) => AlertDraft::from_alert(alert),
-            None => AlertDraft::default(),
+            Some(alert) => AlertDraft::from_alert_unit(alert, unit),
+            None => AlertDraft::new_for_unit(unit),
         };
         Self { original, draft, error: None }
     }
@@ -124,6 +149,11 @@ pub struct SetLimitState {
     pub picked_service: usize,
     pub download: String,
     pub upload: String,
+    /// The unit plain numbers in the two boxes are in (from Settings).
+    pub rate_unit: RateDisplayUnit,
+    /// The limits in force when the dialog opened, so an unchanged box keeps its exact bytes.
+    pub original_down: i64,
+    pub original_up: i64,
     pub include_lan: bool,
     pub shown_include_lan: bool,
     pub track_edits: bool,
@@ -132,8 +162,29 @@ pub struct SetLimitState {
     pub error: Option<String>,
 }
 
+fn box_text_for(bytes: i64, unit: RateDisplayUnit) -> String {
+    if bytes > 0 {
+        speed::input_units_for_display(bytes, unit).to_string()
+    } else {
+        "0".into()
+    }
+}
+
 impl SetLimitState {
     pub fn for_process(lang: Lang, pid: u32, process_name: &str, process_path: Option<&str>, services: &[String]) -> Self {
+        Self::for_process_unit(lang, pid, process_name, process_path, services, RateDisplayUnit::BytesPerSecond, 0, 0)
+    }
+
+    pub fn for_process_unit(
+        lang: Lang,
+        pid: u32,
+        process_name: &str,
+        process_path: Option<&str>,
+        services: &[String],
+        unit: RateDisplayUnit,
+        down: i64,
+        up: i64,
+    ) -> Self {
         let label = if services.len() == 1 {
             tr(lang, "SetLimit_ServiceLabel", &[&services[0]])
         } else if services.len() > 1 {
@@ -149,8 +200,11 @@ impl SetLimitState {
             process_label: label,
             services: services.to_vec(),
             picked_service: 0,
-            download: "0".into(),
-            upload: "0".into(),
+            download: box_text_for(down, unit),
+            upload: box_text_for(up, unit),
+            rate_unit: unit,
+            original_down: down,
+            original_up: up,
             include_lan: false,
             shown_include_lan: false,
             track_edits: false,
@@ -161,6 +215,10 @@ impl SetLimitState {
     }
 
     pub fn for_whole_pc(lang: Lang, current: &WholePcLimit) -> Self {
+        Self::for_whole_pc_unit(lang, current, RateDisplayUnit::BytesPerSecond)
+    }
+
+    pub fn for_whole_pc_unit(lang: Lang, current: &WholePcLimit, unit: RateDisplayUnit) -> Self {
         Self {
             kind: SetLimitKind::WholePc,
             pid: None,
@@ -169,8 +227,11 @@ impl SetLimitState {
             process_label: text(lang, "PcLimit_Scope"),
             services: Vec::new(),
             picked_service: 0,
-            download: crate::format::kilobytes_for_display(current.download_bytes_per_second).to_string(),
-            upload: crate::format::kilobytes_for_display(current.upload_bytes_per_second).to_string(),
+            download: box_text_for(current.download_bytes_per_second, unit),
+            upload: box_text_for(current.upload_bytes_per_second, unit),
+            rate_unit: unit,
+            original_down: current.download_bytes_per_second,
+            original_up: current.upload_bytes_per_second,
             include_lan: current.include_lan,
             shown_include_lan: current.include_lan,
             track_edits: true,
@@ -299,11 +360,35 @@ pub struct OnlApp {
     pub updates_checked_at: Option<chrono::DateTime<chrono::Utc>>,
     pub updates_latest_tag: Option<String>,
     pub updates_error: Option<String>,
+    /// Unsaved choices on the Settings tab's Display card, applied when Save is selected.
+    pub settings_draft: SettingsDraft,
+    pub settings_saved_message: Option<Instant>,
+    /// Section list on the left of Settings: the active section and the last drawn top of each card.
+    pub settings_active_section: usize,
+    pub settings_tops: [f32; 6],
+    /// The chosen speed unit (bytes/s or bits/s), used everywhere speeds show.
+    pub speed_unit: RateDisplayUnit,
+    /// The saved text size pick (None follows Windows' Accessibility text size).
+    pub text_size_choice: Option<u32>,
+    pub text_size_percent: u32,
+    pub text_scale: f32,
+    /// The small always-on-top "Speeds on top" window.
+    pub speed_window_open: bool,
+    speed_window: Option<SpeedWindow>,
+
+    // Messages beside the tabs and app metadata (icons, Windows file descriptions)
+    pub toast: ToastState,
+    pub app_info: AppInfoCache,
+    pub app_icons: HashMap<String, egui::TextureHandle>,
+    /// Expanded app groups in the Applications list (group keys).
+    pub expanded_groups: HashSet<String>,
 
     // Dialogs / overlays
     pub set_limit: Option<SetLimitState>,
     pub wizard: Option<WizardState>,
     pub notice: Option<Notice>,
+    /// Keeps this copy's single-instance mutex alive for the life of the window.
+    _single_instance: Option<Guard>,
 
     last_poll: Instant,
     last_update_check: Instant,
@@ -333,7 +418,7 @@ struct ScreenshotRun {
 }
 
 impl OnlApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, guard: Guard) -> Self {
         let ctx = &cc.egui_ctx;
         ui::install_fonts(ctx);
 
@@ -345,7 +430,12 @@ impl OnlApp {
             },
         };
         let theme = Theme::load();
-        ui::apply_theme(ctx, theme);
+        let speed_unit = settings::load_speed_unit();
+        let text_size_choice = settings::load_text_size_choice();
+        let text_size_percent = settings::text_size_percent(text_size_choice, win_ffi::system_text_scale_percent());
+        let text_scale = text_size_percent as f32 / 100.0;
+        ui::apply_theme_scaled(ctx, theme, text_scale);
+        let speed_window_open = settings::load_speed_window_open();
 
         let checker = settings::update_checker();
         let policy_disabled = checker.disabled_by_policy();
@@ -438,9 +528,30 @@ impl OnlApp {
             updates_checked_at: state.checked_at,
             updates_latest_tag: state.latest_tag.clone(),
             updates_error: None,
+            settings_draft: SettingsDraft {
+                theme,
+                lang,
+                speed_unit,
+                text_size: text_size_choice,
+                speed_window_open,
+            },
+            settings_saved_message: None,
+            settings_active_section: 0,
+            settings_tops: [0.0; 6],
+            speed_unit,
+            text_size_choice,
+            text_size_percent,
+            text_scale,
+            speed_window_open,
+            speed_window: None,
+            toast: ToastState::default(),
+            app_info: AppInfoCache::new(),
+            app_icons: HashMap::new(),
+            expanded_groups: HashSet::new(),
             set_limit: None,
             wizard: if settings::is_first_run() { Some(WizardState::default()) } else { None },
             notice: None,
+            _single_instance: Some(guard),
             last_poll: now - Duration::from_secs(5),
             last_update_check: now,
             screenshot: std::env::var("OPENNETLIMIT_UI_SCREENSHOT")
@@ -454,6 +565,13 @@ impl OnlApp {
                     requested: false,
                 }),
         };
+        let content = app.speed_window_content();
+        app.speed_window = Some(SpeedWindow::start(content));
+        if app.speed_window_open {
+            if let Some(window) = &app.speed_window {
+                window.set_visible(true);
+            }
+        }
         app.send(Job::SetLang(lang));
         app.send(Job::Connect);
         app.seed_screenshot_demo_chart();
@@ -528,7 +646,9 @@ impl OnlApp {
         let paused = status.is_some_and(|s| s.paused);
         let running = status.map_or(true, |s| s.running);
         let limits = tray::limits_in_force(&self.rows, &self.pc_card.limit);
-        let tip = tray::tooltip(lang, connected, paused, running, limits);
+        let down = speed::format_rate(self.total_down, self.speed_unit);
+        let up = speed::format_rate(self.total_up, self.speed_unit);
+        let tip = tray::tooltip_with_speeds(lang, connected, paused, running, limits, Some((&down, &up)));
         let can_control = self.can_control_engine();
         let state = TrayMenuState {
             tooltip: tip,
@@ -537,12 +657,110 @@ impl OnlApp {
             resume_label: text(lang, "Tray_Resume"),
             stay_label: text(lang, "Tray_StayPaused"),
             exit_label: text(lang, "Tray_Exit"),
+            speeds_label: text(lang, "Tray_SpeedsOnTop"),
             can_pause: can_control,
             can_stay: can_control && paused,
             paused,
             stay_checked: self.stay_paused,
+            speeds_checked: self.speed_window_open,
         };
         tray.set_state(state);
+    }
+
+    /// What the small always-on-top speed window shows: the current speeds in the chosen unit
+    /// and colors from the current theme.
+    pub fn speed_window_content(&self) -> SpeedWindowContent {
+        let p = self.palette();
+        let color = |c: egui::Color32| (c.r(), c.g(), c.b());
+        SpeedWindowContent {
+            down: speed::format_rate(self.total_down, self.speed_unit),
+            up: speed::format_rate(self.total_up, self.speed_unit),
+            background: color(p.panel),
+            text_color: color(p.text),
+            download: color(p.download),
+            upload: color(p.upload),
+            visible: self.speed_window_open,
+        }
+    }
+
+    /// Shows, hides and remembers the "Speeds on top" window.
+    pub fn set_speed_window_open(&mut self, open: bool) {
+        self.speed_window_open = open;
+        settings::save_speed_window_open(open);
+        if let Some(window) = &self.speed_window {
+            window.update(self.speed_window_content());
+            window.set_visible(open);
+        }
+    }
+
+    fn sync_speed_window(&mut self) {
+        if self.speed_window_open {
+            if let Some(window) = &self.speed_window {
+                window.update(self.speed_window_content());
+            }
+        }
+    }
+
+    /// Changes the speed unit everywhere speeds show: cards, chart, table, rules, dialogs, tray
+    /// tooltip and the speeds window. Saved for the next start.
+    pub fn set_speed_unit(&mut self, unit: RateDisplayUnit) {
+        self.speed_unit = unit;
+        settings::save_speed_unit(unit);
+        for row in self.rows.iter_mut() {
+            row.apply_speed_unit(unit);
+        }
+        self.sync_speed_window();
+    }
+
+    fn recompute_text_scale(&mut self, ctx: &egui::Context) {
+        let windows_percent = win_ffi::system_text_scale_percent();
+        self.text_size_percent = settings::text_size_percent(self.text_size_choice, windows_percent);
+        self.text_scale = self.text_size_percent as f32 / 100.0;
+        ui::apply_theme_scaled(ctx, self.theme, self.text_scale);
+    }
+
+    /// Refreshes the Display card's draft from the settings in force.
+    pub fn reset_settings_draft(&mut self) {
+        self.settings_draft = SettingsDraft {
+            theme: self.theme,
+            lang: self.lang,
+            speed_unit: self.speed_unit,
+            text_size: self.text_size_choice,
+            speed_window_open: self.speed_window_open,
+        };
+        self.settings_saved_message = None;
+    }
+
+    /// Applies the Display card's choices (Save): theme, language, speed units, text size and the
+    /// speeds window, each saved for the next start.
+    pub fn apply_settings_draft(&mut self) {
+        let draft = self.settings_draft.clone();
+        if draft.theme != self.theme {
+            self.theme = draft.theme;
+            Theme::save(self.theme);
+            if let Some(ctx) = &self.edit_ctx {
+                ui::apply_theme_scaled(ctx, self.theme, self.text_scale);
+            }
+        }
+        if draft.lang != self.lang {
+            self.set_language(draft.lang);
+        }
+        if draft.speed_unit != self.speed_unit {
+            self.set_speed_unit(draft.speed_unit);
+        }
+        if draft.text_size != self.text_size_choice {
+            self.text_size_choice = draft.text_size;
+            settings::save_text_size_choice(draft.text_size);
+            if let Some(ctx) = self.edit_ctx.clone() {
+                self.recompute_text_scale(&ctx);
+            }
+        }
+        if draft.speed_window_open != self.speed_window_open {
+            self.set_speed_window_open(draft.speed_window_open);
+        }
+        self.settings_saved_message = Some(Instant::now());
+        let message = text(self.lang, "Notice_SettingsSaved");
+        self.toast.show(Toast::info(message), Instant::now());
     }
 
     pub fn can_control_engine(&self) -> bool {
@@ -596,7 +814,7 @@ impl OnlApp {
         self.theme = self.theme.toggled();
         Theme::save(self.theme);
         if let Some(ctx) = &self.edit_ctx {
-            ui::apply_theme(ctx, self.theme);
+            ui::apply_theme_scaled(ctx, self.theme, self.text_scale);
         }
     }
 
@@ -619,6 +837,7 @@ impl OnlApp {
         match tab {
             Tab::Rules => self.refresh_rules(),
             Tab::History => self.request_history(),
+            Tab::Settings => self.reset_settings_draft(),
             _ => {}
         }
     }
@@ -647,14 +866,38 @@ impl OnlApp {
             return;
         }
         let services: &[String] = if process_view::is_service_host(&row.process_name) { &row.services } else { &[] };
-        self.set_limit = Some(SetLimitState::for_process(self.lang, row.pid, &row.process_name, row.process_path.as_deref(), services));
+        self.set_limit = Some(SetLimitState::for_process_unit(
+            self.lang,
+            row.pid,
+            &row.process_name,
+            row.process_path.as_deref(),
+            services,
+            self.speed_unit,
+            row.down_limit,
+            row.up_limit,
+        ));
     }
 
     pub fn open_pc_limit_dialog(&mut self) {
         if !self.can_edit() {
             return;
         }
-        self.set_limit = Some(SetLimitState::for_whole_pc(self.lang, &self.pc_card.limit));
+        self.set_limit = Some(SetLimitState::for_whole_pc_unit(self.lang, &self.pc_card.limit, self.speed_unit));
+    }
+
+    /// Puts a toast beside the tabs.
+    fn show_toast(&mut self, message: String, is_error: bool, has_undo: bool) {
+        let mut toast = if is_error { Toast::error(message) } else { Toast::info(message) };
+        toast.has_undo = has_undo && !is_error;
+        self.toast.show(toast, Instant::now());
+    }
+
+    /// Shows the in-app notice and its tray balloon.
+    fn set_notice(&mut self, notice: Notice) {
+        if let Some(tray) = &self.tray {
+            tray.show_balloon(&notice.title, &notice.body, notice.warning);
+        }
+        self.notice = Some(notice);
     }
 
     pub fn request_update_check(&mut self) {
@@ -762,9 +1005,13 @@ impl OnlApp {
             }
             Event::Rules(data) => self.apply_rules_data(data),
             Event::Message { msg, is_error } => {
+                let text_msg = msg.resolve(self.lang);
                 self.rules_message = Some((msg, is_error));
+                self.show_toast(text_msg, is_error, false);
             }
             Event::RulesChanged { msg, is_error, reload: _ } => {
+                let had_pending_undo = self.pending_undo.is_some();
+                let text_msg = msg.resolve(self.lang);
                 self.rules_message = Some((msg, is_error));
                 if self.pending_undo.is_some() {
                     if is_error {
@@ -773,11 +1020,17 @@ impl OnlApp {
                         self.undo = self.pending_undo.take();
                     }
                 }
+                // A deleted rule or alert offers Undo beside the tabs until it's used or covered.
+                let has_undo = !is_error && had_pending_undo && self.undo.is_some();
+                self.show_toast(text_msg, is_error, has_undo);
             }
             Event::AppOutcome { outcome, row } => {
                 self.apply_row_override(row);
                 if !outcome.is_error || !outcome.is_sentinel() {
-                    self.limit_message = Some((outcome.msg, outcome.is_error));
+                    let is_error = outcome.is_error;
+                    let text_msg = outcome.msg.resolve(self.lang);
+                    self.limit_message = Some((outcome.msg, is_error));
+                    self.show_toast(text_msg, is_error, false);
                 }
             }
             Event::Ask(ask) => self.apply_ask_status(ask),
@@ -791,7 +1044,7 @@ impl OnlApp {
             Event::Engine { notice, status } => {
                 self.engine_working = false;
                 let lang = self.lang;
-                self.notice = Some(Notice {
+                self.set_notice(Notice {
                     title: notice.resolve_title(lang),
                     body: notice.body.clone(),
                     warning: notice.is_warning,
@@ -828,7 +1081,9 @@ impl OnlApp {
             }
             Event::RulesText { text, error } => {
                 if let Some(err) = error {
+                    let msg = err.resolve(self.lang);
                     self.rules_message = Some((err, true));
+                    self.show_toast(msg, true, false);
                 } else if let Some(text) = text {
                     self.export_text = Some(ExportTextState { text });
                 }
@@ -943,6 +1198,9 @@ impl OnlApp {
                 Vec::new()
             };
             ProcessRow::merge_poll(&mut self.rows, &snapshot.processes);
+            for row in self.rows.iter_mut() {
+                row.apply_speed_unit(self.speed_unit);
+            }
             if self.pin_overview {
                 // Whole-overview pin: keep the base order (new apps at the bottom), pinned apps
                 // still lead. The first poll after starting/reconnecting builds the base order
@@ -983,7 +1241,7 @@ impl OnlApp {
             for alert in fresh {
                 self.seen_alert_ids.insert(alert.id);
                 if self.alerts_initialized && !alert.message.trim().is_empty() {
-                    self.notice = Some(Notice {
+                    self.set_notice(Notice {
                         title: text(self.lang, "Alert_BalloonTitle"),
                         body: alert.message.clone(),
                         warning: true,
@@ -999,14 +1257,14 @@ impl OnlApp {
         }
         if let Some(quotas) = data.quotas {
             let used_up: HashSet<Uuid> = quotas.iter().filter(|q| q.is_exceeded).map(|q| q.rule_id).collect();
-            if let Some(previous) = &self.quota_used_up {
+            if let Some(previous) = self.quota_used_up.clone() {
                 for quota in quotas.iter().filter(|q| q.is_exceeded && !previous.contains(&q.rule_id)) {
                     let key = match quota.action {
                         QuotaAction::Block => "Tray_QuotaBlocked_Body",
                         QuotaAction::Throttle => "Tray_QuotaThrottled_Body",
                         QuotaAction::WarnOnly => "Tray_QuotaWarned_Body",
                     };
-                    self.notice = Some(Notice {
+                    self.set_notice(Notice {
                         title: text(self.lang, "Tray_QuotaUsedUp_Title"),
                         body: tr(self.lang, key, &[&quota.process_name]),
                         warning: true,
@@ -1078,10 +1336,27 @@ impl eframe::App for OnlApp {
         }
 
         // Tray icon: refresh its tooltip and menu labels from the latest poll.
+        if let Some(tray) = &self.tray {
+            if tray.take_speed_window_toggle() {
+                let open = !self.speed_window_open;
+                self.set_speed_window_open(open);
+                self.settings_draft.speed_window_open = open;
+            }
+        }
         self.update_tray_state();
+        self.sync_speed_window();
+        // App names and icons arrive from the background reader; paint again when they do.
+        if self.app_info.poll() {
+            ctx.request_repaint();
+        }
+        // A launch as administrator asks this non-elevated window to close and take over.
+        if crate::single_instance::exit_requested() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
 
         // 2. Timers: poll the service every second, re-check updates every six hours.
         let now = Instant::now();
+        self.toast.tick(now, self.undo.is_some());
         if now.duration_since(self.last_poll) >= Duration::from_millis(1000) {
             self.last_poll = now;
             self.send_poll();
@@ -1089,6 +1364,16 @@ impl eframe::App for OnlApp {
         if self.updates_enabled && now.duration_since(self.last_update_check) >= Duration::from_secs(6 * 3600) {
             self.last_update_check = now;
             self.request_update_check();
+        }
+        // While the speeds window is open its text is refreshed on each poll; drop old textures
+        // for apps no longer running only when they pile up.
+        if self.app_icons.len() > 512 {
+            let live: HashSet<String> = self
+                .rows
+                .iter()
+                .filter_map(|r| r.process_path.as_ref().map(|p| p.to_ascii_lowercase()))
+                .collect();
+            self.app_icons.retain(|k, _| live.contains(k));
         }
         if let Some(notice) = &self.notice {
             if now.duration_since(notice.shown_at) > Duration::from_secs(9) {

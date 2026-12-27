@@ -708,6 +708,10 @@ impl Worker {
     fn handle_toggle_rule(&mut self, rule: BandwidthRule, enabled: bool, target: &str) {
         let mut updated = rule.clone();
         updated.enabled = enabled;
+        // Turning an expired rule back on clears its end time, so it runs again.
+        if enabled {
+            updated.active_until = None;
+        }
         let json = serde_json::to_string(&updated).unwrap_or_else(|_| "{}".into());
         let reply = self.command(&format!("UPDATE_RULE {json}"));
         if is_rule_not_found(reply.as_deref()) {

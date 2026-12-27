@@ -2,17 +2,18 @@
 //! the application list with inline limits, priority, block and expandable connections.
 
 use crate::app::OnlApp;
-use crate::format;
-use crate::localization::text;
-use crate::process_view::{matches_process_filter, RowActionKind, SortColumn, SortDirection};
+use crate::localization::{format as tr, text};
+use crate::process_view::{self, matches_process_filter, AppGroup, RowActionKind, SortColumn, SortDirection};
+use crate::speed;
 use crate::table_columns;
 use crate::rules_view::priority_name;
 use crate::ui::{self, cell, compact_button, eyebrow, section_title, subtitle};
 use crate::worker::Job;
-use eframe::egui::{self, pos2, Align, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
+use eframe::egui::{self, pos2, Align, Align2, CornerRadius, CursorIcon, Frame, Id, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
 use egui_plot::{FilledArea, Line, Plot, PlotPoints};
 use onl_core::models::TrafficPriority;
-use onl_core::{format_bytes, format_rate};
+use onl_core::format_bytes;
+use std::collections::HashMap;
 
 /// The preset limits in the row's right-click menu.
 pub const LIMIT_PRESETS: &[(&str, i64)] = &[
@@ -65,6 +66,7 @@ fn column_widths(eff: &[f32; table_columns::COLUMN_COUNT]) -> ColumnWidths {
 pub fn show(app: &mut OnlApp, ui: &mut Ui) {
     let p = app.palette();
     let lang = app.lang;
+    let unit = app.speed_unit;
 
     // ----- Stat cards -------------------------------------------------------------------
     let avail_w = ui.available_width();
@@ -78,7 +80,7 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
             ui.set_min_size(egui::vec2(card_w, 86.0));
             ui::card(&p).show(ui, |ui| {
                 eyebrow(ui, &p, &text(lang, "Metric_Download"));
-                ui.label(RichText::new(format_rate(app.total_down)).size(21.0).strong().color(p.download));
+                ui.label(RichText::new(speed::format_rate(app.total_down, unit)).size(21.0).strong().color(p.download));
                 subtitle(ui, &p, &text(lang, "Metric_LiveTotal"));
             });
         });
@@ -87,7 +89,7 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
             ui.set_min_size(egui::vec2(card_w, 86.0));
             ui::card(&p).show(ui, |ui| {
                 eyebrow(ui, &p, &text(lang, "Metric_Upload"));
-                ui.label(RichText::new(format_rate(app.total_up)).size(21.0).strong().color(p.upload));
+                ui.label(RichText::new(speed::format_rate(app.total_up, unit)).size(21.0).strong().color(p.upload));
                 subtitle(ui, &p, &text(lang, "Metric_LiveTotal"));
             });
         });
@@ -105,7 +107,7 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
             ui.set_min_size(egui::vec2(card_w, 86.0));
             ui::card(&p).show(ui, |ui| {
                 eyebrow(ui, &p, &text(lang, "Metric_PcLimit"));
-                let display = crate::process_view::pc_limit_rates(lang, &app.pc_card.limit);
+                let display = crate::process_view::pc_limit_rates_unit(lang, &app.pc_card.limit, unit);
                 ui.add(egui::Label::new(RichText::new(&display).size(17.0).strong().color(p.text)).truncate())
                     .on_hover_text(&display);
                 ui.horizontal(|ui| {
@@ -193,6 +195,7 @@ fn draw_chart(app: &OnlApp, ui: &mut Ui, height: f32) {
         let down_name = text(lang, "Chart_Download");
         let up_name = text(lang, "Chart_Upload");
         let plot_h = (height - 58.0).max(70.0);
+        let unit = app.speed_unit;
         Plot::new("live_traffic_plot")
             .height(plot_h)
             .allow_zoom(false)
@@ -206,7 +209,7 @@ fn draw_chart(app: &OnlApp, ui: &mut Ui, height: f32) {
             .include_x(59.0)
             .include_y(0.0)
             .include_y(max_v * 1.15)
-            .y_axis_formatter(|mark, _range| format::format_rate_axis(mark.value))
+            .y_axis_formatter(move |mark, _range| speed::format_rate_axis(mark.value, unit))
             .show(ui, |plot_ui| {
                 // Translucent fill under each line (same strengths as the original: 0x28
                 // download, 0x24 upload), drawn first so the strokes stay crisp on top.
@@ -244,10 +247,11 @@ fn draw_chart(app: &OnlApp, ui: &mut Ui, height: f32) {
 /// by a text box that still has focus. (egui clickable labels don't steal focus from a
 /// TextEdit, so clicking a header alone would leave the box focused.)
 fn stop_inline_editing(app: &mut OnlApp, ui: &Ui) {
+    let unit = app.speed_unit;
     for row in app.rows.iter_mut() {
         if row.is_editing_limit {
             row.is_editing_limit = false;
-            row.revert_limit_text();
+            row.revert_limit_text_unit(unit);
             ui.memory_mut(|m| {
                 m.surrender_focus(Id::new(("inline_down", row.pid)));
                 m.surrender_focus(Id::new(("inline_up", row.pid)));
@@ -256,9 +260,61 @@ fn stop_inline_editing(app: &mut OnlApp, ui: &Ui) {
     }
 }
 
+struct RowVisual {
+    label: String,
+    tooltip: String,
+    icon: Option<egui::TextureId>,
+}
+
+/// Resolves each visible row's display label (Windows file description when known), tooltip and
+/// icon texture. Names and icons are read once on a background thread and cached by path.
+fn ensure_row_visuals(app: &mut OnlApp, ctx: &egui::Context, visible: &[usize]) -> HashMap<usize, RowVisual> {
+    let mut out = HashMap::new();
+    for &idx in visible {
+        let Some(row) = app.rows.get(idx) else { continue };
+        let name = row.process_name.clone();
+        let path = row.process_path.clone();
+        let services = row.services.clone();
+        let desc = path.as_deref().and_then(|p| app.app_info.description(p));
+        let label = process_view::app_display_label(&name, &services, desc.as_deref());
+        let mut icon_tex = None;
+        if let Some(p) = path.as_deref() {
+            let key = p.to_ascii_lowercase();
+            if let Some(existing) = app.app_icons.get(&key) {
+                icon_tex = Some(existing.id());
+            } else if let Some(pixels) = app.app_info.icon(p) {
+                let expected = (pixels.width as usize)
+                    .saturating_mul(pixels.height as usize)
+                    .saturating_mul(4);
+                if pixels.width > 0 && pixels.height > 0 && pixels.rgba.len() == expected {
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [pixels.width as usize, pixels.height as usize],
+                        &pixels.rgba,
+                    );
+                    let tex = ctx.load_texture(format!("app-icon:{key}"), image, egui::TextureOptions::LINEAR);
+                    icon_tex = Some(tex.id());
+                    app.app_icons.insert(key, tex);
+                }
+            }
+        }
+        let mut tip = label.clone();
+        if !name.is_empty() && !name.eq_ignore_ascii_case(&label) {
+            tip.push('\n');
+            tip.push_str(&name);
+        }
+        if let Some(p) = &path {
+            tip.push('\n');
+            tip.push_str(p);
+        }
+        out.insert(idx, RowVisual { label, tooltip: tip, icon: icon_tex });
+    }
+    out
+}
+
 fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
     let p = app.palette();
     let lang = app.lang;
+    let unit = app.speed_unit;
     let edit_hint = app.edit_hint();
     let can_edit = edit_hint.is_none();
     let admin_restart_needed = !app.is_admin && !app.backend.is_demo();
@@ -274,10 +330,42 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
     let mut toggle_pin: Option<String> = None;
     let mut toggle_list_pin = false;
     let mut toggle_expand: Option<u32> = None;
+    let mut toggle_group: Option<String> = None;
     let mut ask_toggle: Option<bool> = None;
     let mut open_ask_panel = false;
     let mut inline_error = false;
     let mut select_pid: Option<u32> = None;
+
+    // Rows shown this frame: filtered, grouped one row per app (when shareable), with summed rates.
+    let now = chrono::Utc::now();
+    let visible: Vec<usize> = app
+        .rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| matches_process_filter(r, &app.process_search, app.active_only, now))
+        .map(|(i, _)| i)
+        .collect();
+    let visuals = ensure_row_visuals(app, ui.ctx(), &visible);
+    let groups: Vec<AppGroup> = process_view::group_visible_rows(&app.rows, &visible, &app.rules);
+    // Per group: summed download, upload, total down, total up.
+    let aggregates: Vec<(i64, i64, i64, i64)> = groups
+        .iter()
+        .map(|group| {
+            let mut down = 0i64;
+            let mut up = 0i64;
+            let mut total_down = 0i64;
+            let mut total_up = 0i64;
+            for &idx in &group.rows {
+                if let Some(row) = app.rows.get(idx) {
+                    down = down.saturating_add(row.download_rate);
+                    up = up.saturating_add(row.upload_rate);
+                    total_down = total_down.saturating_add(row.total_down);
+                    total_up = total_up.saturating_add(row.total_up);
+                }
+            }
+            (down, up, total_down, total_up)
+        })
+        .collect();
 
     Frame::new()
         .fill(p.panel)
@@ -371,20 +459,13 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
             ui::hline(ui, &p);
             ui.add_space(2.0);
 
-            let now = chrono::Utc::now();
-            let visible: Vec<usize> = app
-                .rows
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| matches_process_filter(r, &app.process_search, app.active_only, now))
-                .map(|(i, _)| i)
-                .collect();
             let card_avail = ui.available_width();
             table_avail = (card_avail - 8.0).max(240.0);
             let (eff, total_w) = app.columns.effective(table_avail);
             let c = column_widths(&eff);
             let content_w = total_w + 8.0;
             let list_h = ui.available_height().max(120.0);
+            let limit_header_key = if unit.is_bits() { "Column_LimitKilobits" } else { "Column_LimitKbps" };
 
             // Both axes scroll, so no column can be cut off in a narrow window and the header's
             // resize handles move with the columns.
@@ -427,7 +508,7 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
                         header(ui, c.up, format!("{}{}", text(lang, "Column_UploadPerSecond"), sort_arrow(SortColumn::Upload, app.sort_column, app.sort_dir)), Some(SortColumn::Upload));
                         header(ui, c.total_down, format!("{}{}", text(lang, "Column_TotalDown"), sort_arrow(SortColumn::TotalDown, app.sort_column, app.sort_dir)), Some(SortColumn::TotalDown));
                         header(ui, c.total_up, format!("{}{}", text(lang, "Column_TotalUp"), sort_arrow(SortColumn::TotalUp, app.sort_column, app.sort_dir)), Some(SortColumn::TotalUp));
-                        header(ui, c.limit, text(lang, "Column_LimitKbps"), None);
+                        header(ui, c.limit, text(lang, limit_header_key), None);
                         header(ui, c.priority, text(lang, "Column_Priority"), None);
                         header(ui, c.block, String::new(), None);
                     });
@@ -471,12 +552,22 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
                         subtitle(ui, &p, &text(lang, "ProcessList_SearchPlaceholder"));
                     });
                 }
-                for (vis_index, row_index) in visible.iter().enumerate() {
-                    let row = &mut app.rows[*row_index];
+                for (vis_index, group) in groups.iter().enumerate() {
+                    let primary = group.rows[0];
+                    if primary >= app.rows.len() {
+                        continue;
+                    }
+                    let multi = group.is_multi();
+                    let group_expanded = multi && app.expanded_groups.contains(&group.key);
+                    let (sum_down, sum_up, sum_total_down, sum_total_up) = aggregates[vis_index];
                     let alt = vis_index % 2 == 1;
+                    let visual = visuals.get(&primary);
+                    let row = &mut app.rows[primary];
                     let selected = app.selected_pid == Some(row.pid);
                     let pinned = app.pins.contains(&row.process_name);
                     let fill = if selected { p.selection } else if alt { p.grid_alt } else { p.grid_bg };
+                    let is_multi = multi;
+                    let group_key = group.key.clone();
                     let frame = Frame::new()
                         .fill(fill)
                         .inner_margin(Margin::symmetric(4, 2))
@@ -485,15 +576,21 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
                             ui.set_width(total_w);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 0.0;
-                                // Expand toggle
+                                // Expand toggle: connections for a single process row, the process
+                                // list for an app row grouping several processes.
                                 cell(ui, c.expand, |ui| {
-                                    let btn = ui::expand_toggle(ui, row.expanded, p.muted, p.control_hover, p.accent);
+                                    let expanded = if is_multi { group_expanded } else { row.expanded };
+                                    let btn = ui::expand_toggle(ui, expanded, p.muted, p.control_hover, p.accent);
                                     if btn.on_hover_text(text(lang, "Connections_Expand")).clicked() {
-                                        toggle_expand = Some(row.pid);
+                                        if is_multi {
+                                            toggle_group = Some(group_key.clone());
+                                        } else {
+                                            toggle_expand = Some(row.pid);
+                                        }
                                     }
                                 });
 
-                                // Process name + indicators + right-click menu
+                                // Icon + process/app name + indicators + right-click menu
                                 cell(ui, c.name, |ui| {
                                     // Pin toggle: locked rows stay at the top of the list.
                                     let pin = ui::pin_toggle(ui, pinned, p.disabled, p.control_hover, p.accent);
@@ -503,15 +600,48 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
                                     if pin.clicked() {
                                         toggle_pin = Some(row.process_name.clone());
                                     }
-                                    let name_text = row.display_name();
+                                    // Per-app icon: extracted from the program file, or a painted badge.
+                                    match visual.and_then(|v| v.icon) {
+                                        Some(tex_id) => {
+                                            ui.add_space(2.0);
+                                            ui.add(
+                                                egui::Image::new(egui::load::SizedTexture::new(tex_id, egui::vec2(18.0, 18.0)))
+                                                    .fit_to_exact_size(egui::vec2(18.0, 18.0)),
+                                            );
+                                            ui.add_space(3.0);
+                                        }
+                                        None => {
+                                            let (rect, _) = ui.allocate_exact_size(egui::vec2(20.0, 18.0), Sense::hover());
+                                            let badge = Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0));
+                                            ui.painter().rect_filled(badge, CornerRadius::same(4), p.accent_soft);
+                                            let label = visual.map(|v| v.label.as_str()).unwrap_or(row.process_name.as_str());
+                                            let glyph = label.chars().find(|c| c.is_alphanumeric()).unwrap_or('?').to_ascii_uppercase().to_string();
+                                            ui.painter().text(
+                                                badge.center(),
+                                                Align2::CENTER_CENTER,
+                                                glyph,
+                                                egui::FontId::proportional(11.0),
+                                                p.accent,
+                                            );
+                                        }
+                                    }
+                                    let name_text = visual
+                                        .map(|v| v.label.clone())
+                                        .unwrap_or_else(|| row.display_name());
+                                    let tip = visual.map(|v| v.tooltip.clone()).unwrap_or_else(|| {
+                                        let mut t = row.display_name();
+                                        if let Some(path) = &row.process_path {
+                                            t.push('\n');
+                                            t.push_str(path);
+                                        }
+                                        t
+                                    });
                                     let mut resp = ui.add(
                                         egui::Label::new(RichText::new(&name_text).size(12.5).color(p.text))
                                             .sense(Sense::click())
                                             .truncate(),
                                     );
-                                    if let Some(path) = &row.process_path {
-                                        resp = resp.on_hover_text(path);
-                                    }
+                                    resp = resp.on_hover_text(&tip);
                                     if resp.clicked() {
                                         select_pid = Some(row.pid);
                                     }
@@ -606,26 +736,32 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
                                     });
                                 });
 
-                                // PID
+                                // PID (or how many processes share an app row)
                                 cell(ui, c.pid, |ui| {
-                                    ui.label(RichText::new(row.pid.to_string()).size(12.0).color(p.muted));
+                                    let pid_text = if is_multi {
+                                        tr(lang, "ProcessList_GroupProcesses", &[&group.rows.len().to_string()])
+                                    } else {
+                                        row.pid.to_string()
+                                    };
+                                    ui.add(egui::Label::new(RichText::new(&pid_text).size(12.0).color(p.muted)).truncate());
                                 });
-                                // Download / upload rates
+                                // Download / upload rates (summed for a grouped app row)
                                 cell(ui, c.down, |ui| {
-                                    ui.label(RichText::new(format_rate(row.download_rate)).size(12.0).color(p.download));
+                                    ui.label(RichText::new(speed::format_rate(sum_down, unit)).size(12.0).color(p.download));
                                 });
                                 cell(ui, c.up, |ui| {
-                                    ui.label(RichText::new(format_rate(row.upload_rate)).size(12.0).color(p.upload));
+                                    ui.label(RichText::new(speed::format_rate(sum_up, unit)).size(12.0).color(p.upload));
                                 });
                                 cell(ui, c.total_down, |ui| {
-                                    ui.label(RichText::new(format_bytes(row.total_down)).size(12.0).color(p.muted));
+                                    ui.label(RichText::new(format_bytes(sum_total_down)).size(12.0).color(p.muted));
                                 });
                                 cell(ui, c.total_up, |ui| {
-                                    ui.label(RichText::new(format_bytes(row.total_up)).size(12.0).color(p.muted));
+                                    ui.label(RichText::new(format_bytes(sum_total_up)).size(12.0).color(p.muted));
                                 });
 
-                                // Inline limit boxes
+                                // Inline limit boxes (one pair for the app; the primary process carries them)
                                 cell(ui, c.limit, |ui| {
+                                    let cell_hovered = ui.rect_contains_pointer(ui.max_rect());
                                     let can_inline = row.can_edit_inline(lang, edit_hint.as_deref());
                                     let can_limit = can_inline && !row.is_blocked;
                                     if can_limit {
@@ -636,7 +772,7 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
                                         let down_resp = ui.add(
                                             egui::TextEdit::singleline(&mut row.down_limit_text)
                                                 .id(down_id)
-                                                .desired_width(44.0)
+                                                .desired_width(60.0)
                                                 .font(egui::TextStyle::Small)
                                                 .horizontal_align(Align::RIGHT),
                                         );
@@ -644,43 +780,57 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
                                         let up_resp = ui.add(
                                             egui::TextEdit::singleline(&mut row.up_limit_text)
                                                 .id(up_id)
-                                                .desired_width(44.0)
+                                                .desired_width(60.0)
                                                 .font(egui::TextStyle::Small)
                                                 .horizontal_align(Align::RIGHT),
                                         );
-                                        let down_resp = down_resp.on_hover_text(&hint);
-                                        let _ = up_resp.on_hover_text(&hint);
-                                        if row.down_limit_text != format::kilobytes_text(row.down_limit)
-                                            || row.up_limit_text != format::kilobytes_text(row.up_limit)
-                                            || down_resp.has_focus()
-                                            || down_resp.changed()
-                                            || ui.memory(|m| m.has_focus(down_id) || m.has_focus(up_id))
-                                        {
-                                            // Only mark editing while a box really has focus, so a poll
-                                            // never rewrites a half-typed number.
+                                        let boxes_rect = down_resp.rect.union(up_resp.rect);
+                                        // Live hints in the other unit join the usual limit hint on hover.
+                                        let mut hover_hint = hint.clone();
+                                        let dh = speed::speed_hint(&row.down_limit_text, unit);
+                                        let uh = speed::speed_hint(&row.up_limit_text, unit);
+                                        if !dh.is_empty() {
+                                            hover_hint.push_str(&format!("\n↓ {dh}"));
                                         }
+                                        if !uh.is_empty() {
+                                            hover_hint.push_str(&format!("\n↑ {uh}"));
+                                        }
+                                        let _down_resp = down_resp.on_hover_text(&hover_hint);
+                                        let _up_resp = up_resp.on_hover_text(&hover_hint);
                                         let down_focus = ui.memory(|m| m.has_focus(down_id));
                                         let up_focus = ui.memory(|m| m.has_focus(up_id));
                                         if down_focus || up_focus {
                                             row.is_editing_limit = true;
                                         }
+                                        // An empty limit box says "No limit" only on the row being
+                                        // pointed at or typed in, so a long list stays quiet.
+                                        let empty = row.down_limit_text.trim().is_empty() && row.up_limit_text.trim().is_empty();
+                                        if empty && !(down_focus || up_focus) && (cell_hovered || row.is_editing_limit) {
+                                            ui.painter().text(
+                                                boxes_rect.center(),
+                                                Align2::CENTER_CENTER,
+                                                text(lang, "ProcessList_NoLimit"),
+                                                egui::FontId::proportional(11.0),
+                                                p.muted,
+                                            );
+                                        }
                                         let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
                                         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                                         let commit = (enter && (down_focus || up_focus)) || (!down_focus && !up_focus && row.is_editing_limit);
                                         if escape && (down_focus || up_focus) {
-                                            row.revert_limit_text();
+                                            row.revert_limit_text_unit(unit);
                                             row.is_editing_limit = false;
                                             ui.memory_mut(|m| m.surrender_focus(down_id));
                                             ui.memory_mut(|m| m.surrender_focus(up_id));
                                         } else if commit {
                                             row.is_editing_limit = false;
                                             match (
-                                                format::try_bytes(&row.down_limit_text, format::BYTES_PER_KB, row.down_limit),
-                                                format::try_bytes(&row.up_limit_text, format::BYTES_PER_KB, row.up_limit),
+                                                speed::try_bytes(&row.down_limit_text, unit, row.down_limit),
+                                                speed::try_bytes(&row.up_limit_text, unit, row.up_limit),
                                             ) {
                                                 (Some(down), Some(up)) => {
                                                     if down == row.down_limit && up == row.up_limit {
-                                                        row.revert_limit_text();
+                                                        row.revert_limit_text_unit(unit);
                                                     } else if down == 0 && up == 0 {
                                                         actions.push(RowAction {
                                                             kind: RowActionKind::ClearLimit,
@@ -703,7 +853,7 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
                                                     }
                                                 }
                                                 _ => {
-                                                    row.revert_limit_text();
+                                                    row.revert_limit_text_unit(unit);
                                                     inline_error = true;
                                                 }
                                             }
@@ -714,7 +864,7 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
                                         }
                                     } else {
                                         let color = if row.is_blocked { p.danger } else { p.muted };
-                                        let text_limit = row.limit_text(lang);
+                                        let text_limit = row.limit_text_unit(lang, unit);
                                         let resp = ui.add(egui::Label::new(RichText::new(&text_limit).size(12.0).color(color)).truncate());
                                         let hint = row.limit_hint(lang, edit_hint.as_deref());
                                         resp.on_hover_text(hint);
@@ -769,8 +919,8 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
                                 });
                             });
 
-                            // Open connections under an expanded row.
-                            if row.expanded {
+                            // Open connections under an expanded single-process row.
+                            if !is_multi && row.expanded {
                                 Frame::new()
                                     .fill(p.raised)
                                     .stroke(Stroke::new(1.0, p.grid_line))
@@ -797,10 +947,10 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
                                                             .on_hover_text(&conn.remote_address);
                                                     });
                                                     cell(ui, rate_w, |ui| {
-                                                        ui.label(RichText::new(format_rate(conn.download_rate)).size(11.5).color(p.download));
+                                                        ui.label(RichText::new(speed::format_rate(conn.download_rate, unit)).size(11.5).color(p.download));
                                                     });
                                                     cell(ui, rate_w, |ui| {
-                                                        ui.label(RichText::new(format_rate(conn.upload_rate)).size(11.5).color(p.upload));
+                                                        ui.label(RichText::new(speed::format_rate(conn.upload_rate, unit)).size(11.5).color(p.upload));
                                                     });
                                                     cell(ui, total_w2, |ui| {
                                                         ui.label(RichText::new(format_bytes(conn.bytes_received)).size(11.5).color(p.muted));
@@ -825,6 +975,59 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
                             CornerRadius::same(1),
                             p.accent,
                         );
+                    }
+                    // An expanded app row lists each process with its own rates and limit.
+                    if multi && group_expanded {
+                        let block_w = 4.0_f32;
+                        Frame::new()
+                            .fill(p.raised)
+                            .stroke(Stroke::new(1.0, p.grid_line))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(44, 6))
+                            .show(ui, |ui| {
+                                ui.set_width((total_w - 90.0).max(300.0));
+                                let down_w = 96.0;
+                                let up_w = 96.0;
+                                let td_w = 96.0;
+                                let tu_w = 96.0;
+                                let limit_w = 176.0;
+                                let rest = (ui.available_width() - down_w - up_w - td_w - tu_w - limit_w - block_w).max(150.0);
+                                let pid_w = 56.0;
+                                let name_w = (rest - pid_w).max(96.0);
+                                for &child_index in &group.rows {
+                                    let Some(child) = app.rows.get(child_index) else { continue };
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 0.0;
+                                        cell(ui, block_w, |_ui| {});
+                                        cell(ui, name_w, |ui| {
+                                            let child_label = visuals
+                                                .get(&child_index)
+                                                .map(|v| v.label.clone())
+                                                .unwrap_or_else(|| child.display_name());
+                                            ui.add(egui::Label::new(RichText::new(child_label).size(11.5).color(p.text)).truncate());
+                                        });
+                                        cell(ui, pid_w, |ui| {
+                                            ui.label(RichText::new(child.pid.to_string()).size(11.5).color(p.muted));
+                                        });
+                                        cell(ui, down_w, |ui| {
+                                            ui.label(RichText::new(speed::format_rate(child.download_rate, unit)).size(11.5).color(p.download));
+                                        });
+                                        cell(ui, up_w, |ui| {
+                                            ui.label(RichText::new(speed::format_rate(child.upload_rate, unit)).size(11.5).color(p.upload));
+                                        });
+                                        cell(ui, td_w, |ui| {
+                                            ui.label(RichText::new(format_bytes(child.total_down)).size(11.5).color(p.muted));
+                                        });
+                                        cell(ui, tu_w, |ui| {
+                                            ui.label(RichText::new(format_bytes(child.total_up)).size(11.5).color(p.muted));
+                                        });
+                                        cell(ui, limit_w, |ui| {
+                                            let limit = child.limit_text_unit(lang, unit);
+                                            ui.add(egui::Label::new(RichText::new(limit).size(11.5).color(p.muted)).truncate());
+                                        });
+                                    });
+                                }
+                            });
                     }
                 }
             });
@@ -853,6 +1056,11 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
                 row.connections.clear();
                 row.connections_read_at = None;
             }
+        }
+    }
+    if let Some(key) = toggle_group {
+        if !app.expanded_groups.remove(&key) {
+            app.expanded_groups.insert(key);
         }
     }
     if let Some(col) = sort_click {
@@ -903,7 +1111,10 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
         }
     }
     if inline_error {
-        app.limit_message = Some((crate::rules_view::Msg::new("Inline_BadNumber", &[]), true));
+        let msg = crate::rules_view::Msg::new("Inline_BadNumber", &[]);
+        let resolved = msg.resolve(lang);
+        app.limit_message = Some((msg, true));
+        app.toast.show(crate::toast::Toast::error(resolved), std::time::Instant::now());
     }
     if open_ask_panel && !app.ask.pending.is_empty() {
         app.ask_panel_open = true;
@@ -972,4 +1183,3 @@ fn draw_apps_card(app: &mut OnlApp, ui: &mut Ui) {
     }
     let _ = lang;
 }
-

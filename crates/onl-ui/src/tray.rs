@@ -26,10 +26,12 @@ pub struct TrayMenuState {
     pub resume_label: String,
     pub stay_label: String,
     pub exit_label: String,
+    pub speeds_label: String,
     pub can_pause: bool,
     pub can_stay: bool,
     pub paused: bool,
     pub stay_checked: bool,
+    pub speeds_checked: bool,
 }
 
 impl Default for TrayMenuState {
@@ -41,10 +43,12 @@ impl Default for TrayMenuState {
             resume_label: "Resume".to_string(),
             stay_label: "Stay paused after restart".to_string(),
             exit_label: "Exit".to_string(),
+            speeds_label: "Speeds on top".to_string(),
             can_pause: false,
             can_stay: false,
             paused: false,
             stay_checked: false,
+            speeds_checked: false,
         }
     }
 }
@@ -56,6 +60,10 @@ struct TrayShared {
     /// The app's main window, cached by the tray thread.
     main_hwnd: std::sync::atomic::AtomicIsize,
     jobs: Mutex<Sender<Job>>,
+    /// Set by the tray menu's "Speeds on top" item; the UI thread takes it each frame.
+    toggle_speed_window: std::sync::atomic::AtomicBool,
+    /// A pending balloon notification: (title, body, warning).
+    balloon: Mutex<Option<(String, String, bool)>>,
 }
 
 /// The tray icon owned by the app. Dropping it removes the icon and stops its message thread.
@@ -83,6 +91,8 @@ impl Tray {
                 hwnd: std::sync::atomic::AtomicIsize::new(0),
                 main_hwnd: std::sync::atomic::AtomicIsize::new(0),
                 jobs: Mutex::new(jobs),
+                toggle_speed_window: std::sync::atomic::AtomicBool::new(false),
+                balloon: Mutex::new(None),
             });
             let for_thread = shared.clone();
             let thread = std::thread::Builder::new()
@@ -107,6 +117,20 @@ impl Tray {
             *last = Some(state.clone());
         }
         *self.shared.state.lock().unwrap_or_else(|e| e.into_inner()) = state;
+        #[cfg(windows)]
+        imp::refresh(&self.shared);
+    }
+
+    /// Returns true once after the tray menu's "Speeds on top" item was clicked.
+    pub fn take_speed_window_toggle(&self) -> bool {
+        self.shared.toggle_speed_window.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Shows a tray balloon notification (when alerts fire or the engine stops).
+    pub fn show_balloon(&self, title: &str, body: &str, warning: bool) {
+        if let Ok(mut slot) = self.shared.balloon.lock() {
+            *slot = Some((title.to_string(), body.to_string(), warning));
+        }
         #[cfg(windows)]
         imp::refresh(&self.shared);
     }
@@ -138,6 +162,19 @@ pub fn limits_in_force(rows: &[ProcessRow], pc_limit: &WholePcLimit) -> usize {
 
 /// The tray tooltip: not connected, paused, stopped, or how many limits hold.
 pub fn tooltip(lang: crate::localization::Lang, connected: bool, paused: bool, running: bool, limits: usize) -> String {
+    tooltip_with_speeds(lang, connected, paused, running, limits, None)
+}
+
+/// The tray tooltip with the PC's current download and upload speeds under the limits count,
+/// already formatted in the chosen unit.
+pub fn tooltip_with_speeds(
+    lang: crate::localization::Lang,
+    connected: bool,
+    paused: bool,
+    running: bool,
+    limits: usize,
+    speeds: Option<(&str, &str)>,
+) -> String {
     use crate::localization::{format, text};
     let raw = if !connected {
         text(lang, "Tray_TooltipNotConnected")
@@ -152,7 +189,13 @@ pub fn tooltip(lang: crate::localization::Lang, connected: bool, paused: bool, r
             n => format(lang, "Tray_TooltipLimits", &[&n.to_string()]),
         }
     };
-    fit_tooltip(&raw)
+    let combined = match speeds {
+        Some((down, up)) if connected && !paused && running => {
+            format!("{raw}\n{}", format(lang, "Tray_TooltipSpeeds", &[down, up]))
+        }
+        _ => raw,
+    };
+    fit_tooltip(&combined)
 }
 
 /// Windows tooltips hold 127 characters plus a terminator.
@@ -195,6 +238,7 @@ mod imp {
     const WM_APP: u32 = 0x8000;
     const WM_TRAY: u32 = WM_APP + 1;
     const WM_TRAY_REFRESH: u32 = WM_APP + 2;
+    const WM_TRAY_BALLOON: u32 = WM_APP + 3;
     const WM_LBUTTONUP: u32 = 0x0202;
     const WM_LBUTTONDBLCLK: u32 = 0x0203;
     const WM_RBUTTONUP: u32 = 0x0205;
@@ -206,6 +250,9 @@ mod imp {
     const NIF_MESSAGE: u32 = 0x01;
     const NIF_ICON: u32 = 0x02;
     const NIF_TIP: u32 = 0x04;
+    const NIF_INFO: u32 = 0x10;
+    const NIIF_INFO: u32 = 0x01;
+    const NIIF_WARNING: u32 = 0x02;
     const IDI_APPLICATION: usize = 32512;
 
     const MF_STRING: u32 = 0x0000;
@@ -220,6 +267,7 @@ mod imp {
     const ID_PAUSE: u32 = 2;
     const ID_STAY: u32 = 3;
     const ID_EXIT: u32 = 4;
+    const ID_SPEEDS: u32 = 5;
 
     const WM_SETICON: u32 = 0x0080;
     const ICON_SMALL: usize = 0;
@@ -315,6 +363,20 @@ mod imp {
             for (slot, ch) in self.sz_tip.iter_mut().take(127).zip(tip.encode_utf16()) {
                 *slot = ch;
             }
+        }
+
+        fn set_info(&mut self, title: &str, body: &str, warning: bool) {
+            self.u_flags = NIF_INFO;
+            self.sz_info = [0; 256];
+            for (slot, ch) in self.sz_info.iter_mut().take(255).zip(body.encode_utf16()) {
+                *slot = ch;
+            }
+            self.sz_info_title = [0; 64];
+            for (slot, ch) in self.sz_info_title.iter_mut().take(63).zip(title.encode_utf16()) {
+                *slot = ch;
+            }
+            self.dw_info_flags = if warning { NIIF_WARNING } else { NIIF_INFO };
+            self.u_timeout_or_version = 5000;
         }
     }
 
@@ -480,6 +542,12 @@ mod imp {
         let mut data = NotifyIconDataW::new(hwnd, 0, &tip);
         data.u_flags = NIF_TIP;
         Shell_NotifyIconW(NIM_MODIFY, &mut data);
+        let pending = shared.balloon.lock().ok().and_then(|mut slot| slot.take());
+        if let Some((title, body, warning)) = pending {
+            let mut balloon = NotifyIconDataW::new(hwnd, 0, "");
+            balloon.set_info(&title, &body, warning);
+            Shell_NotifyIconW(NIM_MODIFY, &mut balloon);
+        }
     }
 
     // ----- Main window helpers (minimize to tray / restore) ---------------------------------
@@ -640,6 +708,11 @@ mod imp {
             ID_STAY,
             &state.stay_label,
         );
+        item(
+            MF_STRING | if state.speeds_checked { MF_CHECKED } else { 0 },
+            ID_SPEEDS,
+            &state.speeds_label,
+        );
         item(MF_SEPARATOR, 0, "");
         item(MF_STRING, ID_EXIT, &state.exit_label);
 
@@ -664,6 +737,12 @@ mod imp {
             ID_SHOW => restore_window(shared),
             ID_PAUSE => toggle_pause(shared),
             ID_STAY => toggle_stay(shared),
+            ID_SPEEDS => {
+                shared.toggle_speed_window.store(true, Ordering::SeqCst);
+                if let Ok(mut state) = shared.state.lock() {
+                    state.speeds_checked = !state.speeds_checked;
+                }
+            }
             ID_EXIT => exit_app(shared),
             _ => {}
         }
@@ -826,6 +905,17 @@ mod tests {
         assert_eq!(fitted.chars().count(), 127);
         assert!(fitted.ends_with('…'));
         assert!(!tooltip(Lang::Es, true, false, true, 2).is_empty());
+    }
+
+    #[test]
+    fn tooltip_carries_speeds_in_the_chosen_unit() {
+        let tip = tooltip_with_speeds(Lang::En, true, false, true, 2, Some(("20.0 Mbps", "1.0 Mbps")));
+        assert_eq!(tip, "OpenNetLimit (2 limits active)\n↓ 20.0 Mbps  ↑ 1.0 Mbps");
+        // Paused or disconnected doesn't show stale speeds.
+        assert!(!tooltip_with_speeds(Lang::En, true, true, false, 2, Some(("1", "2"))).contains('↓'));
+        assert!(!tooltip_with_speeds(Lang::En, false, false, true, 0, Some(("1", "2"))).contains('↓'));
+        // Stays inside the tray tooltip limit.
+        assert!(tooltip_with_speeds(Lang::En, true, false, true, 2, Some(("1 Gbps", "1 Gbps"))).chars().count() <= 127);
     }
 
     #[test]
