@@ -12,7 +12,7 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
-pub const VERSION: &str = "1.1.0.0";
+pub const VERSION: &str = "1.3.1.0";
 
 const SERVICE_NAME: &str = "OpenNetLimit";
 const DRIVER_NAME: &str = "WinDivert";

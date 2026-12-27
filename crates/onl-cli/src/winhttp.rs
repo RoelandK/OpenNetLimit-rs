@@ -226,7 +226,7 @@ impl WinHttpClient {
         let parsed = crack_url(url)
             .ok_or_else(|| HttpError::new("Invalid URI: The format of the URI could not be determined."))?;
 
-        let agent = wide("OpenNetLimit-CLI/1.1.0");
+        let agent = wide("OpenNetLimit-CLI/1.3.1");
         let session = OwnedWinHttp(unsafe {
             WinHttpOpen(
                 agent.as_ptr(),

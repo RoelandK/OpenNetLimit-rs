@@ -1,6 +1,6 @@
 # OpenNetLimit-rs
 
-A Rust rewrite of [OpenNetLimit](https://github.com/SysAdminDoc/OpenNetLimit) 1.1.0: per-application
+A Rust rewrite of [OpenNetLimit](https://github.com/SysAdminDoc/OpenNetLimit) 1.3.1: per-application
 bandwidth control for Windows. A service enforces download and upload limits through the signed
 WinDivert driver; a desktop app, a command-line tool, a loopback REST API and an MCP server talk to
 it.
@@ -134,11 +134,16 @@ inspection. The Rust CLI was also verified by hand against the original installe
 
 ## Project status and known gaps
 
-The port tracks OpenNetLimit 1.1.0; rules, alerts, quotas, the pipe protocol and REST routes
-follow the original so existing data files keep working. Known gaps are listed in
-[`PORTING.md`](PORTING.md): HTTPS listener prefixes for the REST API, tray balloon notifications,
-a single-instance guard, the driver signature-expiry check and an installer executable (the
-PowerShell script installs the service instead).
+The port is versioned with upstream and this release is **1.3.1**. The 1.3.1 backport is in
+progress: the rule model (port lists, traffic scope, notes, multi-stretch schedules,
+`limitEachProcess`, `includeChildren`, `skipPcLimit`), filled live chart, persisted sort column,
+`onl help` exit code, History and Rules tabs and the update check already follow 1.3.1; engine
+enforcement, security/service hardening, CLI parity and the remaining UI items are still being
+ported (the checklist is in [`PORTING.md`](PORTING.md)). Rules, alerts, quotas, the pipe protocol
+and REST routes follow the original so existing data files keep working. Other known gaps:
+HTTPS listener prefixes for the REST API, tray balloon notifications, a single-instance guard,
+the driver signature-expiry check and an installer executable (the PowerShell script installs
+the service instead).
 
 ## Credits and license
 

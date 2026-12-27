@@ -1845,7 +1845,7 @@ mod tests {
 
     #[test]
     fn mcp_command_proxies_stdin_messages_to_the_service_mcp_endpoint() {
-        let reply = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"opennetlimit","version":"1.1.0"}}}"#;
+        let reply = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"opennetlimit","version":"1.3.1"}}}"#;
         let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{}}}\n";
         let r = run_with(
             &["mcp"],

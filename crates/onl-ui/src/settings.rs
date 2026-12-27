@@ -92,7 +92,9 @@ pub fn mark_setup_complete() {
 
 /// The version this UI reports to the update checker.
 pub fn current_version() -> Version {
-    Version::new(1, 1, 0)
+    // One source of truth: the workspace version in Cargo.toml.
+    onl_core::update_checker::parse_version(Some(env!("CARGO_PKG_VERSION")))
+        .unwrap_or(Version::new(1, 3, 1))
 }
 
 pub fn update_checker() -> UpdateChecker {
@@ -143,7 +145,7 @@ mod tests {
     }
 
     #[test]
-    fn current_version_is_v1_1_0() {
-        assert_eq!(current_version(), Version::new(1, 1, 0));
+    fn current_version_is_v1_3_1() {
+        assert_eq!(current_version(), Version::new(1, 3, 1));
     }
 }

@@ -14,7 +14,7 @@ https://github.com/SysAdminDoc/OpenNetLimit
 
 Licensed under the MIT License.
 
-OpenNetLimit-rs is based on OpenNetLimit v1.1.0: the behaviour, rule engine
+OpenNetLimit-rs is based on OpenNetLimit (upstream v1.3.1): the behaviour, rule engine
 semantics, JSON and pipe wire formats, desktop layout and the application icon
 (OpenNetLimit.ico) come from that project, written in C# / .NET. The MIT
 license text and copyright notice are reproduced in LICENSE at the root of

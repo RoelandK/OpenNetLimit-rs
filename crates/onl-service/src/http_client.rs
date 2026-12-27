@@ -376,7 +376,7 @@ impl HttpTransport for SimpleHttpClient {
             wire.extend_from_slice(format!("Host: {}\r\n", parsed.host_header).as_bytes());
         }
         if !has_header("user-agent") {
-            wire.extend_from_slice(b"User-Agent: OpenNetLimit/1.1.0\r\n");
+            wire.extend_from_slice(b"User-Agent: OpenNetLimit/1.3.1\r\n");
         }
         if !has_header("connection") {
             wire.extend_from_slice(b"Connection: close\r\n");

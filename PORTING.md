@@ -1,7 +1,7 @@
 # OpenNetLimit — Rust port status
 
-A Rust rewrite of [OpenNetLimit](https://github.com/SysAdminDoc/OpenNetLimit) v1.1.0 (MIT).
-The original C# source of that release is the reference for behaviour and wire formats.
+A Rust rewrite of [OpenNetLimit](https://github.com/SysAdminDoc/OpenNetLimit) v1.3.1 (MIT),
+versioned with upstream. The original C# source is the reference for behaviour and wire formats.
 
 ## Toolchain
 
@@ -46,6 +46,17 @@ Tests: **707 passing** (`cargo test --workspace`).
 
 ## Remaining gaps / TODOs
 
+- **1.3.1 backport in progress:** landed so far are the rule model additions (`PortFilter`
+  ranges and lists, `TrafficScope`, `note`, multi-stretch schedules, the `limitEachProcess`,
+  `includeChildren` and `skipPcLimit` flags, and their validation), the filled full-minute live
+  chart, remembered sort column, `onl help` exit code, the History tab (ranges, internet/local
+  totals, Top apps) and Rules tab layout, and the update check pointed at this repository.
+  Still to port: shared per-app limits across processes and packet pacing/fairness, wire-size
+  whole-PC accounting with ACKs, TLS-SNI domain matching, enforcement of the new rule fields,
+  security/service hardening (ProgramData ACLs, installing into Program Files, API host and pipe
+  checks, backup/restore), CLI parity (speed parsing, strict arguments, new subcommands), UI
+  polish (toasts with Undo, rule form sections, per-app icons, text size, connection log,
+  profiles and auto-pause) and the in-app updater.
 - **Not exercised live here (needs elevation + service install):** real WinDivert handle
   open/packet loop, driver unload/reload, SCM control of the installed Rust service, default
   `\\.\pipe\OpenNetLimit` from the Rust service, and UI interaction against a live engine. All
