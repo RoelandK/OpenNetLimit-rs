@@ -45,6 +45,7 @@ mod imp {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetUserDefaultUILanguage() -> u16;
+        fn GetLastError() -> Dword;
     }
 
     /// The Windows display language as a culture tag, for the languages the UI is translated to.
@@ -204,9 +205,43 @@ mod imp {
         result as usize > 32
     }
 
+    /// Starts a downloaded program (the update setup) elevated through the UAC prompt (`runas`).
+    /// `Ok(())` once Windows accepted the request; `Err(code)` holds the Win32 error code
+    /// (1223 when the UAC prompt was declined).
+    pub fn shell_execute_runas(path: &str) -> Result<(), u32> {
+        let op = wide("runas");
+        let file = wide(path);
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        let code = result as usize;
+        if code > 32 {
+            Ok(())
+        } else if code == 0 {
+            Err(unsafe { GetLastError() })
+        } else {
+            Err(code as u32)
+        }
+    }
+
     /// Starts a new copy of this program elevated through the UAC prompt (`runas`). Returns true
     /// when Windows accepted the request, in which case this non-elevated copy should exit.
     pub fn relaunch_as_admin() -> bool {
+        relaunch_as_admin_with_extra(&[])
+    }
+
+    /// Starts a new copy of this program elevated through the UAC prompt (`runas`), after this
+    /// process's own arguments and `extra` (used to hand a running power watch over to the
+    /// elevated copy). Returns true when Windows accepted the request, in which case this
+    /// non-elevated copy should exit.
+    pub fn relaunch_as_admin_with_extra(extra: &[String]) -> bool {
         let Ok(exe) = std::env::current_exe() else {
             return false;
         };
@@ -214,6 +249,7 @@ mod imp {
         let file = wide(&exe.to_string_lossy());
         let args: Vec<String> = std::env::args()
             .skip(1)
+            .chain(extra.iter().cloned())
             .map(|arg| {
                 if arg.contains(' ') || arg.contains('"') {
                     format!("\"{}\"", arg.replace('"', "\\\""))
@@ -258,6 +294,12 @@ mod imp {
     pub fn relaunch_as_admin() -> bool {
         false
     }
+    pub fn relaunch_as_admin_with_extra(_extra: &[String]) -> bool {
+        false
+    }
+    pub fn shell_execute_runas(_path: &str) -> Result<(), u32> {
+        Err(0)
+    }
     pub fn system_language_tag() -> &'static str {
         "en"
     }
@@ -267,6 +309,6 @@ mod imp {
 }
 
 pub use imp::{
-    is_admin, open_url, relaunch_as_admin, service_installed, show_in_folder, system_language_tag,
-    system_text_scale_percent,
+    is_admin, open_url, relaunch_as_admin, relaunch_as_admin_with_extra, service_installed, shell_execute_runas,
+    show_in_folder, system_language_tag, system_text_scale_percent,
 };

@@ -1,6 +1,6 @@
 //! Runtime localization: language selection, lookup in the embedded tables and `{0}` formatting.
 
-use crate::i18n::{strings_en, strings_es, strings_zh};
+use crate::i18n::{features::FEATURE_STRINGS, strings_en, strings_es, strings_zh};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Lang {
@@ -127,7 +127,7 @@ pub static EXTRA: &[(&str, &str, &str, &str)] = &[
     ("Settings_ShowWizard", "Open setup wizard", "Abrir asistente de configuración", "打开设置向导"),
     ("Settings_StayPaused", "Stay paused after restart", "Seguir en pausa tras reiniciar", "重启后保持暂停"),
     ("Settings_Title", "Settings & diagnostics", "Configuración y diagnóstico", "设置与诊断"),
-    ("Settings_UpdateHint", "Checks GitHub at most once a day for a new release. Nothing is downloaded or installed.", "Comprueba en GitHub como máximo una vez al día si hay una versión nueva. No se descarga ni instala nada.", "每天最多检查一次 GitHub 上是否有新版本。不会下载或安装任何内容。"),
+    ("Settings_UpdateHint", "Checks GitHub once a day for a new release. Nothing is downloaded until you select Update.", "Busca una versión nueva en GitHub una vez al día. No descarga nada hasta que selecciones Actualizar.", "每天在 GitHub 检查一次新版本。选择「更新」之前不会下载任何内容。"),
     ("Settings_UpdatesTitle", "Updates", "Actualizaciones", "更新"),
     ("Tab_Settings", "Settings", "Configuración", "设置"),
     ("Title_RuleEditor", "Rule", "Regla", "规则"),
@@ -273,12 +273,25 @@ fn lookup_in(entries: &'static [(&'static str, &'static str)], key: &str) -> Opt
         .map(|i| entries[i].1)
 }
 
+fn pick_language(lang: Lang, row: &'static (&'static str, &'static str, &'static str, &'static str)) -> Option<&'static str> {
+    match lang {
+        Lang::En => Some(row.1),
+        Lang::Es => Some(row.2),
+        Lang::Zh => Some(row.3),
+    }
+}
+
 fn lookup_extra(lang: Lang, key: &str) -> Option<&'static str> {
-    EXTRA.iter().find(|(k, _, _, _)| *k == key).map(|(_, en, es, zh)| match lang {
-        Lang::En => *en,
-        Lang::Es => *es,
-        Lang::Zh => *zh,
-    })
+    EXTRA
+        .iter()
+        .find(|(k, _, _, _)| *k == key)
+        .and_then(|row| pick_language(lang, row))
+        .or_else(|| {
+            FEATURE_STRINGS
+                .iter()
+                .find(|(k, _, _, _)| *k == key)
+                .and_then(|row| pick_language(lang, row))
+        })
 }
 
 /// Looks a string up in `lang`, falling back to English and then to the key itself.
@@ -338,6 +351,18 @@ pub fn fill_placeholders(template: &str, args: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_feature_string_has_all_three_languages() {
+        for (key, en, es, zh) in FEATURE_STRINGS {
+            assert!(!en.trim().is_empty(), "{key} has no English text");
+            assert!(!es.trim().is_empty(), "{key} has no Spanish text");
+            assert!(!zh.trim().is_empty(), "{key} has no Chinese text");
+            assert_ne!(en, es, "{key} Spanish is still English");
+            assert_ne!(en, zh, "{key} Chinese is still English");
+            assert_eq!(text(Lang::En, key), *en, "{key}");
+        }
+    }
 
     #[test]
     fn every_language_has_the_english_keys() {

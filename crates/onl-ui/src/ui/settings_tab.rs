@@ -15,7 +15,7 @@ use crate::worker::{Job, Mode};
 use eframe::egui::{self, Align, Color32, Layout, RichText, ScrollArea, Stroke, Ui};
 use std::time::Duration;
 
-pub const SECTION_COUNT: usize = 6;
+pub const SECTION_COUNT: usize = 9;
 
 fn section_key(index: usize) -> &'static str {
     match index {
@@ -24,7 +24,10 @@ fn section_key(index: usize) -> &'static str {
         2 => "Settings_UpdatesTitle",
         3 => "Settings_HistoryRetention",
         4 => "Settings_Service",
-        _ => "Settings_Diagnostics",
+        5 => "Settings_Diagnostics",
+        6 => "Settings_SectionAutoPause",
+        7 => "Settings_SectionMetered",
+        _ => "Settings_SectionBackup",
     }
 }
 
@@ -138,7 +141,7 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                             ),
                             3 => history_retention_card(app, ui, &p, lang, &mut save_history),
                             4 => service_card(app, ui, &p, lang, &mut send_demo, &mut reconnect),
-                            _ => diagnostics_card(
+                            5 => diagnostics_card(
                                 app,
                                 ui,
                                 &p,
@@ -148,6 +151,9 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                                 &mut open_wizard,
                                 &mut open_data,
                             ),
+                            6 => crate::ui::service_settings_ui::auto_pause_card(app, ui, &p, lang),
+                            7 => crate::ui::service_settings_ui::metered_card(app, ui, &p, lang),
+                            _ => crate::ui::service_settings_ui::backup_card(app, ui, &p, lang),
                         });
                     }
                     if scroll_target.is_none() {
@@ -189,7 +195,7 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
         app.request_update_check();
     }
     if open_release {
-        win_ffi::open_url(onl_core::update_checker::RELEASES_PAGE);
+        app.open_update_dialog();
     }
     if diagnose {
         app.diagnostics_working = true;
@@ -332,7 +338,7 @@ fn engine_card(
             }
             if let Some(s) = &status {
                 if paused {
-                    if let Some(detail) = paused_detail(s) {
+                    if let Some(detail) = paused_detail(lang, s) {
                         ui.add(egui::Label::new(RichText::new(detail).size(11.5).color(p.muted)).truncate());
                     }
                 } else if let Some(err) = s.engine_error.as_deref().filter(|e| !e.trim().is_empty()) {
@@ -411,7 +417,7 @@ fn updates_card(
                 );
                 if ui
                     .add(primary_button(p, label))
-                    .on_hover_text(text(lang, "Update_Available_Tooltip"))
+                    .on_hover_text(text(lang, "Update_Available_OpenHint"))
                     .clicked()
                 {
                     *open_release = true;

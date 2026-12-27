@@ -4,6 +4,7 @@ use crate::app_info::AppInfoCache;
 use crate::engine_pause::paused_detail;
 use crate::history::{self, HistoryEntry, ALL_PROCESSES};
 use crate::localization::{format as tr, text, Lang};
+use crate::power_watch::TransferPowerWatch;
 use crate::process_pins::ProcessPins;
 use crate::process_view::{
     self, sort_rows, update_connections, PcLimitCard, ProcessRow, RowOverride, SortColumn, SortDirection,
@@ -17,6 +18,9 @@ use crate::speed::{self, RateDisplayUnit};
 use crate::speed_window::{SpeedWindow, SpeedWindowContent};
 use crate::toast::{Toast, ToastState};
 use crate::ui;
+use crate::ui::profiles_ui::ProfilesStateUi;
+use crate::ui::service_settings_ui::ServiceSettingsUi;
+use crate::ui::update_ui::UpdateUiState;
 use crate::win_ffi;
 use crate::worker::{
     self, BackendInfo, Event, HistoryRequest, Job, Mode, PollData, PollRequest, RulesData, WorkerHandle,
@@ -381,7 +385,7 @@ pub struct OnlApp {
     pub settings_saved_message: Option<Instant>,
     /// Section list on the left of Settings: the active section and the last drawn top of each card.
     pub settings_active_section: usize,
-    pub settings_tops: [f32; 6],
+    pub settings_tops: [f32; crate::ui::settings_tab::SECTION_COUNT],
     /// The chosen speed unit (bytes/s or bits/s), used everywhere speeds show.
     pub speed_unit: RateDisplayUnit,
     /// The saved text size pick (None follows Windows' Accessibility text size).
@@ -398,6 +402,14 @@ pub struct OnlApp {
     pub app_icons: HashMap<String, egui::TextureHandle>,
     /// Expanded app groups in the Applications list (group keys).
     pub expanded_groups: HashSet<String>,
+
+    // Service-side features with UI: rule profiles, auto-pause / metered networks / backup,
+    // power watch and the in-app updater.
+    pub profiles_ui: ProfilesStateUi,
+    pub service_settings: ServiceSettingsUi,
+    pub power_watch: TransferPowerWatch,
+    pub power_watch_dialog: Option<crate::power_watch::PowerWatchDialogState>,
+    pub update_ui: UpdateUiState,
 
     // Dialogs / overlays
     pub set_limit: Option<SetLimitState>,
@@ -466,6 +478,12 @@ impl OnlApp {
             .unwrap_or((SortColumn::Download, SortDirection::Descending));
         let worker_handle = worker::spawn();
         let tray = crate::tray::Tray::start(worker_handle.tx.clone());
+        // A copy launched as administrator takes over a power watch from the window it replaces.
+        let hand_over = crate::ui::power_watch_ui::arguments_hand_over();
+        let mut power_watch = TransferPowerWatch::for_main_window();
+        if let Some(watch) = &hand_over {
+            power_watch.take_over(watch.config.clone(), watch.armed);
+        }
         let mut app = Self {
             worker: worker_handle,
             lang,
@@ -565,7 +583,7 @@ impl OnlApp {
             },
             settings_saved_message: None,
             settings_active_section: 0,
-            settings_tops: [0.0; 6],
+            settings_tops: [0.0; crate::ui::settings_tab::SECTION_COUNT],
             speed_unit,
             text_size_choice,
             text_size_percent,
@@ -576,8 +594,18 @@ impl OnlApp {
             app_info: AppInfoCache::new(),
             app_icons: HashMap::new(),
             expanded_groups: HashSet::new(),
+            profiles_ui: ProfilesStateUi::default(),
+            service_settings: ServiceSettingsUi::default(),
+            power_watch,
+            power_watch_dialog: None,
+            update_ui: UpdateUiState::default(),
             set_limit: None,
-            wizard: if settings::is_first_run() { Some(WizardState::default()) } else { None },
+            // A power watch taken over from an elevated restart skips the wizard, as upstream does.
+            wizard: if settings::is_first_run() && hand_over.is_none() {
+                Some(WizardState::default())
+            } else {
+                None
+            },
             notice: None,
             _single_instance: Some(guard),
             last_poll: now - Duration::from_secs(5),
@@ -615,7 +643,12 @@ impl OnlApp {
     /// Relaunches this program elevated through the UAC prompt and closes this window when
     /// Windows accepts the request.
     pub fn relaunch_as_admin(&mut self, ctx: &egui::Context) {
-        if win_ffi::relaunch_as_admin() {
+        let extra: Vec<String> = self
+            .power_watch
+            .hand_over()
+            .map(|watch| watch.to_arguments())
+            .unwrap_or_default();
+        if win_ffi::relaunch_as_admin_with_extra(&extra) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else {
             self.diagnostics_message = Some((text(self.lang, "AdminBanner_RestartFailed"), true));
@@ -896,7 +929,10 @@ impl OnlApp {
     pub fn status_detail(&self) -> Option<String> {
         let status = self.last_status.as_ref()?;
         if status.paused {
-            return Some(paused_detail(status).unwrap_or_else(|| text(self.lang, "Status_Paused_Detail")));
+            return Some(
+                paused_detail(self.lang, status)
+                    .unwrap_or_else(|| text(self.lang, "Status_Paused_Detail")),
+            );
         }
         if !status.running {
             return Some(match status.engine_error.as_deref().filter(|e| !e.trim().is_empty()) {
@@ -950,11 +986,16 @@ impl OnlApp {
         }
         self.tab = tab;
         match tab {
-            Tab::Rules => self.refresh_rules(),
+            Tab::Rules => {
+                self.refresh_rules();
+                self.request_profiles();
+            }
             Tab::History => self.request_history(),
             Tab::Settings => {
                 self.reset_settings_draft();
                 self.request_history_retention();
+                self.request_service_management();
+                self.request_profiles();
             }
             Tab::ConnectionLog => self.request_connection_log(),
             _ => {}
@@ -1005,14 +1046,14 @@ impl OnlApp {
     }
 
     /// Puts a toast beside the tabs.
-    fn show_toast(&mut self, message: String, is_error: bool, has_undo: bool) {
+    pub(crate) fn show_toast(&mut self, message: String, is_error: bool, has_undo: bool) {
         let mut toast = if is_error { Toast::error(message) } else { Toast::info(message) };
         toast.has_undo = has_undo && !is_error;
         self.toast.show(toast, Instant::now());
     }
 
     /// Shows the in-app notice and its tray balloon.
-    fn set_notice(&mut self, notice: Notice) {
+    pub(crate) fn set_notice(&mut self, notice: Notice) {
         if let Some(tray) = &self.tray {
             tray.show_balloon(&notice.title, &notice.body, notice.warning);
         }
@@ -1204,6 +1245,7 @@ impl OnlApp {
             }
             Event::RulesChanged { msg, is_error, reload: _ } => {
                 let had_pending_undo = self.pending_undo.is_some();
+                let was_restore_undo = msg.key == "Setup_RestoreUndone";
                 let text_msg = msg.resolve(self.lang);
                 self.rules_message = Some((msg, is_error));
                 if self.pending_undo.is_some() {
@@ -1216,6 +1258,10 @@ impl OnlApp {
                 // A deleted rule or alert offers Undo beside the tabs until it's used or covered.
                 let has_undo = !is_error && had_pending_undo && self.undo.is_some();
                 self.show_toast(text_msg, is_error, has_undo);
+                if was_restore_undo {
+                    self.request_service_management();
+                    self.request_profiles();
+                }
             }
             Event::AppOutcome { outcome, row } => {
                 self.apply_row_override(row);
@@ -1246,6 +1292,7 @@ impl OnlApp {
                 if let Some(status) = status {
                     self.stay_paused = status.stay_paused;
                     self.active_rule_count = status.active_rules;
+                    self.on_profile_status(&status);
                     self.last_status = Some(status);
                 }
             }
@@ -1286,6 +1333,23 @@ impl OnlApp {
                     self.export_text = Some(ExportTextState { text });
                 }
             }
+            Event::Profiles { result } => self.handle_profiles(result),
+            Event::ProfileCommandDone { result, toast } => self.handle_profile_command_done(result, toast),
+            Event::Management { auto_pause, auto_pause_error, metered, metered_error } => {
+                self.handle_management(auto_pause, auto_pause_error, metered, metered_error)
+            }
+            Event::AutoPauseSaved { result } => self.handle_auto_pause_saved(result),
+            Event::MeteredSaved { result } => self.handle_metered_saved(result),
+            Event::BackupSaved { result } => self.handle_backup_saved(result),
+            Event::RestorePreview { path, file_name, result } => {
+                self.handle_restore_preview(path, file_name, result)
+            }
+            Event::RestoreDone { file_name, result, before_backup } => {
+                self.handle_restore_done(file_name, result, before_backup)
+            }
+            Event::UpdateReleaseNotes { result } => self.handle_release_notes(result),
+            Event::UpdateInstallProgress { progress } => self.handle_update_progress(progress),
+            Event::UpdateInstallDone { outcome } => self.handle_update_done(outcome),
         }
     }
 
@@ -1334,7 +1398,12 @@ impl OnlApp {
         self.rules_loaded = false;
         self.alerts_loaded = false;
         self.rules_pending = false;
+        self.profiles_ui.reset();
+        self.service_settings.reset();
         self.refresh_rules();
+        if self.tab == Tab::Rules {
+            self.request_profiles();
+        }
         if self.tab == Tab::History {
             self.request_history();
         } else if self.tab == Tab::ConnectionLog {
@@ -1342,6 +1411,10 @@ impl OnlApp {
         } else if self.tab == Tab::Settings {
             self.history_retention_draft = self.history_retention_current();
             self.request_history_retention();
+        }
+        if self.tab == Tab::Settings {
+            self.request_service_management();
+            self.request_profiles();
         }
     }
 
@@ -1400,6 +1473,7 @@ impl OnlApp {
             self.stay_paused = status.stay_paused;
             let reported_overruns = status.limit_overruns.clone();
             self.last_status = Some(status.clone());
+            self.on_profile_status(status);
             let fresh = crate::overrun::observe_overruns(
                 &reported_overruns,
                 &mut self.seen_overrun_keys,
@@ -1423,6 +1497,7 @@ impl OnlApp {
             self.total_up = snapshot.total_upload_bytes_per_second;
             push_sample(&mut self.chart_down, snapshot.total_download_bytes_per_second as f64);
             push_sample(&mut self.chart_up, snapshot.total_upload_bytes_per_second as f64);
+            crate::ui::power_watch_ui::on_poll(self, &snapshot.processes);
             let hold = self.rows.iter().any(|r| r.is_editing_limit);
             let previous_order: Vec<String> = if hold && !self.pin_overview {
                 self.rows.iter().map(process_view::row_order_key).collect()

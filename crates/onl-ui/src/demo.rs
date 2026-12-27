@@ -43,6 +43,9 @@ pub struct DemoService {
     pub stay_paused: bool,
     pub network: NetworkState,
     pub history: HistoryRetention,
+    pub profiles: ProfilesState,
+    pub auto_pause: AutoPauseConfig,
+    pub metered: MeteredNetworks,
     started_at: DateTime<Utc>,
     tick: u64,
     processes: Vec<DemoProcess>,
@@ -203,6 +206,14 @@ impl DemoService {
             held_packets: 14,
         }];
 
+        let mut triggers = HashMap::new();
+        triggers.insert(
+            "Gaming".to_string(),
+            ProfileTriggers {
+                programs: vec!["steam".into()],
+                networks: vec![],
+            },
+        );
         let mut demo = Self {
             rules,
             alerts,
@@ -217,6 +228,18 @@ impl DemoService {
             stay_paused: false,
             network: NetworkState { metered_by_user: None, metered: false, network_names: vec!["Home WiFi".into()] },
             history: HistoryRetention { hourly_days: 90, daily_days: 365 },
+            profiles: ProfilesState {
+                active_profile: "Default".into(),
+                profiles: vec!["Default".into(), "Gaming".into()],
+                automatic: Some(true),
+                triggers,
+                pc_limits: HashMap::new(),
+            },
+            auto_pause: AutoPauseConfig {
+                enabled: true,
+                processes: vec![],
+            },
+            metered: MeteredNetworks { names: vec![] },
             started_at: now - Duration::hours(2),
             tick: 0,
             processes,
@@ -238,7 +261,7 @@ impl DemoService {
     /// Recomputes each demo process's effective limits, block state and priority from the rules.
     fn apply_effective(&mut self) {
         let now = Utc::now();
-        let network = self.network.clone();
+        let network = self.effective_network();
         let used_snapshot = self.quota_used.clone();
         for spec in &mut self.processes {
             let mut blocked = false;
@@ -332,13 +355,252 @@ impl DemoService {
         self.apply_effective();
     }
 
+    /// The current network with the user's metered list applied.
+    fn effective_network(&self) -> NetworkState {
+        self.metered
+            .apply_to(Some(self.network.clone()))
+            .unwrap_or_else(|| self.network.clone())
+    }
+
+    /// The profile automatic switching picks now, and what chose it.
+    fn effective_profile(&self) -> (String, ProfileChoice) {
+        if self.profiles.is_automatic() {
+            let running: std::collections::HashSet<String> = self
+                .processes
+                .iter()
+                .map(|p| p.info.process_name.clone())
+                .collect();
+            let network = self.effective_network();
+            if let Some((name, choice)) = self
+                .profiles
+                .find_triggered(|| running.clone(), Some(&network))
+            {
+                return (name, choice);
+            }
+            return (
+                self.profiles.active_profile.clone(),
+                ProfileChoice::new(ProfileChooser::Nothing),
+            );
+        }
+        (
+            self.profiles.active_profile.clone(),
+            ProfileChoice::new(ProfileChooser::Hand),
+        )
+    }
+
+    fn profiles_snapshot(&self) -> ProfilesSnapshot {
+        let (active, choice) = self.effective_profile();
+        let summaries = self
+            .profiles
+            .profiles
+            .iter()
+            .map(|name| {
+                let triggers = self.profiles.triggers_of(name);
+                let rule_count = self
+                    .rules
+                    .iter()
+                    .filter(|rule| {
+                        rule.profile_name
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|profile| profile.eq_ignore_ascii_case(name))
+                    })
+                    .count() as i32;
+                ProfileSummary {
+                    name: name.clone(),
+                    is_active: name.eq_ignore_ascii_case(&active),
+                    is_default: ProfilesState::is_default_name(name),
+                    rule_count,
+                    programs: triggers.programs,
+                    networks: triggers.networks,
+                    pc_limit: self.profiles.pc_limit_of(name),
+                }
+            })
+            .collect();
+        ProfilesSnapshot {
+            active_profile: active,
+            profiles: summaries,
+            automatic: self.profiles.is_automatic(),
+            choice: Some(choice),
+        }
+    }
+
+    fn setup_counts(&self) -> SetupCounts {
+        SetupCounts {
+            rules: self.rules.len() as i32,
+            alerts: self.alerts.len() as i32,
+            profiles: self.profiles.profiles.len() as i32,
+            pc_limit: !self.pc_limit.is_off(),
+            auto_pause_programs: self.auto_pause.processes.len() as i32,
+            ask_mode: self.ask_enabled,
+            metered_networks: self.metered.names.len() as i32,
+        }
+    }
+
+    fn backup_json(&self) -> String {
+        json!({
+            "version": 1,
+            "rules": self.rules,
+            "alerts": self.alerts,
+            "profiles": self.profiles,
+            "pcLimit": self.pc_limit,
+            "autoPause": self.auto_pause.normalized(),
+            "askMode": { "enabled": self.ask_enabled },
+            "meteredNetworks": self.metered.normalized(),
+        })
+        .to_string()
+    }
+
+    /// Check or apply a setup backup, mirroring the service's `SetupBackup` checks.
+    fn restore_backup(&mut self, payload: &str, preview: bool) -> Result<RestoreResult, String> {
+        const SECTIONS: [&str; 7] = [
+            "rules",
+            "alerts",
+            "profiles",
+            "pcLimit",
+            "autoPause",
+            "askMode",
+            "meteredNetworks",
+        ];
+        let value: Value = serde_json::from_str(payload).map_err(|e| format!("invalid JSON: {e}"))?;
+        if value.is_array() {
+            return Err("This file holds rules and nothing else. Use Import on the Rules tab or `onl rules import` for it.".to_string());
+        }
+        let file = value
+            .as_object()
+            .ok_or_else(|| "This isn't a backup of the setup. A backup says its version.".to_string())?;
+        let version = file
+            .get("version")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| "This isn't a backup of the setup. A backup says its version.".to_string())?;
+        if version < 1 {
+            return Err("This isn't a backup of the setup. A backup says its version.".to_string());
+        }
+        if version > 1 {
+            return Err("This backup comes from a newer version of OpenNetLimit. Update this one first.".to_string());
+        }
+        if let Some((unknown, _)) = file
+            .iter()
+            .find(|(key, _)| key.as_str() != "version" && !SECTIONS.contains(&key.as_str()))
+        {
+            return Err(format!(
+                "A backup has no section \"{unknown}\". It can have {}.",
+                SECTIONS.join(", ")
+            ));
+        }
+        if SECTIONS
+            .iter()
+            .all(|name| file.get(*name).is_none_or(Value::is_null))
+        {
+            return Err("There's nothing in this backup to restore.".to_string());
+        }
+
+        let before = self.setup_counts();
+        let mut after = before;
+        let mut new_rules: Option<Vec<BandwidthRule>> = None;
+        let mut new_alerts: Option<Vec<BandwidthAlertRule>> = None;
+        let mut new_profiles: Option<ProfilesState> = None;
+        let mut new_pc_limit: Option<WholePcLimit> = None;
+        let mut new_auto_pause: Option<AutoPauseConfig> = None;
+        let mut new_ask: Option<bool> = None;
+        let mut new_metered: Option<MeteredNetworks> = None;
+        let section_error = |name: &str, problem: String| {
+            format!("Nothing was restored, because {name} in the backup can't be used: {problem}")
+        };
+        if let Some(raw) = file.get("rules").filter(|v| !v.is_null()) {
+            let rules: Vec<BandwidthRule> = serde_json::from_value(raw.clone())
+                .map_err(|e| section_error("rules", e.to_string()))?;
+            after.rules = rules.len() as i32;
+            new_rules = Some(rules);
+        }
+        if let Some(raw) = file.get("alerts").filter(|v| !v.is_null()) {
+            let alerts: Vec<BandwidthAlertRule> = serde_json::from_value(raw.clone())
+                .map_err(|e| section_error("alerts", e.to_string()))?;
+            after.alerts = alerts.len() as i32;
+            new_alerts = Some(alerts);
+        }
+        if let Some(raw) = file.get("profiles").filter(|v| !v.is_null()) {
+            let profiles: ProfilesState = serde_json::from_value(raw.clone())
+                .map_err(|e| section_error("profiles", e.to_string()))?;
+            let profiles = profiles.normalized();
+            after.profiles = profiles.profiles.len() as i32;
+            new_profiles = Some(profiles);
+        }
+        if let Some(raw) = file.get("pcLimit").filter(|v| !v.is_null()) {
+            let limit = WholePcLimit::parse(&raw.to_string())
+                .map_err(|e| section_error("pcLimit", e))?;
+            if let Some(problem) = limit.problem() {
+                return Err(section_error("pcLimit", problem.to_string()));
+            }
+            after.pc_limit = !limit.is_off();
+            new_pc_limit = Some(limit);
+        }
+        if let Some(raw) = file.get("autoPause").filter(|v| !v.is_null()) {
+            let config = AutoPauseConfig::apply_json(&raw.to_string(), &AutoPauseConfig::default())
+                .map_err(|e| section_error("autoPause", e))?
+                .normalized();
+            after.auto_pause_programs = config.processes.len() as i32;
+            new_auto_pause = Some(config);
+        }
+        if let Some(raw) = file.get("askMode").filter(|v| !v.is_null()) {
+            let enabled = raw
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            after.ask_mode = enabled;
+            new_ask = Some(enabled);
+        }
+        if let Some(raw) = file.get("meteredNetworks").filter(|v| !v.is_null()) {
+            let networks = MeteredNetworks::parse(&raw.to_string())
+                .map_err(|e| section_error("meteredNetworks", e))?;
+            after.metered_networks = networks.names.len() as i32;
+            new_metered = Some(networks);
+        }
+        let result = RestoreResult {
+            preview,
+            before,
+            after,
+        };
+        if preview {
+            return Ok(result);
+        }
+        if let Some(rules) = new_rules {
+            self.rules = rules;
+        }
+        if let Some(alerts) = new_alerts {
+            self.alerts = alerts;
+        }
+        if let Some(profiles) = new_profiles {
+            self.profiles = profiles;
+        }
+        if let Some(limit) = new_pc_limit {
+            self.pc_limit = limit;
+        }
+        if let Some(config) = new_auto_pause {
+            self.auto_pause = config;
+        }
+        if let Some(enabled) = new_ask {
+            self.ask_enabled = enabled;
+            if !enabled {
+                self.pending.clear();
+            }
+        }
+        if let Some(networks) = new_metered {
+            self.metered = networks;
+        }
+        self.touch();
+        Ok(result)
+    }
+
     fn status(&self) -> DiagnosticInfo {
         let now = Utc::now();
+        let network = self.effective_network();
         let active_rules = self
             .rules
             .iter()
-            .filter(|r| r.is_active_at(now, Some(&self.network)))
+            .filter(|r| r.is_active_at(now, Some(&network)))
             .count() as i32;
+        let (active_profile, profile_choice) = self.effective_profile();
         DiagnosticInfo {
             protocol_version: onl_core::ipc::PROTOCOL_VERSION,
             running: !self.paused,
@@ -349,7 +611,9 @@ impl DemoService {
             changes_refused: None,
             active_flows: self.processes.iter().map(|p| p.info.active_connection_count).sum(),
             active_rules,
-            network: Some(self.network.clone()),
+            active_profile,
+            profile_choice: Some(profile_choice),
+            network: Some(network),
             packets_delayed: 18432,
             packets_dropped: 512,
             packets_sent: 9_000_000,
@@ -647,6 +911,22 @@ fn error_reply(message: &str) -> String {
     json!({ "error": message }).to_string()
 }
 
+fn demo_profile_name(payload: &str) -> Option<String> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{') {
+        let value: Value = serde_json::from_str(trimmed).ok()?;
+        value
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn parse_uuid(payload: &str) -> Option<Uuid> {
     let trimmed = payload.trim();
     match serde_json::from_str::<Value>(trimmed) {
@@ -939,6 +1219,190 @@ impl DemoService {
                 }
                 Err(e) => error_reply(&format!("invalid answer: {e}")),
             },
+            "AUTO_PAUSE" => serde_json::to_string(&self.auto_pause.normalized()).unwrap_or_else(|_| "{}".into()),
+            "SET_AUTO_PAUSE" => {
+                let current = self.auto_pause.clone();
+                match AutoPauseConfig::apply_json(payload, &current) {
+                    Ok(config) => {
+                        self.auto_pause = config.normalized();
+                        serde_json::to_string(&self.auto_pause).unwrap_or_else(|_| "{}".into())
+                    }
+                    Err(e) => error_reply(&e),
+                }
+            }
+            "METERED_NETWORKS" => serde_json::to_string(&self.metered.normalized()).unwrap_or_else(|_| "{}".into()),
+            "SET_METERED_NETWORKS" => match MeteredNetworks::parse(payload) {
+                Ok(networks) => {
+                    self.metered = networks.normalized();
+                    self.apply_effective();
+                    serde_json::to_string(&self.metered).unwrap_or_else(|_| "{}".into())
+                }
+                Err(e) => error_reply(&e),
+            },
+            "PROFILES" => serde_json::to_string(&self.profiles_snapshot()).unwrap_or_else(|_| "{}".into()),
+            "ADD_PROFILE" => match demo_profile_name(payload) {
+                Some(raw) => match ProfilesState::try_normalize_name(&raw) {
+                    Ok(name) => {
+                        if self.profiles.profiles.iter().any(|p| p.eq_ignore_ascii_case(&name)) {
+                            error_reply(&format!("There's already a profile called {name}."))
+                        } else if self.profiles.profiles.len() >= ProfilesState::MAX_PROFILES {
+                            error_reply(&format!(
+                                "there can't be more than {} profiles",
+                                ProfilesState::MAX_PROFILES
+                            ))
+                        } else {
+                            self.profiles.profiles.push(name);
+                            serde_json::to_string(&self.profiles_snapshot()).unwrap_or_else(|_| "{}".into())
+                        }
+                    }
+                    Err(e) => error_reply(&e),
+                },
+                None => error_reply("profile name is required"),
+            },
+            "USE_PROFILE" => {
+                let parsed: Value = if payload.trim_start().starts_with('{') {
+                    serde_json::from_str(payload).unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                };
+                let automatic = parsed.get("automatic").and_then(Value::as_bool) == Some(true)
+                    && parsed.get("name").and_then(Value::as_str).is_none();
+                if automatic || payload.trim() == "/" {
+                    self.profiles.automatic = Some(true);
+                    serde_json::to_string(&self.profiles_snapshot()).unwrap_or_else(|_| "{}".into())
+                } else {
+                    let name = parsed
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| (!payload.trim().is_empty()).then(|| payload.trim().to_string()));
+                    match name {
+                        Some(name) => match self
+                            .profiles
+                            .profiles
+                            .iter()
+                            .find(|profile| profile.eq_ignore_ascii_case(name.trim()))
+                            .cloned()
+                        {
+                            Some(found) => {
+                                self.profiles.active_profile = found;
+                                self.profiles.automatic = Some(false);
+                                serde_json::to_string(&self.profiles_snapshot()).unwrap_or_else(|_| "{}".into())
+                            }
+                            None => error_reply("profile not found"),
+                        },
+                        None => error_reply("profile name is required"),
+                    }
+                }
+            }
+            "DELETE_PROFILE" => match demo_profile_name(payload) {
+                Some(raw) => {
+                    if ProfilesState::is_default_name(&raw) {
+                        return error_reply("the Default profile can't be deleted");
+                    }
+                    match self
+                        .profiles
+                        .profiles
+                        .iter()
+                        .position(|profile| profile.eq_ignore_ascii_case(raw.trim()))
+                        .map(|index| self.profiles.profiles.remove(index))
+                    {
+                        Some(removed) => {
+                            self.profiles
+                                .triggers
+                                .retain(|key, _| !key.eq_ignore_ascii_case(&removed));
+                            self.profiles
+                                .pc_limits
+                                .retain(|key, _| !key.eq_ignore_ascii_case(&removed));
+                            if self.profiles.active_profile.eq_ignore_ascii_case(&removed) {
+                                self.profiles.active_profile =
+                                    ProfilesState::DEFAULT_PROFILE_NAME.to_string();
+                            }
+                            serde_json::to_string(&self.profiles_snapshot()).unwrap_or_else(|_| "{}".into())
+                        }
+                        None => error_reply("profile not found"),
+                    }
+                }
+                None => error_reply("profile name is required"),
+            },
+            "SET_PROFILE_TRIGGERS" => {
+                let parsed: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
+                let name = parsed
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let Some(canonical) = self
+                    .profiles
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.eq_ignore_ascii_case(&name))
+                    .cloned()
+                else {
+                    return error_reply("profile not found");
+                };
+                let current = self.profiles.triggers_of(&canonical);
+                match ProfileTriggers::apply(payload, &current) {
+                    Ok(triggers) => {
+                        self.profiles
+                            .triggers
+                            .retain(|key, _| !key.eq_ignore_ascii_case(&canonical));
+                        if !triggers.is_empty() {
+                            self.profiles.triggers.insert(canonical, triggers);
+                        }
+                        serde_json::to_string(&self.profiles_snapshot()).unwrap_or_else(|_| "{}".into())
+                    }
+                    Err(e) => error_reply(&e),
+                }
+            }
+            "SET_PROFILE_PC_LIMIT" => {
+                let parsed: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
+                let Some(obj) = parsed.as_object() else {
+                    return error_reply("send the profile's limit, or null for none of its own");
+                };
+                let name = obj.get("name").and_then(Value::as_str).map(str::trim).unwrap_or("");
+                let Some(canonical) = self
+                    .profiles
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.eq_ignore_ascii_case(name))
+                    .cloned()
+                else {
+                    return error_reply("profile not found");
+                };
+                let Some(limit_value) = obj.get("limit") else {
+                    return error_reply("send the profile's limit, or null for none of its own");
+                };
+                if limit_value.is_null() {
+                    self.profiles
+                        .pc_limits
+                        .retain(|key, _| !key.eq_ignore_ascii_case(&canonical));
+                } else {
+                    match WholePcLimit::parse(&limit_value.to_string()) {
+                        Ok(limit) => {
+                            if let Some(problem) = limit.problem() {
+                                return error_reply(problem);
+                            }
+                            self.profiles
+                                .pc_limits
+                                .retain(|key, _| !key.eq_ignore_ascii_case(&canonical));
+                            self.profiles.pc_limits.insert(canonical, limit);
+                        }
+                        Err(e) => return error_reply(&e),
+                    }
+                }
+                serde_json::to_string(&self.profiles_snapshot()).unwrap_or_else(|_| "{}".into())
+            }
+            "BACKUP" => self.backup_json(),
+            "PREVIEW_RESTORE" => match self.restore_backup(payload, true) {
+                Ok(result) => serde_json::to_string(&result).unwrap_or_else(|_| "{}".into()),
+                Err(e) => error_reply(&e),
+            },
+            "RESTORE" => match self.restore_backup(payload, false) {
+                Ok(result) => serde_json::to_string(&result).unwrap_or_else(|_| "{}".into()),
+                Err(e) => error_reply(&e),
+            },
             "VERIFY_PROCESS" | "GEOIP" | "RELOAD_PLUGINS" | "SET_API_KEY" | "CLEAR_API_KEY" => {
                 error_reply("not available in demo mode")
             }
@@ -1080,5 +1544,137 @@ mod tests {
 
         assert!(demo.execute(r#"SET_HISTORY {"dailyDays":7}"#).contains("90 to 3650"));
         assert!(demo.execute(r#"SET_HISTORY {"nope":1}"#).contains("no field"));
+    }
+
+    #[test]
+    fn demo_profiles_commands_and_auto_choice() {
+        let mut demo = DemoService::new();
+        let status: DiagnosticInfo = serde_json::from_str(&demo.execute("STATUS")).unwrap();
+        // The sample has steam running, which the Gaming profile's triggers pick.
+        assert_eq!(status.active_profile, "Gaming");
+        assert_eq!(
+            status.profile_choice.as_ref().map(|choice| choice.by),
+            Some(ProfileChooser::Program)
+        );
+        let snapshot: ProfilesSnapshot = serde_json::from_str(&demo.execute("PROFILES")).unwrap();
+        assert!(snapshot.automatic);
+        assert_eq!(snapshot.profiles.len(), 2);
+        assert!(snapshot.profiles.iter().any(|p| p.name == "Gaming" && p.is_active));
+
+        // Picking a profile by hand turns automatic switching off.
+        let snapshot: ProfilesSnapshot = serde_json::from_str(&demo.execute(r#"USE_PROFILE {"name":"Default"}"#)).unwrap();
+        assert_eq!(snapshot.active_profile, "Default");
+        assert!(!snapshot.automatic);
+        let status: DiagnosticInfo = serde_json::from_str(&demo.execute("STATUS")).unwrap();
+        assert_eq!(status.active_profile, "Default");
+        assert_eq!(status.profile_choice.as_ref().map(|c| c.by), Some(ProfileChooser::Hand));
+
+        // Creating, editing triggers and a profile whole-PC limit.
+        let snapshot: ProfilesSnapshot = serde_json::from_str(&demo.execute(r#"ADD_PROFILE {"name":"Work"}"#)).unwrap();
+        assert!(snapshot.profiles.iter().any(|p| p.name == "Work"));
+        assert!(demo.execute(r#"ADD_PROFILE {"name":"work"}"#).contains("error"));
+        assert!(demo.execute(r#"ADD_PROFILE {"name":"bad/name"}"#).contains("error"));
+        let snapshot: ProfilesSnapshot = serde_json::from_str(&demo.execute(
+            r#"SET_PROFILE_TRIGGERS {"name":"Work","programs":["teams.exe"],"networks":["Office"]}"#,
+        ))
+        .unwrap();
+        let work = snapshot.profiles.iter().find(|p| p.name == "Work").unwrap();
+        assert_eq!(work.programs, vec!["teams"]);
+        assert_eq!(work.networks, vec!["Office"]);
+        assert!(demo.execute(r#"SET_PROFILE_TRIGGERS {"name":"Work","programs":["C:\\x.exe"]}"#).contains("error"));
+        let snapshot: ProfilesSnapshot = serde_json::from_str(&demo.execute(
+            r#"SET_PROFILE_PC_LIMIT {"name":"Work","limit":{"downloadBytesPerSecond":1048576}}"#,
+        ))
+        .unwrap();
+        let work = snapshot.profiles.iter().find(|p| p.name == "Work").unwrap();
+        assert_eq!(work.pc_limit.unwrap().download_bytes_per_second, 1048576);
+        let snapshot: ProfilesSnapshot = serde_json::from_str(&demo.execute(
+            r#"SET_PROFILE_PC_LIMIT {"name":"Work","limit":null}"#,
+        ))
+        .unwrap();
+        assert!(snapshot.profiles.iter().find(|p| p.name == "Work").unwrap().pc_limit.is_none());
+
+        // Automatic switching back on, then deleting Work.
+        let snapshot: ProfilesSnapshot = serde_json::from_str(&demo.execute(r#"USE_PROFILE {"automatic":true}"#)).unwrap();
+        assert!(snapshot.automatic);
+        let snapshot: ProfilesSnapshot = serde_json::from_str(&demo.execute(r#"DELETE_PROFILE {"name":"Work"}"#)).unwrap();
+        assert!(!snapshot.profiles.iter().any(|p| p.name == "Work"));
+        assert!(demo.execute(r#"DELETE_PROFILE {"name":"Default"}"#).contains("error"));
+    }
+
+    #[test]
+    fn demo_auto_pause_and_metered_networks_commands() {
+        let mut demo = DemoService::new();
+        let config: AutoPauseConfig = serde_json::from_str(&demo.execute("AUTO_PAUSE")).unwrap();
+        assert!(config.enabled && config.processes.is_empty());
+        let config: AutoPauseConfig = serde_json::from_str(&demo.execute(
+            r#"SET_AUTO_PAUSE {"enabled":false,"processes":["vgc.exe","cod"]}"#,
+        ))
+        .unwrap();
+        assert!(!config.enabled);
+        assert_eq!(config.processes, vec!["vgc", "cod"]);
+        // Partial update keeps the fields that weren't sent.
+        let config: AutoPauseConfig = serde_json::from_str(&demo.execute(r#"SET_AUTO_PAUSE {"enabled":true}"#)).unwrap();
+        assert!(config.enabled);
+        assert_eq!(config.processes, vec!["vgc", "cod"]);
+        assert!(demo.execute(r#"SET_AUTO_PAUSE {"processes":["C:\\game.exe"]}"#).contains("error"));
+
+        let networks: MeteredNetworks = serde_json::from_str(&demo.execute("METERED_NETWORKS")).unwrap();
+        assert!(networks.names.is_empty());
+        let networks: MeteredNetworks = serde_json::from_str(&demo.execute(
+            r#"SET_METERED_NETWORKS {"names":[" Home WiFi ","home wifi","My phone"]}"#,
+        ))
+        .unwrap();
+        assert_eq!(networks.names, vec!["Home WiFi", "My phone"]);
+        // The demo is on Home WiFi, so status now calls it metered by the user.
+        let status: DiagnosticInfo = serde_json::from_str(&demo.execute("STATUS")).unwrap();
+        let network = status.network.unwrap();
+        assert!(network.metered);
+        assert_eq!(network.metered_by_user.as_deref(), Some("Home WiFi"));
+        assert!(demo.execute(r#"SET_METERED_NETWORKS {"names":"x"}"#).contains("error"));
+    }
+
+    #[test]
+    fn demo_backup_and_restore_previews_before_applying() {
+        let mut demo = DemoService::new();
+        let rules_before: Vec<BandwidthRule> = serde_json::from_str(&demo.execute("RULES")).unwrap();
+        let backup = demo.execute("BACKUP");
+        let backup_json: Value = serde_json::from_str(&backup).unwrap();
+        assert_eq!(backup_json["version"], 1);
+        assert_eq!(backup_json["rules"].as_array().unwrap().len(), rules_before.len());
+
+        // Change the setup: remove a rule, add a watched program and a metered network.
+        demo.execute(&format!("REMOVE_RULE {}", rules_before[0].id));
+        demo.execute(r#"SET_AUTO_PAUSE {"processes":["vgc"]}"#);
+        demo.execute(r#"SET_METERED_NETWORKS {"names":["Phone"]}"#);
+
+        // Preview reports the counts without changing anything.
+        let preview: RestoreResult = serde_json::from_str(&demo.execute(&format!("PREVIEW_RESTORE {backup}"))).unwrap();
+        assert!(preview.preview);
+        assert_eq!(preview.before.rules, rules_before.len() as i32 - 1);
+        assert_eq!(preview.after.rules, rules_before.len() as i32);
+        assert_eq!(preview.before.auto_pause_programs, 1);
+        assert_eq!(preview.after.auto_pause_programs, 0);
+        assert_eq!(preview.before.metered_networks, 1);
+        assert_eq!(preview.after.metered_networks, 0);
+        let rules_still: Vec<BandwidthRule> = serde_json::from_str(&demo.execute("RULES")).unwrap();
+        assert_eq!(rules_still.len(), rules_before.len() - 1, "preview doesn't change the setup");
+
+        // Applying puts it back, and the result has preview false.
+        let restored: RestoreResult = serde_json::from_str(&demo.execute(&format!("RESTORE {backup}"))).unwrap();
+        assert!(!restored.preview);
+        assert_eq!(restored.before.rules, rules_before.len() as i32 - 1);
+        assert_eq!(restored.after.rules, rules_before.len() as i32);
+        let rules_after: Vec<BandwidthRule> = serde_json::from_str(&demo.execute("RULES")).unwrap();
+        assert_eq!(rules_after.len(), rules_before.len());
+        let networks: MeteredNetworks = serde_json::from_str(&demo.execute("METERED_NETWORKS")).unwrap();
+        assert!(networks.names.is_empty());
+
+        // Bad backups are refused with the service's wording.
+        assert!(demo.execute("RESTORE []").contains("Use Import"));
+        assert!(demo.execute("RESTORE {}").contains("version"));
+        assert!(demo.execute(r#"RESTORE {"version":2,"rules":[]}"#).contains("newer version"));
+        assert!(demo.execute(r#"RESTORE {"version":1,"nope":1}"#).contains("no section"));
+        assert!(demo.execute(r#"RESTORE {"version":1}"#).contains("nothing in this backup"));
     }
 }

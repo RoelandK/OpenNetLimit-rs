@@ -11,8 +11,12 @@ use crate::process_view::RowOverride;
 use crate::rules_view::{alert_name, parse_import, target_of, Msg, QuotaState};
 use crate::settings;
 use crate::sink::CommandSink;
+use crate::update_install::{
+    self, UpdateInstallOutcome, UpdateInstallProgress,
+};
 use onl_core::ipc::DiagnosticInfo;
 use onl_core::models::*;
+use onl_core::update_checker::Version;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -135,6 +139,16 @@ pub enum Job {
     Diagnose,
     UpdateCheck,
     Shutdown,
+    ProfilesRefresh,
+    ProfileCommands { commands: Vec<String>, toast: Option<Msg> },
+    ManagementRefresh,
+    SaveAutoPause(AutoPauseConfig),
+    SaveMetered(MeteredNetworks),
+    Backup { path: PathBuf },
+    PreviewRestore { path: PathBuf },
+    Restore { path: PathBuf },
+    UpdateReleaseNotes,
+    UpdateInstall { version: Version },
 }
 
 #[derive(Clone, Debug)]
@@ -159,6 +173,22 @@ pub enum Event {
     UpdateChecked { result: Result<Option<String>, String> },
     /// The exported rules JSON for the "view as text" dialog.
     RulesText { text: Option<String>, error: Option<Msg> },
+    Profiles { result: Result<ProfilesSnapshot, String> },
+    ProfileCommandDone { result: Result<ProfilesSnapshot, String>, toast: Option<Msg> },
+    Management {
+        auto_pause: Option<AutoPauseConfig>,
+        auto_pause_error: Option<String>,
+        metered: Option<MeteredNetworks>,
+        metered_error: Option<String>,
+    },
+    AutoPauseSaved { result: Result<AutoPauseConfig, String> },
+    MeteredSaved { result: Result<MeteredNetworks, String> },
+    BackupSaved { result: Result<String, Msg> },
+    RestorePreview { path: PathBuf, file_name: String, result: Result<RestoreResult, Msg> },
+    RestoreDone { file_name: String, result: Result<RestoreResult, Msg>, before_backup: Option<String> },
+    UpdateReleaseNotes { result: Result<update_install::ReleaseNotes, String> },
+    UpdateInstallProgress { progress: UpdateInstallProgress },
+    UpdateInstallDone { outcome: UpdateInstallOutcome },
 }
 
 /// Spawns the backend thread.
@@ -193,6 +223,7 @@ struct Worker {
     last_backend: Option<(Mode, Option<String>)>,
     poll_counter: u64,
     stop_shown: bool,
+    last_auto_paused: Option<String>,
     ask_mode_cache: bool,
     cached_pc_limit: WholePcLimit,
 }
@@ -224,6 +255,7 @@ impl Worker {
             last_backend: None,
             poll_counter: 0,
             stop_shown: false,
+            last_auto_paused: None,
             ask_mode_cache: false,
             cached_pc_limit: WholePcLimit::OFF,
         }
@@ -477,6 +509,16 @@ impl Worker {
             }
             Job::Diagnose => self.handle_diagnose(),
             Job::UpdateCheck => self.handle_update_check(),
+            Job::ProfilesRefresh => self.handle_profiles_refresh(),
+            Job::ProfileCommands { commands, toast } => self.handle_profile_commands(&commands, toast),
+            Job::ManagementRefresh => self.handle_management_refresh(),
+            Job::SaveAutoPause(config) => self.handle_save_auto_pause(config),
+            Job::SaveMetered(networks) => self.handle_save_metered(networks),
+            Job::Backup { path } => self.handle_backup(&path),
+            Job::PreviewRestore { path } => self.handle_restore_preview(&path),
+            Job::Restore { path } => self.handle_restore(&path),
+            Job::UpdateReleaseNotes => self.handle_update_notes(),
+            Job::UpdateInstall { version } => self.handle_update_install(version),
         }
     }
 
@@ -570,6 +612,62 @@ impl Worker {
     }
 
     fn report_engine_state(&mut self, status: &DiagnosticInfo) {
+        // Auto-pause start and end notices, matching `EnginePause.AfterPoll`.
+        let previous = self.last_auto_paused.clone();
+        let current = status
+            .auto_paused_by_process
+            .clone()
+            .filter(|name| !name.trim().is_empty());
+        if status.paused {
+            if let Some(process) = current.as_ref().filter(|process| {
+                previous
+                    .as_deref()
+                    .is_none_or(|prev| !prev.eq_ignore_ascii_case(process))
+            }) {
+                let lang = self.lang;
+                let (body, warning) = match status
+                    .driver_loaded_reason
+                    .as_deref()
+                    .filter(|reason| !reason.trim().is_empty())
+                {
+                    Some(reason) => (
+                        crate::localization::format(
+                            lang,
+                            "AutoPause_StartedHeld_Body",
+                            &[process, reason],
+                        ),
+                        true,
+                    ),
+                    None => (
+                        crate::localization::format(lang, "AutoPause_Started_Body", &[process]),
+                        false,
+                    ),
+                };
+                let notice = EngineNotice {
+                    title: Msg::new("AutoPause_Started_Title", &[]),
+                    body,
+                    is_warning: warning,
+                };
+                self.emit(Event::Engine {
+                    notice,
+                    status: Some(status.clone()),
+                });
+            }
+        } else if status.running {
+            if let Some(prev) = previous.filter(|process| !process.trim().is_empty()) {
+                let lang = self.lang;
+                let notice = EngineNotice {
+                    title: Msg::new("AutoPause_Resumed_Title", &[]),
+                    body: crate::localization::format(lang, "AutoPause_Resumed_Body", &[&prev]),
+                    is_warning: false,
+                };
+                self.emit(Event::Engine {
+                    notice,
+                    status: Some(status.clone()),
+                });
+            }
+        }
+        self.last_auto_paused = current;
         if status.running || status.paused {
             self.stop_shown = false;
             return;
@@ -752,6 +850,18 @@ impl Worker {
     }
 
     fn handle_undo(&mut self, command: &str, target: &str, is_alert: bool) {
+        // Undoing a restore puts the saved setup back with its own notice.
+        if command.trim_start().starts_with("RESTORE ") {
+            let reply = self.command(command);
+            if let Some(err) = actions::write_error_msg(reply.as_deref()) {
+                self.message(err, true);
+                return;
+            }
+            let msg = Msg::new("Setup_RestoreUndone", &[]);
+            self.emit(Event::RulesChanged { msg, is_error: false, reload: true });
+            self.refresh_rules(None);
+            return;
+        }
         let reply = self.command(command);
         if let Some(err) = actions::write_error_msg(reply.as_deref()) {
             self.message(err, true);
@@ -991,6 +1101,260 @@ impl Worker {
                     let _ = events.send(Event::UpdateChecked { result: Err(e) });
                 }
             }
+        });
+    }
+
+    // ----- profiles ------------------------------------------------------------------------
+
+    fn handle_profiles_refresh(&mut self) {
+        let lang = self.lang;
+        let reply = self.command("PROFILES");
+        let result = match reply.as_deref() {
+            None => Err(actions::error_msg(None).map(|m| m.resolve(lang)).unwrap_or_default()),
+            Some(raw) => match actions::error_msg(Some(raw)) {
+                Some(err) => Err(err.resolve(lang)),
+                None => match serde_json::from_str::<ProfilesSnapshot>(raw) {
+                    Ok(snapshot) => Ok(snapshot),
+                    Err(_) => Err(text(lang, "Settings_InvalidServiceResponse")),
+                },
+            },
+        };
+        self.emit(Event::Profiles { result });
+    }
+
+    fn handle_profile_commands(&mut self, commands: &[String], toast: Option<Msg>) {
+        if commands.is_empty() {
+            return;
+        }
+        let lang = self.lang;
+        let mut last_reply = None;
+        for command in commands {
+            let reply = self.command(command);
+            if let Some(err) = actions::error_msg(reply.as_deref()) {
+                self.emit(Event::ProfileCommandDone {
+                    result: Err(err.resolve(lang)),
+                    toast: None,
+                });
+                return;
+            }
+            last_reply = reply;
+        }
+        let snapshot = last_reply
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<ProfilesSnapshot>(raw).ok());
+        match snapshot {
+            Some(snapshot) => {
+                self.emit(Event::ProfileCommandDone {
+                    result: Ok(snapshot),
+                    toast,
+                });
+                self.refresh_rules(None);
+            }
+            None => self.emit(Event::ProfileCommandDone {
+                result: Err(text(lang, "Settings_InvalidServiceResponse")),
+                toast: None,
+            }),
+        }
+    }
+
+    // ----- auto-pause, metered networks, backup / restore ---------------------------------
+
+    fn reply_or_error<'a>(&self, reply: Option<&'a str>) -> Result<&'a str, Msg> {
+        match reply {
+            None => Err(actions::error_msg(None).unwrap_or_else(|| Msg::new("Rules_NoService", &[]))),
+            Some(raw) => match actions::error_msg(Some(raw)) {
+                Some(err) => Err(err),
+                None => Ok(raw),
+            },
+        }
+    }
+
+    fn handle_management_refresh(&mut self) {
+        let lang = self.lang;
+        let auto_reply = self.command("AUTO_PAUSE");
+        let (auto_pause, auto_pause_error) = match self.reply_or_error(auto_reply.as_deref()) {
+            Ok(raw) => match serde_json::from_str::<AutoPauseConfig>(raw) {
+                Ok(config) => (Some(config), None),
+                Err(_) => (None, Some(text(lang, "Settings_InvalidServiceResponse"))),
+            },
+            Err(msg) => (None, Some(msg.resolve(lang))),
+        };
+        let metered_reply = self.command("METERED_NETWORKS");
+        let (metered, metered_error) = match self.reply_or_error(metered_reply.as_deref()) {
+            Ok(raw) => match serde_json::from_str::<MeteredNetworks>(raw) {
+                Ok(networks) => (Some(networks), None),
+                Err(_) => (None, Some(text(lang, "Settings_InvalidServiceResponse"))),
+            },
+            Err(msg) => (None, Some(msg.resolve(lang))),
+        };
+        self.emit(Event::Management {
+            auto_pause,
+            auto_pause_error,
+            metered,
+            metered_error,
+        });
+    }
+
+    fn handle_save_auto_pause(&mut self, config: AutoPauseConfig) {
+        let lang = self.lang;
+        let payload = serde_json::to_string(&config.normalized()).unwrap_or_else(|_| "{}".into());
+        let reply = self.command(&format!("SET_AUTO_PAUSE {payload}"));
+        let result = match self.reply_or_error(reply.as_deref()) {
+            Ok(raw) => match serde_json::from_str::<AutoPauseConfig>(raw) {
+                Ok(saved) => Ok(saved),
+                Err(_) => Err(text(lang, "Settings_InvalidServiceResponse")),
+            },
+            Err(msg) => Err(msg.resolve(lang)),
+        };
+        self.emit(Event::AutoPauseSaved { result });
+    }
+
+    fn handle_save_metered(&mut self, networks: MeteredNetworks) {
+        let lang = self.lang;
+        let payload = serde_json::to_string(&networks.normalized()).unwrap_or_else(|_| r#"{"names":[]}"#.into());
+        let reply = self.command(&format!("SET_METERED_NETWORKS {payload}"));
+        let result = match self.reply_or_error(reply.as_deref()) {
+            Ok(raw) => match serde_json::from_str::<MeteredNetworks>(raw) {
+                Ok(saved) => Ok(saved),
+                Err(_) => Err(text(lang, "Settings_InvalidServiceResponse")),
+            },
+            Err(msg) => Err(msg.resolve(lang)),
+        };
+        self.emit(Event::MeteredSaved { result });
+    }
+
+    fn handle_backup(&mut self, path: &std::path::Path) {
+        let reply = self.command("BACKUP");
+        if let Some(err) = actions::error_msg(reply.as_deref()) {
+            self.emit(Event::BackupSaved { result: Err(err) });
+            return;
+        }
+        let raw = reply.unwrap_or_default();
+        let content = match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(value) => serde_json::to_string_pretty(&value).unwrap_or(raw),
+            Err(_) => raw,
+        };
+        let result = match std::fs::write(path, content) {
+            Ok(()) => Ok(path.to_string_lossy().to_string()),
+            Err(e) => Err(Msg::owned("Rules_FileError", &[e.to_string()])),
+        };
+        self.emit(Event::BackupSaved { result });
+    }
+
+    /// Reads a backup file as one-line JSON for the pipe, capped at 1 MB like `onl restore`.
+    fn read_backup_file(path: &std::path::Path) -> Result<(String, String), Msg> {
+        const MAX_BYTES: u64 = 1024 * 1024;
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let meta = std::fs::metadata(path).map_err(|e| Msg::owned("Rules_FileError", &[e.to_string()]))?;
+        if meta.len() > MAX_BYTES {
+            return Err(Msg::owned(
+                "Rules_FileError",
+                &[format!("the file is larger than {} KB", MAX_BYTES / 1024)],
+            ));
+        }
+        let bytes = std::fs::read(path).map_err(|e| Msg::owned("Rules_FileError", &[e.to_string()]))?;
+        let text = String::from_utf8_lossy(&bytes);
+        let text = text.trim_start_matches('\u{feff}');
+        let value: serde_json::Value = serde_json::from_str(text)
+            .map_err(|e| Msg::owned("Rules_FileError", &[e.to_string()]))?;
+        let compact = serde_json::to_string(&value)
+            .map_err(|e| Msg::owned("Rules_FileError", &[e.to_string()]))?;
+        Ok((compact, file_name))
+    }
+
+    fn handle_restore_preview(&mut self, path: &std::path::Path) {
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let (compact, file_name) = match Self::read_backup_file(path) {
+            Ok((compact, name)) => (compact, if name.is_empty() { file_name } else { name }),
+            Err(msg) => {
+                self.emit(Event::RestorePreview {
+                    path: path.to_path_buf(),
+                    file_name,
+                    result: Err(msg),
+                });
+                return;
+            }
+        };
+        let reply = self.command(&format!("PREVIEW_RESTORE {compact}"));
+        let result = match self.reply_or_error(reply.as_deref()) {
+            Ok(raw) => match serde_json::from_str::<RestoreResult>(raw) {
+                Ok(preview) => Ok(preview),
+                Err(_) => Err(Msg::new("Settings_InvalidServiceResponse", &[])),
+            },
+            Err(msg) => Err(msg),
+        };
+        self.emit(Event::RestorePreview {
+            path: path.to_path_buf(),
+            file_name,
+            result,
+        });
+    }
+
+    fn handle_restore(&mut self, path: &std::path::Path) {
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let (compact, file_name) = match Self::read_backup_file(path) {
+            Ok((compact, name)) => (compact, if name.is_empty() { file_name } else { name }),
+            Err(msg) => {
+                self.emit(Event::RestoreDone {
+                    file_name,
+                    result: Err(msg),
+                    before_backup: None,
+                });
+                return;
+            }
+        };
+        // Keep what was here so Undo can put it back.
+        let before = self.command("BACKUP");
+        let before_backup = self
+            .reply_or_error(before.as_deref())
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|value| serde_json::to_string(&value).ok());
+        let reply = self.command(&format!("RESTORE {compact}"));
+        let result = match self.reply_or_error(reply.as_deref()) {
+            Ok(raw) => match serde_json::from_str::<RestoreResult>(raw) {
+                Ok(restored) => Ok(restored),
+                Err(_) => Err(Msg::new("Settings_InvalidServiceResponse", &[])),
+            },
+            Err(msg) => Err(msg),
+        };
+        let ok = result.is_ok();
+        self.emit(Event::RestoreDone {
+            file_name,
+            result,
+            before_backup: if ok { before_backup } else { None },
+        });
+        if ok {
+            self.refresh_rules(None);
+        }
+    }
+
+    // ----- in-app updater ------------------------------------------------------------------
+
+    fn handle_update_notes(&mut self) {
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let result = update_install::fetch_release_notes();
+            let _ = events.send(Event::UpdateReleaseNotes { result });
+        });
+    }
+
+    fn handle_update_install(&mut self, version: Version) {
+        let events = self.events.clone();
+        std::thread::spawn(move || {
+            let outcome = update_install::install_update(&version, |progress| {
+                let _ = events.send(Event::UpdateInstallProgress { progress });
+            });
+            let _ = events.send(Event::UpdateInstallDone { outcome });
         });
     }
 }
