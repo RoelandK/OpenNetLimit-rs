@@ -13,6 +13,7 @@ pub const TOKEN_QUERY: u32 = 0x0008;
 pub const ERROR_INVALID_PARAMETER: u32 = 87;
 pub const WAIT_OBJECT_0: u32 = 0;
 pub const WAIT_TIMEOUT: u32 = 0x102;
+pub const INFINITE: u32 = 0xFFFF_FFFF;
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -22,6 +23,19 @@ extern "system" {
     pub fn QueryFullProcessImageNameW(handle: Handle, flags: u32, name: *mut u16, size: *mut u32) -> i32;
     pub fn GetProcessTimes(handle: Handle, creation: *mut i64, exit: *mut i64, kernel: *mut i64, user: *mut i64) -> i32;
     pub fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+    pub fn WaitForMultipleObjects(
+        count: u32,
+        handles: *const Handle,
+        wait_all: i32,
+        milliseconds: u32,
+    ) -> u32;
+    pub fn CreateEventW(
+        attributes: *mut c_void,
+        manual_reset: i32,
+        initial_state: i32,
+        name: *const u16,
+    ) -> Handle;
+    pub fn SetEvent(handle: Handle) -> i32;
     pub fn QueryDosDeviceW(device_name: *const u16, target_path: *mut u16, max: u32) -> u32;
     pub fn GetLogicalDrives() -> u32;
     pub fn GetPackageFullName(handle: Handle, length: *mut u32, name: *mut u16) -> i32;
