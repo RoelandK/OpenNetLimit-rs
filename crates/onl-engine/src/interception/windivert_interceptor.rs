@@ -8,10 +8,11 @@ use super::driver_unloader::DriverUnloader;
 use super::flow_tracker::FlowTracker;
 use super::lookup_port_tunnels::LookupPortTunnels;
 use super::packet_endpoints::PacketEndpoints;
-use super::packet_scheduler::{PacketScheduler, MAX_DELAY_MS};
+use super::packet_scheduler::{PacketLine, PacketScheduler, PacketTraffic, MAX_DELAY_MS};
 use super::socket_owners::{SocketOwners, SYSTEM_PROCESS_ID};
 use super::transition_servers;
 use super::tunnel_adapters::{Side, TunnelAdapters};
+use super::udp_fragments::UdpFragments;
 use super::windivert::{
     default_driver_folder, driver_folder, WinDivertCallError, WinDivertHandle, MTU_MAX, QUEUE_LENGTH_MAX, QUEUE_SIZE_MAX,
     WINDIVERT_PARAM_QUEUE_LENGTH, WINDIVERT_PARAM_QUEUE_SIZE,
@@ -30,17 +31,21 @@ use crate::monitoring::process_token;
 use crate::monitoring::protected_processes::{ProcessProtection, ProtectedProcesses, TokenCheck};
 use crate::monitoring::{ServiceHostsSource, TrafficMonitor};
 use crate::rate_limiting::pc_limit_scope::PcLimitScope;
-use crate::rate_limiting::ProcessRateLimiter;
+use crate::rate_limiting::{HostPrograms, ProcessRateLimiter};
 use crate::rules::{AskGate, RuleEngine, Verdict};
 use chrono::Utc;
-use onl_core::models::{BandwidthRule, ConnectionInfo, FlowKey, OpenConnection, RuleAction, TransportProtocol};
+use onl_core::models::{
+    BandwidthRule, ConnectionInfo, FlowKey, OpenConnection, RuleAction, RuleDirection, TransportProtocol,
+};
 use parking_lot::Mutex;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use uuid::Uuid;
 
 /// The Flow layer only reports events, so WinDivert requires it to be opened as a passive
 /// observer with both Sniff and RecvOnly. Any other combination makes WinDivertOpen fail with
@@ -51,9 +56,21 @@ pub const NETWORK_LAYER_FLAGS: u64 = 0;
 /// The forward layer diverts what the PC routes for others, so it can be held to the whole-PC limit.
 pub const FORWARD_LAYER_FLAGS: u64 = 0;
 
+/// What the network and forward handles take: everything but DHCP (UDP between 68 and 67, or
+/// 67 at both ends for a relay) and DHCPv6 (between 546 and 547). Taken and put back, even
+/// unchanged, those can fail to arrive, and then the PC can't get or renew its address
+/// (basil00/WinDivert#320). Anything else on one of those ports, such as a VPN server on UDP
+/// 67, is taken like the rest. A test on a port fails for a packet that isn't UDP, so those
+/// are let in by name first. WinDivert reads "not" only in front of a single test, so each
+/// pair is spelled out as either port being another one.
+pub const PACKET_FILTER: &str = "not udp or ((udp.SrcPort != 68 or udp.DstPort != 67) and (udp.SrcPort != 67 or (udp.DstPort != 68 and udp.DstPort != 67)) and (udp.SrcPort != 546 or udp.DstPort != 547) and (udp.SrcPort != 547 or udp.DstPort != 546))";
+
 /// What packets no process owns are charged as. No process has this ID, since Windows hands out
 /// multiples of four.
 pub const UNOWNED_TRAFFIC_ID: u32 = u32::MAX;
+
+/// The wait of a packet that takes the place of one dropped from its queue.
+const IN_A_DROPPED_PLACE: Duration = Duration::MAX;
 
 /// Largest queue the driver allows.
 pub const NETWORK_QUEUE_LENGTH: u64 = QUEUE_LENGTH_MAX;
@@ -75,10 +92,12 @@ pub const LOOKUP_PAYLOAD_MAX: i32 = 1232;
 pub type CountryLookupFn = Arc<dyn Fn(IpAddr) -> Option<String> + Send + Sync>;
 
 /// Which limits a packet waits for: the whole-PC limit, its app's own, both or neither.
+/// `uses_whole_pc` is one that waits for neither and still counts toward the whole-PC limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PacketLimits {
     pub whole_pc: bool,
     pub app: bool,
+    pub uses_whole_pc: bool,
 }
 
 impl PacketLimits {
@@ -182,6 +201,7 @@ struct Inner {
     socket_owners: Arc<SocketOwners>,
     tunnel_adapters: Arc<TunnelAdapters>,
     lookup_port_tunnels: LookupPortTunnels,
+    udp_fragments: Mutex<UdpFragments>,
     dns_cache: DnsDomainCache,
     connection_log: ConnectionLogger,
     scheduler: Arc<PacketScheduler>,
@@ -359,6 +379,7 @@ impl WinDivertInterceptor {
             socket_owners,
             tunnel_adapters,
             lookup_port_tunnels: LookupPortTunnels::new(),
+            udp_fragments: Mutex::new(UdpFragments::new()),
             dns_cache: DnsDomainCache::new(),
             connection_log: ConnectionLogger::new(),
             scheduler: PacketScheduler::new(),
@@ -373,6 +394,48 @@ impl WinDivertInterceptor {
             handles: Mutex::new(None),
             threads: Mutex::new(None),
         });
+        // A process that has gone gives up the packets still waiting in a queue of its own.
+        {
+            let weak = Arc::downgrade(&inner);
+            inner.flows.on_forgetting_process(Arc::new(
+                move |process_id, identified_before, _| {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.rate_limiter.clear_app(process_id);
+                        if identified_before.is_none() {
+                            inner.scheduler.remove_process(process_id);
+                        }
+                    }
+                },
+            ));
+        }
+        // Packets that waited for a limit are counted as they leave the queue, not when they
+        // start waiting, so one that is dropped on the way is never counted.
+        for scheduler in [&inner.scheduler, &inner.forward_scheduler] {
+            let flows = inner.flows.clone();
+            let monitor = inner.traffic_monitor.clone();
+            scheduler.set_leaving(Arc::new(move |traffic: &PacketTraffic, is_outbound: bool| {
+                let Some(snapshot) = traffic.connection.as_ref() else {
+                    return;
+                };
+                let flow_key = snapshot.flow_key;
+                let connection = flows.lookup_connection(flow_key).unwrap_or_else(|| snapshot.clone());
+                if is_outbound {
+                    flows.add_connection_bytes(flow_key, traffic.bytes as i64, 0);
+                } else {
+                    flows.add_connection_bytes(flow_key, 0, traffic.bytes as i64);
+                }
+                let named_at_ms = flows.identified_at_tick_ms(flow_key);
+                monitor.record_bytes(
+                    connection.process_id,
+                    &connection.process_name,
+                    traffic.bytes,
+                    is_outbound,
+                    connection.process_path.as_deref(),
+                    Some(connection.identified_at),
+                    named_at_ms,
+                );
+            }));
+        }
         Self { inner }
     }
 
@@ -602,7 +665,7 @@ impl Inner {
             )
             .map_err(StartError::Open)?;
 
-        let network_handle = WinDivertHandle::open("true", WinDivertLayer::Network, 0, NETWORK_LAYER_FLAGS)
+        let network_handle = WinDivertHandle::open(PACKET_FILTER, WinDivertLayer::Network, 0, NETWORK_LAYER_FLAGS)
             .map_err(StartError::Open)?;
         network_handle
             .set_param(WINDIVERT_PARAM_QUEUE_LENGTH, NETWORK_QUEUE_LENGTH)
@@ -611,7 +674,7 @@ impl Inner {
             .set_param(WINDIVERT_PARAM_QUEUE_SIZE, NETWORK_QUEUE_BYTES)
             .map_err(StartError::Call)?;
 
-        let forward_handle = match WinDivertHandle::open("true", WinDivertLayer::NetworkForward, 0, FORWARD_LAYER_FLAGS) {
+        let forward_handle = match WinDivertHandle::open(PACKET_FILTER, WinDivertLayer::NetworkForward, 0, FORWARD_LAYER_FLAGS) {
             Ok(handle) => {
                 let _ = handle.set_param(WINDIVERT_PARAM_QUEUE_LENGTH, NETWORK_QUEUE_LENGTH);
                 let _ = handle.set_param(WINDIVERT_PARAM_QUEUE_SIZE, NETWORK_QUEUE_BYTES);
@@ -736,6 +799,24 @@ impl Inner {
         self.opened.store(false, Ordering::SeqCst);
     }
 
+    /// Called by a loop that can't go on. A handle nobody reads from still takes every packet,
+    /// which cuts the PC off, so all of them stop taking packets and traffic goes by unfiltered
+    /// until the engine is started again.
+    fn give_up(&self, name: &str) {
+        self.is_running.store(false, Ordering::SeqCst);
+        if let Some(cancel) = self.cancel.lock().as_ref() {
+            cancel.cancel();
+        }
+        if let Some(handles) = self.handles.lock().as_ref() {
+            let _ = handles.network.shutdown_recv();
+            let _ = handles.flow.shutdown_recv();
+            if let Some(forward) = &handles.forward {
+                let _ = forward.shutdown_recv();
+            }
+        }
+        eprintln!("{name}: too many consecutive errors, stopping");
+    }
+
     fn flow_loop(self: &Arc<Self>, handle: WinDivertHandle, cancel: CancelToken) {
         let mut addrs = vec![WinDivertAddress::default(); FLOW_BATCH_SIZE];
         let mut consecutive_errors = 0i32;
@@ -761,8 +842,7 @@ impl Inner {
                     consecutive_errors += 1;
                     eprintln!("FlowLoop error ({consecutive_errors}): {error}");
                     if consecutive_errors >= 10 {
-                        eprintln!("FlowLoop: too many consecutive errors, stopping");
-                        self.is_running.store(false, Ordering::SeqCst);
+                        self.give_up("FlowLoop");
                         break;
                     }
                     let delay = Duration::from_millis((consecutive_errors as u64 * 100).min(1000));
@@ -891,8 +971,7 @@ impl Inner {
                     consecutive_errors += 1;
                     eprintln!("{name} error ({consecutive_errors}): {error}");
                     if consecutive_errors >= 10 {
-                        eprintln!("{name}: too many consecutive errors, stopping");
-                        self.is_running.store(false, Ordering::SeqCst);
+                        self.give_up(name);
                         break;
                     }
                     let delay = Duration::from_millis((consecutive_errors as u64 * 100).min(1000));
@@ -905,7 +984,22 @@ impl Inner {
     }
 
     fn process_network_packet(&self, packet: &[u8], addr: &WinDivertAddress) -> bool {
-        let Some(parsed) = parse_packet(packet) else {
+        let mut parsed = parse_packet(packet);
+        if let Some(readable) = parsed.as_ref() {
+            self.udp_fragments.lock().saw(packet, readable.flow_key);
+        } else {
+            let found = self.udp_fragments.lock().try_find(packet);
+            if let Some((datagram, part_length)) = found {
+                parsed = Some(ParsedPacket {
+                    flow_key: datagram,
+                    payload_length: part_length,
+                    payload_start: 0,
+                    payload_end: 0,
+                    closes_flow: false,
+                });
+            }
+        }
+        let Some(parsed) = parsed else {
             // ESP, GRE or IP in IP sent on a real adapter is a VPN's encrypted side, which
             // nothing here counts. What crosses its tunnel has to count there instead.
             self.tunnel_adapters
@@ -917,6 +1011,8 @@ impl Inner {
         let payload_length = parsed.payload_length;
         let closes_flow = parsed.closes_flow;
         let is_outbound = addr.outbound();
+        let header_bytes = header_bytes(packet.len(), payload_length as usize);
+        let flow_id = flow_id_of(&flow_key);
 
         // Lookups and their answers are read before attribution: lookups usually go out from
         // the DNS Client service, not the app, and domain rules need them either way.
@@ -929,6 +1025,7 @@ impl Inner {
         }
         let Some(connection) = connection else {
             // What Windows' NAT translates for WSL or a VM comes back with no socket behind it.
+            let line = unowned_line(is_outbound, flow_id);
             let (fate, delay) = charge_unowned(
                 &self.rate_limiter,
                 &self.scheduler,
@@ -942,8 +1039,22 @@ impl Inner {
                 self.tunnel_adapters.is_windows_vpn_server(endpoints.remote_address),
                 self.lookup_port_tunnels
                     .saw(flow_key.protocol, &endpoints, payload_length),
+                flow_id,
+                header_bytes,
             );
-            return apply(fate, UNOWNED_TRAFFIC_ID, packet, addr, delay, &self.scheduler);
+            return apply(
+                fate,
+                line,
+                packet,
+                addr,
+                delay,
+                &self.scheduler,
+                payload_length > 0 || closes_flow,
+                PacketTraffic {
+                    bytes: payload_length,
+                    connection: None,
+                },
+            );
         };
 
         let process_id = connection.process_id;
@@ -1053,20 +1164,11 @@ impl Inner {
             return false;
         }
 
-        if is_outbound {
-            self.flows.add_connection_bytes(flow_key, payload_length as i64, 0);
-        } else {
-            self.flows.add_connection_bytes(flow_key, 0, payload_length as i64);
-        }
-        self.traffic_monitor.record_bytes(
-            process_id,
-            process_name,
-            payload_length,
-            is_outbound,
-            connection.process_path.as_deref(),
-            Some(connection.identified_at),
-            named_at_ms,
-        );
+        // Let all processes of a program share one limit and one whole-PC share, unless the
+        // program only runs other apps or the rule asks for each process to get its own.
+        let app = app_for_process(process_name, connection.process_path.as_deref(), matching_rule.as_ref());
+        self.rate_limiter.set_app(process_id, app.as_deref());
+        let line = line_of(&self.rate_limiter, process_id, matching_rule.as_ref(), is_outbound, flow_id);
 
         let kernel = process_id == SYSTEM_PROCESS_ID;
         let carries_windows_vpn = protection == ProcessProtection::Windows
@@ -1090,8 +1192,64 @@ impl Inner {
                 && self
                     .lookup_port_tunnels
                     .saw(flow_key.protocol, &endpoints, payload_length),
+            matching_rule.as_ref(),
+            line,
+            header_bytes,
         );
-        apply(fate, process_id, packet, addr, delay, &self.scheduler)
+        let traffic = PacketTraffic {
+            bytes: payload_length,
+            connection: Some(connection.clone()),
+        };
+        let sent_now = apply(
+            fate,
+            line,
+            packet,
+            addr,
+            delay,
+            &self.scheduler,
+            payload_length > 0 || closes_flow,
+            traffic,
+        );
+        if sent_now {
+            self.count_packet(&connection, payload_length, is_outbound, named_at_ms);
+            return true;
+        }
+        // One the limit drops isn't traffic either: the app sends or gets it again, and that one
+        // counts. One that waits can still be dropped, so it counts when it leaves.
+        self.traffic_monitor.record_bytes(
+            process_id,
+            process_name,
+            0,
+            is_outbound,
+            connection.process_path.as_deref(),
+            Some(connection.identified_at),
+            named_at_ms,
+        );
+        false
+    }
+
+    fn count_packet(
+        &self,
+        connection: &ConnectionInfo,
+        byte_count: i32,
+        is_outbound: bool,
+        named_at_ms: Option<i64>,
+    ) {
+        let flow_key = connection.flow_key;
+        if is_outbound {
+            self.flows.add_connection_bytes(flow_key, byte_count as i64, 0);
+        } else {
+            self.flows.add_connection_bytes(flow_key, 0, byte_count as i64);
+        }
+        self.traffic_monitor.record_bytes(
+            connection.process_id,
+            &connection.process_name,
+            byte_count,
+            is_outbound,
+            connection.process_path.as_deref(),
+            Some(connection.identified_at),
+            named_at_ms,
+        );
     }
 
     fn carries_a_windows_vpn(&self, process_id: u32, remote: IpAddr) -> bool {
@@ -1121,6 +1279,9 @@ impl Inner {
         // A packet's key runs from its source to its destination.
         let upload = is_routed_upload(flow_key.local_address, flow_key.remote_address);
         let endpoints = PacketEndpoints::from(&flow_key, upload);
+        let flow_id = flow_id_of(&flow_key);
+        let line = unowned_line(upload, flow_id);
+        let packet_header_bytes = header_bytes(packet.len(), parsed.payload_length as usize);
         let (fate, delay) = charge_unowned(
             &self.rate_limiter,
             &self.forward_scheduler,
@@ -1134,8 +1295,22 @@ impl Inner {
             false,
             self.lookup_port_tunnels
                 .saw(flow_key.protocol, &endpoints, parsed.payload_length),
+            flow_id,
+            packet_header_bytes,
         );
-        apply(fate, UNOWNED_TRAFFIC_ID, packet, addr, delay, &self.forward_scheduler)
+        apply(
+            fate,
+            line,
+            packet,
+            addr,
+            delay,
+            &self.forward_scheduler,
+            parsed.payload_length > 0 || parsed.closes_flow,
+            PacketTraffic {
+                bytes: parsed.payload_length,
+                connection: None,
+            },
+        )
     }
 
     fn charge_unparsed(
@@ -1156,6 +1331,8 @@ impl Inner {
         } else {
             addr.outbound()
         };
+        let line = unowned_line(is_outbound, 0);
+        let packet_header_bytes = header_bytes(packet.len(), payload_length as usize);
         let (fate, delay) = charge_unowned(
             &self.rate_limiter,
             scheduler,
@@ -1168,8 +1345,22 @@ impl Inner {
             self.tunnel_adapters.side_of(addr.network_if_index()),
             false,
             false,
+            0,
+            packet_header_bytes,
         );
-        apply(fate, UNOWNED_TRAFFIC_ID, packet, addr, delay, scheduler)
+        apply(
+            fate,
+            line,
+            packet,
+            addr,
+            delay,
+            scheduler,
+            true,
+            PacketTraffic {
+                bytes: payload_length,
+                connection: None,
+            },
+        )
     }
 }
 
@@ -1215,6 +1406,105 @@ pub fn try_read_ip_header(packet: &[u8]) -> Option<(IpAddr, IpAddr, i32, i32)> {
     }
 }
 
+/// An Ethernet frame's header, and the most TCP data one frame carries.
+const FRAME_HEADER: i64 = 14;
+const FRAME_DATA: i64 = 1460;
+
+/// What a packet takes on the line besides its data: its IP and TCP or UDP headers and the
+/// frame's. One bigger than a frame is several the network card splits or has joined, each with
+/// its own headers. `packet_length` is the whole IP packet, `payload_length` the data it carries.
+pub fn header_bytes(packet_length: usize, payload_length: usize) -> i32 {
+    let payload = payload_length as i64;
+    let frames = ((payload + FRAME_DATA - 1) / FRAME_DATA).max(1);
+    let headers = (packet_length as i64 - payload + FRAME_HEADER).max(0) * frames;
+    headers as i32
+}
+
+fn flow_id_of(flow_key: &FlowKey) -> i64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    flow_key.hash(&mut hasher);
+    let id = hasher.finish();
+    if id == 0 {
+        1
+    } else {
+        (id & 0x7FFF_FFFF) as i64 + 1
+    }
+}
+
+fn unowned_line(is_outbound: bool, flow: i64) -> PacketLine {
+    PacketLine {
+        owner: UNOWNED_TRAFFIC_ID as u64,
+        rule_id: Uuid::nil(),
+        is_outbound,
+        flow,
+    }
+}
+
+/// Whether a rule limits speed in this direction.
+fn caps_direction(rule: &BandwidthRule, is_outbound: bool) -> bool {
+    rule.action == RuleAction::Limit
+        && if is_outbound {
+            matches!(rule.direction, RuleDirection::Both | RuleDirection::Upload) && rule.upload_bytes_per_second > 0
+        } else {
+            matches!(rule.direction, RuleDirection::Both | RuleDirection::Download) && rule.download_bytes_per_second > 0
+        }
+}
+
+/// The app whose whole-PC share and shared limit a process uses, or None when each process
+/// gets its own (host programs like Java or Python, svchost, and rules that limit each process).
+fn app_for_process(
+    process_name: &str,
+    process_path: Option<&str>,
+    matching_rule: Option<&BandwidthRule>,
+) -> Option<String> {
+    if HostPrograms::contains(process_name, process_path) || BandwidthRule::is_service_host(process_name, process_path)
+    {
+        return None;
+    }
+    if let Some(rule) = matching_rule {
+        if !rule.has_connection_filters() && rule.limit_each_process {
+            return None;
+        }
+    }
+    Some(HostPrograms::program_of(process_name, process_path))
+}
+
+/// Where a packet waits. Processes that share a limit share its line, so their connections take
+/// turns. A connection-filtered rule has a line of its own, which every process it matches
+/// shares unless the packet also waits for something that isn't the rule's.
+pub fn line_of(
+    limiter: &ProcessRateLimiter,
+    process_id: u32,
+    matching_rule: Option<&BandwidthRule>,
+    is_outbound: bool,
+    flow: i64,
+) -> PacketLine {
+    let Some(rule) = matching_rule.filter(|rule| rule.has_connection_filters()) else {
+        return PacketLine {
+            owner: limiter.share_of(process_id),
+            rule_id: Uuid::nil(),
+            is_outbound,
+            flow,
+        };
+    };
+    let pc_limit = limiter.pc_limit();
+    let pc_rate = pc_limit.map_or(0, |limit| {
+        if is_outbound {
+            limit.upload_bytes_per_second
+        } else {
+            limit.download_bytes_per_second
+        }
+    });
+    let rule_only =
+        caps_direction(rule, is_outbound) && !limiter.has_quota_throttle(process_id) && pc_rate <= 0;
+    PacketLine {
+        owner: if rule_only { 0 } else { limiter.share_of(process_id) },
+        rule_id: rule.id,
+        is_outbound,
+        flow,
+    }
+}
+
 /// Charges a packet no process owns: what the PC routes or translates for WSL, a VM or another
 /// device, and what the parser can't read.
 #[allow(clippy::too_many_arguments)]
@@ -1230,6 +1520,8 @@ pub fn charge_unowned(
     side: Side,
     carries_a_windows_vpn: bool,
     tunnel_on_lookup_port: bool,
+    flow: i64,
+    header_bytes: i32,
 ) -> (PacketFate, Duration) {
     let past_a_link = side == Side::PastALink;
     let pc_limit = limiter.pc_limit();
@@ -1248,7 +1540,17 @@ pub fn charge_unowned(
         true,
         tunnel_on_lookup_port,
     );
-    reserve(limiter, scheduler, UNOWNED_TRAFFIC_ID, limits, payload_length, is_outbound)
+    let line = unowned_line(is_outbound, flow);
+    reserve(
+        limiter,
+        scheduler,
+        UNOWNED_TRAFFIC_ID,
+        limits,
+        payload_length,
+        header_bytes,
+        line,
+        None,
+    )
 }
 
 /// The byte length of the next IPv4/IPv6 packet inside a concatenated WinDivert batch buffer,
@@ -1276,6 +1578,7 @@ pub fn slice_packet_length(remaining: &[u8]) -> i32 {
 }
 
 /// Which limits a packet waits for.
+#[allow(clippy::too_many_arguments)]
 pub fn limits_for(
     protection: ProcessProtection,
     _protocol: TransportProtocol,
@@ -1287,10 +1590,6 @@ pub fn limits_for(
     kernel: bool,
     tunnel_on_lookup_port: bool,
 ) -> PacketLimits {
-    // A pure ACK or SYN carries no data, so it never waits behind the debt data ran up.
-    if payload_length == 0 && !closes_flow {
-        return PacketLimits::default();
-    }
     let counts = match protection {
         ProcessProtection::None => true,
         ProcessProtection::Windows => {
@@ -1299,13 +1598,28 @@ pub fn limits_for(
         }
         ProcessProtection::Networking => false,
     };
+    // A pure ACK or SYN carries no data, so it never waits behind the debt data ran up.
+    // Holding an upload's ACKs behind a download cap's queue slowed the upload too. It's still
+    // charged, so the data after it leaves it room. FIN and RST wait, or they'd get there
+    // before the data queued ahead of them.
+    if payload_length == 0 && !closes_flow {
+        return PacketLimits {
+            whole_pc: false,
+            app: false,
+            uses_whole_pc: pc_limit_counts && counts,
+        };
+    }
     PacketLimits {
         whole_pc: pc_limit_counts && counts,
         app: has_app_limit && protection == ProcessProtection::None,
+        uses_whole_pc: false,
     }
 }
 
-/// Charges a packet to the limits it waits for: it goes now, waits `delay`, or is dropped.
+/// Charges a packet to the limits it waits for: it goes now, waits `delay`, or is dropped. Every
+/// packet is charged, the delayed ones too, so a burst queues behind its own debt and leaves at
+/// the limit. A packet with nowhere to wait is dropped. One that may go now still waits its turn
+/// when its connection has packets queued, so it can't overtake them.
 #[allow(clippy::too_many_arguments)]
 pub fn charge(
     limiter: &ProcessRateLimiter,
@@ -1322,9 +1636,15 @@ pub fn charge(
     side: Side,
     carries_a_windows_vpn: bool,
     tunnel_on_lookup_port: bool,
+    matching_rule: Option<&BandwidthRule>,
+    line: PacketLine,
+    header_bytes: i32,
 ) -> (PacketFate, Duration) {
+    let left_out = protection == ProcessProtection::None
+        && (matching_rule.is_some_and(|rule| rule.skip_pc_limit) || limiter.skips_pc_limit(process_id));
     let pc_limit = limiter.pc_limit();
-    let pc_limit_counts = side != Side::CountedOnItsCarrier
+    let pc_limit_counts = !left_out
+        && side != Side::CountedOnItsCarrier
         && !carries_a_windows_vpn
         && PcLimitScope::applies_past_a_link(
             pc_limit.as_ref(),
@@ -1333,6 +1653,50 @@ pub fn charge(
             loopback,
             side == Side::PastALink,
         );
+
+    let mut rule_limit_id: Option<Uuid> = None;
+    let has_app_limit;
+    if let Some(rule) = matching_rule.filter(|rule| rule.has_connection_filters()) {
+        if rule.action == RuleAction::Limit {
+            if caps_direction(rule, is_outbound) {
+                let mut has_rule_limit = limiter.has_rule_rate_limit(rule.id, is_outbound);
+                if !has_rule_limit {
+                    // If a scheduled rule activated between reconciles, materialize its bucket
+                    // immediately.
+                    limiter.set_rule_limit(
+                        rule.id,
+                        if caps_direction(rule, false) {
+                            rule.download_bytes_per_second
+                        } else {
+                            0
+                        },
+                        if caps_direction(rule, true) {
+                            rule.upload_bytes_per_second
+                        } else {
+                            0
+                        },
+                    );
+                    has_rule_limit = limiter.has_rule_rate_limit(rule.id, is_outbound);
+                }
+                rule_limit_id = Some(rule.id);
+                has_app_limit = has_rule_limit || limiter.has_quota_throttle(process_id);
+            } else {
+                // This direction isn't capped by the rule; don't touch any stale per-rule bucket.
+                let quota_throttled = limiter.has_quota_throttle(process_id);
+                rule_limit_id = quota_throttled.then(Uuid::nil);
+                has_app_limit = quota_throttled;
+            }
+        } else {
+            // A higher-priority connection-filtered Allow rule exempts this connection from a
+            // lower-priority process-wide rule limit, while keeping any active quota throttle
+            // and whole-PC limit in force.
+            let quota_throttled = limiter.has_quota_throttle(process_id);
+            rule_limit_id = quota_throttled.then(Uuid::nil);
+            has_app_limit = quota_throttled;
+        }
+    } else {
+        has_app_limit = limiter.has_rate_limit(process_id);
+    }
     let limits = limits_for(
         protection,
         protocol,
@@ -1340,50 +1704,99 @@ pub fn charge(
         payload_length,
         closes_flow,
         pc_limit_counts,
-        limiter.has_rate_limit(process_id),
+        has_app_limit,
         process_id == SYSTEM_PROCESS_ID,
         tunnel_on_lookup_port,
     );
-    reserve(limiter, scheduler, process_id, limits, payload_length, is_outbound)
+    reserve(
+        limiter,
+        scheduler,
+        process_id,
+        limits,
+        payload_length,
+        header_bytes,
+        line,
+        rule_limit_id,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reserve(
     limiter: &ProcessRateLimiter,
     scheduler: &PacketScheduler,
     process_id: u32,
     limits: PacketLimits,
     payload_length: i32,
-    is_outbound: bool,
+    header_bytes: i32,
+    line: PacketLine,
+    rule_limit_id: Option<Uuid>,
 ) -> (PacketFate, Duration) {
     if !limits.any() {
+        if limits.uses_whole_pc {
+            limiter.charge_whole_pc(header_bytes, line.is_outbound);
+        }
         return (PacketFate::Send, Duration::ZERO);
     }
-    if !scheduler.has_room(process_id) {
+    let max_delay = scheduler.longest_wait(&line);
+    if max_delay.is_zero() {
         return (PacketFate::Drop, Duration::ZERO);
     }
-    let max_delay = Duration::from_millis(MAX_DELAY_MS);
+    if scheduler.take_dropped(&line, payload_length.max(0) as usize) {
+        return (PacketFate::Delay, IN_A_DROPPED_PLACE);
+    }
+    let is_outbound = line.is_outbound;
     let reserved = if limits.app {
-        limiter.try_reserve_with_pc(process_id, payload_length, is_outbound, limits.whole_pc, max_delay)
+        if let Some(rule_id) = rule_limit_id {
+            limiter.try_reserve_rule(
+                rule_id,
+                process_id,
+                payload_length,
+                is_outbound,
+                limits.whole_pc,
+                max_delay,
+                header_bytes,
+            )
+        } else {
+            limiter.try_reserve_with_pc_headers(
+                process_id,
+                payload_length,
+                is_outbound,
+                limits.whole_pc,
+                max_delay,
+                header_bytes,
+            )
+        }
     } else {
-        limiter.try_reserve_whole_pc(process_id, payload_length, is_outbound, max_delay)
+        limiter.try_reserve_whole_pc(
+            process_id,
+            payload_length + header_bytes,
+            is_outbound,
+            max_delay,
+        )
     };
     let Some(delay) = reserved else {
         return (PacketFate::Drop, Duration::ZERO);
     };
-    if delay > Duration::ZERO || scheduler.has_queued(process_id, is_outbound) {
+    if delay > Duration::ZERO || scheduler.has_queued_line(&line) {
         (PacketFate::Delay, delay)
     } else {
         (PacketFate::Send, delay)
     }
 }
 
+/// Carries out what `charge` decided: true when the packet goes in this batch, false when it was
+/// dropped or staged to leave later. `holds_its_place` says it carries data or closes its
+/// connection, so it mustn't pass what that connection has waiting.
+#[allow(clippy::too_many_arguments)]
 fn apply(
     fate: PacketFate,
-    process_id: u32,
+    line: PacketLine,
     packet: &[u8],
     addr: &WinDivertAddress,
     delay: Duration,
     scheduler: &PacketScheduler,
+    holds_its_place: bool,
+    traffic: PacketTraffic,
 ) -> bool {
     match fate {
         PacketFate::Drop => {
@@ -1392,10 +1805,14 @@ fn apply(
         }
         PacketFate::Delay => {
             // Held until this batch's own packets are out; see handle_batch.
-            scheduler.stage(process_id, packet, addr, delay);
+            if delay == IN_A_DROPPED_PLACE {
+                scheduler.stage_in_dropped_place(line, packet, addr, traffic);
+            } else {
+                scheduler.stage_line(line, packet, addr, delay, traffic);
+            }
             false
         }
-        PacketFate::Send => true,
+        PacketFate::Send => !holds_its_place || !scheduler.stage_behind_its_own(line, packet, addr, traffic),
     }
 }
 
@@ -1840,8 +2257,8 @@ mod tests {
             include_lan,
         }));
         let max_delay = Duration::from_millis(MAX_DELAY_MS);
-        assert!(limiter.try_reserve_whole_pc(UNOWNED_TRAFFIC_ID, 65_536, false, max_delay).is_some());
-        assert!(limiter.try_reserve_whole_pc(UNOWNED_TRAFFIC_ID, 65_536, true, max_delay).is_some());
+        assert!(limiter.try_reserve_whole_pc(UNOWNED_TRAFFIC_ID, 3_028, false, max_delay).is_some());
+        assert!(limiter.try_reserve_whole_pc(UNOWNED_TRAFFIC_ID, 3_028, true, max_delay).is_some());
         limiter
     }
 
@@ -2759,7 +3176,7 @@ mod tests {
     #[test]
     fn lookup_port_tunnel_limit_function_checks_against_token_bucket_helper() {
         let bucket = TokenBucket::new(1000);
-        assert_eq!(bucket.capacity_bytes(), 65_536);
+        assert_eq!(bucket.capacity_bytes(), crate::rate_limiting::token_bucket::MIN_BURST_BYTES);
         let limiter = limiter_with_pc_limit_used_up(false);
         let scheduler = PacketScheduler::new();
         let (fate, _) = charge_unowned(
@@ -2774,6 +3191,8 @@ mod tests {
             Side::Ordinary,
             false,
             false,
+            0,
+            0,
         );
         assert_eq!(fate, PacketFate::Delay);
         let (fate, _) = charge_unowned(
@@ -2788,7 +3207,370 @@ mod tests {
             Side::Ordinary,
             false,
             false,
+            0,
+            0,
         );
         assert_eq!(fate, PacketFate::Send);
+    }
+
+    #[test]
+    fn packet_filter_leaves_out_only_dhcp_handshakes() {
+        assert!(PACKET_FILTER.starts_with("not udp or ("));
+        assert!(PACKET_FILTER.contains("udp.SrcPort != 68 or udp.DstPort != 67"));
+        assert!(PACKET_FILTER.contains("udp.SrcPort != 67 or (udp.DstPort != 68 and udp.DstPort != 67)"));
+        assert!(PACKET_FILTER.contains("udp.SrcPort != 546 or udp.DstPort != 547"));
+        assert!(PACKET_FILTER.contains("udp.SrcPort != 547 or udp.DstPort != 546"));
+        // A server answering from its own port on UDP 67 is not DHCP and is taken like the rest.
+        assert_eq!(PACKET_FILTER.matches("udp.SrcPort != 67").count(), 1);
+        assert!(!PACKET_FILTER.contains("SrcPort != 67 and"));
+    }
+
+    #[test]
+    fn header_bytes_count_ip_transport_and_ethernet_headers_per_frame() {
+        // 1460 payload in a 1500-byte IPv4+TCP packet: 40 bytes headers + 14 Ethernet.
+        assert_eq!(header_bytes(1500, 1460), 54);
+        // A 1040-byte packet with 1000 payload.
+        assert_eq!(header_bytes(1040, 1000), 54);
+        // A jumbo packet is split into frames each with its own headers: 3960 bytes = 3 frames
+        // of 1460; packet is 4000 bytes, so 40+14 per frame.
+        assert_eq!(header_bytes(4000, 3960), 3 * 54);
+        // A bare ACK has no payload: the whole IP packet plus the frame header is counted.
+        assert_eq!(header_bytes(40, 0), 54);
+    }
+
+    #[test]
+    fn dropped_packet_is_not_counted_and_delayed_packet_is_counted_when_it_leaves() {
+        let clock: Arc<AtomicI64> = Arc::new(AtomicI64::new(0));
+        let limiter = ProcessRateLimiter::with_clock(Arc::new(move || clock.load(Ordering::SeqCst)));
+        limiter.set_pc_limit(Some(onl_core::models::WholePcLimit {
+            download_bytes_per_second: 10_000,
+            upload_bytes_per_second: 0,
+            include_lan: false,
+        }));
+        let max_delay = Duration::from_millis(MAX_DELAY_MS);
+        assert!(limiter.try_reserve_whole_pc(UNOWNED_TRAFFIC_ID, 3_028, false, max_delay).is_some());
+        let flows = Arc::new(FlowTracker::new());
+        let flow_key = flow_key_tcp(pc(), 50123, server(), 443);
+        flows.register_flow(flow_key, 4242, "game", Some(r"C:\Games\game.exe"), None, None);
+        let monitor = new_monitor();
+        let interceptor = new_interceptor_with(
+            flows.clone(),
+            limiter,
+            monitor.clone(),
+            Arc::new(FakeServiceHosts::new()),
+            empty_adapters(),
+        );
+        let (tx, rx) = mpsc::channel::<usize>();
+        interceptor
+            .scheduler()
+            .set_sender(Arc::new(move |bytes: &[u8], _addrs: &[WinDivertAddress]| {
+                let _ = tx.send(bytes.len());
+            }))
+            .unwrap();
+
+        // 1000 bytes waits about 105 ms, so it is staged and not counted yet.
+        assert!(!interceptor.process_network_packet(
+            &ipv4_tcp(server(), 443, pc(), 50123, 1000),
+            &network_addr(false)
+        ));
+        assert_eq!(monitor.get_process_info(4242).map(|info| info.total_bytes_received), Some(0));
+        interceptor.scheduler().commit_staged();
+        let sent_len = rx.recv_timeout(Duration::from_secs(2)).expect("delayed packet sent");
+        assert_eq!(sent_len, 1040);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while monitor
+            .get_process_info(4242)
+            .is_none_or(|info| info.total_bytes_received != 1000)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(monitor.get_process_info(4242).map(|info| info.total_bytes_received), Some(1000));
+        let connection = flows.lookup_connection(flow_key).unwrap();
+        assert_eq!(connection.bytes_received, 1000);
+
+        // A 60 KB packet would wait past 400 ms and is dropped: it is never counted.
+        assert!(!interceptor.process_network_packet(
+            &ipv4_tcp(server(), 443, pc(), 50124, 60_000),
+            &network_addr(false)
+        ));
+        assert_eq!(interceptor.total_dropped(), 1);
+        assert_eq!(monitor.get_process_info(4242).map(|info| info.total_bytes_received), Some(1000));
+        assert_eq!(flows.lookup_connection(flow_key).unwrap().bytes_received, 1000);
+    }
+
+    #[test]
+    fn bare_ack_is_sent_at_once_and_charged_to_the_upload_limit() {
+        let clock: Arc<AtomicI64> = Arc::new(AtomicI64::new(0));
+        let limiter = ProcessRateLimiter::with_clock(Arc::new(move || clock.load(Ordering::SeqCst)));
+        limiter.set_pc_limit(Some(onl_core::models::WholePcLimit {
+            download_bytes_per_second: 0,
+            upload_bytes_per_second: 10_000,
+            include_lan: false,
+        }));
+        let max_delay = Duration::from_millis(MAX_DELAY_MS);
+        assert!(limiter.try_reserve_whole_pc(UNOWNED_TRAFFIC_ID, 3_028, true, max_delay).is_some());
+        let flows = Arc::new(FlowTracker::new());
+        flows.register_flow(
+            flow_key_tcp(pc(), 50123, server(), 443),
+            4242,
+            "game",
+            Some(r"C:\Games\game.exe"),
+            None,
+            None,
+        );
+        let monitor = new_monitor();
+        let interceptor = new_interceptor_with(
+            flows,
+            limiter.clone(),
+            monitor,
+            Arc::new(FakeServiceHosts::new()),
+            empty_adapters(),
+        );
+        // The outbound ACK carries no data and goes at once, even with the bucket empty.
+        assert!(interceptor.process_network_packet(
+            &ipv4_tcp(pc(), 50123, server(), 443, 0),
+            &network_addr(true)
+        ));
+        // Its 40-byte IP packet plus the frame header is 54 bytes: with the bucket at 0, the next
+        // 106 bytes wait (106 + 54) / 10_000 = 16 ms instead of 10.6 ms.
+        let delay = limiter
+            .try_reserve_whole_pc(UNOWNED_TRAFFIC_ID, 106, true, Duration::from_secs(1))
+            .unwrap();
+        assert!(
+            delay >= Duration::from_millis(15) && delay <= Duration::from_millis(17),
+            "delay {:?}",
+            delay
+        );
+    }
+
+    #[test]
+    fn processes_of_one_app_share_its_limit_and_host_programs_do_not() {
+        let clock: Arc<AtomicI64> = Arc::new(AtomicI64::new(0));
+        let limiter = ProcessRateLimiter::with_clock(Arc::new(move || clock.load(Ordering::SeqCst)));
+        limiter.set_limit(1, 0, 100_000);
+        limiter.set_limit(2, 0, 100_000);
+        let flows = Arc::new(FlowTracker::new());
+        flows.register_flow(
+            flow_key_tcp(pc(), 50001, server(), 443),
+            1,
+            "chrome",
+            Some(r"C:\Program Files\Chrome\chrome.exe"),
+            None,
+            None,
+        );
+        flows.register_flow(
+            flow_key_tcp(pc(), 50002, server(), 443),
+            2,
+            "chrome",
+            Some(r"C:\Program Files\Chrome\chrome.exe"),
+            None,
+            None,
+        );
+        let monitor = new_monitor();
+        let interceptor = new_interceptor_with(
+            flows,
+            limiter.clone(),
+            monitor,
+            Arc::new(FakeServiceHosts::new()),
+            empty_adapters(),
+        );
+        // First process uses 4000 of the shared 5000-byte burst.
+        assert!(interceptor.process_network_packet(
+            &ipv4_tcp(pc(), 50001, server(), 443, 4000),
+            &network_addr(true)
+        ));
+        // The second process of the same program joins the app's bucket and waits ~30 ms.
+        assert!(!interceptor.process_network_packet(
+            &ipv4_tcp(pc(), 50002, server(), 443, 4000),
+            &network_addr(true)
+        ));
+        assert_eq!(limiter.share_of(1), limiter.share_of(2));
+
+        // Two Python processes are two unrelated scripts: each has the limit to itself.
+        let clock2: Arc<AtomicI64> = Arc::new(AtomicI64::new(0));
+        let host_limiter = ProcessRateLimiter::with_clock(Arc::new(move || clock2.load(Ordering::SeqCst)));
+        host_limiter.set_limit(3, 0, 100_000);
+        host_limiter.set_limit(4, 0, 100_000);
+        let host_flows = Arc::new(FlowTracker::new());
+        host_flows.register_flow(
+            flow_key_tcp(pc(), 50003, server(), 443),
+            3,
+            "python",
+            Some(r"C:\Python\python.exe"),
+            None,
+            None,
+        );
+        host_flows.register_flow(
+            flow_key_tcp(pc(), 50004, server(), 443),
+            4,
+            "python",
+            Some(r"C:\Python\python.exe"),
+            None,
+            None,
+        );
+        let host_interceptor = new_interceptor_with(
+            host_flows,
+            host_limiter,
+            new_monitor(),
+            Arc::new(FakeServiceHosts::new()),
+            empty_adapters(),
+        );
+        assert!(host_interceptor.process_network_packet(
+            &ipv4_tcp(pc(), 50003, server(), 443, 4000),
+            &network_addr(true)
+        ));
+        assert!(host_interceptor.process_network_packet(
+            &ipv4_tcp(pc(), 50004, server(), 443, 4000),
+            &network_addr(true)
+        ));
+    }
+
+    #[test]
+    fn connection_filtered_rule_paces_matches_with_one_shared_bucket() {
+        let clock: Arc<AtomicI64> = Arc::new(AtomicI64::new(0));
+        let limiter = ProcessRateLimiter::with_clock(Arc::new(move || clock.load(Ordering::SeqCst)));
+        let flows = Arc::new(FlowTracker::new());
+        flows.register_flow(
+            flow_key_tcp(pc(), 50001, server(), 443),
+            42,
+            "chrome",
+            Some(r"C:\Program Files\Chrome\chrome.exe"),
+            None,
+            None,
+        );
+        let rules = Arc::new(RuleEngine::new());
+        let mut rule = BandwidthRule {
+            process_name: Some("chrome".to_string()),
+            action: RuleAction::Limit,
+            direction: RuleDirection::Download,
+            download_bytes_per_second: 100_000,
+            ..Default::default()
+        };
+        rule.remote_port_filter = Some(onl_core::models::PortFilter::parse("443"));
+        rules.add_rule(rule).unwrap();
+        let monitor = new_monitor();
+        let interceptor = WinDivertInterceptor::with_tunnel_adapters(
+            flows,
+            limiter,
+            rules,
+            monitor,
+            Arc::new(NoopDriverService),
+            Arc::new(FakeServiceHosts::new()),
+            empty_adapters(),
+            None,
+            None,
+        );
+        // First 4000 bytes use the rule's 5000-byte burst; the next 4000 wait ~30 ms.
+        assert!(interceptor.process_network_packet(
+            &ipv4_tcp(server(), 443, pc(), 50001, 4000),
+            &network_addr(false)
+        ));
+        assert!(!interceptor.process_network_packet(
+            &ipv4_tcp(server(), 443, pc(), 50001, 4000),
+            &network_addr(false)
+        ));
+        // Port 80 doesn't match the filtered rule and goes straight out.
+        assert!(interceptor.process_network_packet(
+            &ipv4_tcp(server(), 80, pc(), 50001, 4000),
+            &network_addr(false)
+        ));
+    }
+
+    #[test]
+    fn later_fragments_of_a_large_udp_datagram_are_charged_to_its_app() {
+        let clock: Arc<AtomicI64> = Arc::new(AtomicI64::new(0));
+        let limiter = ProcessRateLimiter::with_clock(Arc::new(move || clock.load(Ordering::SeqCst)));
+        limiter.set_limit(42, 10_000, 0);
+        let flows = Arc::new(FlowTracker::new());
+        flows.register_flow(
+            flow_key_udp(server(), 5000, pc(), 50000),
+            42,
+            "game",
+            Some(r"C:\Games\game.exe"),
+            None,
+            None,
+        );
+        let monitor = new_monitor();
+        let interceptor = new_interceptor_with(
+            flows,
+            limiter,
+            monitor.clone(),
+            Arc::new(FakeServiceHosts::new()),
+            empty_adapters(),
+        );
+        // First fragment: 2000 bytes of a larger UDP datagram (MF set, UDP length 8008).
+        let mut first = ipv4_udp(server(), 5000, pc(), 50000, &vec![0u8; 2000]);
+        first[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+        first[4..6].copy_from_slice(&0x4242u16.to_be_bytes());
+        first[24..26].copy_from_slice(&8008u16.to_be_bytes());
+        assert!(interceptor.process_network_packet(&first, &network_addr(false)));
+        assert_eq!(monitor.get_process_info(42).map(|info| info.total_bytes_received), Some(2000));
+
+        // Later fragment has no ports; its 2000 bytes still wait for the app's 10 KB/s bucket.
+        let mut later = vec![0u8; 20 + 2000];
+        later[0] = 0x45;
+        let total = later.len() as u16;
+        later[2..4].copy_from_slice(&total.to_be_bytes());
+        later[4..6].copy_from_slice(&0x4242u16.to_be_bytes());
+        later[6..8].copy_from_slice(&(185u16).to_be_bytes());
+        later[9] = 17;
+        if let IpAddr::V4(v) = server() {
+            later[12..16].copy_from_slice(&v.octets());
+        }
+        if let IpAddr::V4(v) = pc() {
+            later[16..20].copy_from_slice(&v.octets());
+        }
+        assert!(!interceptor.process_network_packet(&later, &network_addr(false)));
+        assert_eq!(interceptor.total_delayed(), 1);
+    }
+
+    #[test]
+    fn forgetting_a_process_drops_packets_queued_for_its_own_limit() {
+        let flows = Arc::new(FlowTracker::new());
+        let monitor = new_monitor();
+        let interceptor = new_interceptor_with(
+            flows.clone(),
+            ProcessRateLimiter::new(),
+            monitor,
+            Arc::new(FakeServiceHosts::new()),
+            empty_adapters(),
+        );
+        interceptor.scheduler().enqueue(7, &[1, 2, 3, 4], &network_addr(true), Duration::ZERO);
+        assert_eq!(interceptor.total_dropped(), 0);
+        flows.forget_process(7, None, None);
+        assert_eq!(interceptor.total_dropped(), 1);
+        assert!(!interceptor.scheduler().has_queued(7, true));
+    }
+
+    #[test]
+    fn non_dhcp_traffic_on_dhcp_ports_is_limited_like_anything_else() {
+        // Only the handshake pairs are filtered at the driver; anything else on those ports
+        // reaches the packet loop and counts for its app and the whole-PC limit.
+        let limits = limits_for(
+            ProcessProtection::None,
+            TransportProtocol::Udp,
+            67,
+            500,
+            false,
+            true,
+            true,
+            false,
+            false,
+        );
+        assert!(limits.whole_pc);
+        assert!(limits.app);
+        let limits = limits_for(
+            ProcessProtection::None,
+            TransportProtocol::Udp,
+            547,
+            500,
+            false,
+            true,
+            true,
+            false,
+            false,
+        );
+        assert!(limits.whole_pc && limits.app);
     }
 }

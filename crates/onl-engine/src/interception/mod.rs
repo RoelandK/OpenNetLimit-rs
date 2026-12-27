@@ -13,6 +13,7 @@ pub mod route_hops;
 pub mod socket_owners;
 pub mod transition_servers;
 pub mod tunnel_adapters;
+pub mod udp_fragments;
 pub mod windivert;
 pub mod windivert_address;
 pub mod windivert_driver_service;
@@ -33,7 +34,7 @@ pub use flow_tracker::FlowTracker;
 pub use lookup_port_tunnels::LookupPortTunnels;
 pub use os_socket_table::OpenSocket;
 pub use packet_endpoints::PacketEndpoints;
-pub use packet_scheduler::{PacketBatchSender, PacketScheduler};
+pub use packet_scheduler::{LeavingFn, PacketBatchSender, PacketLine, PacketScheduler, PacketTraffic};
 pub use socket_owners::{ProcessIdentity, SocketOwners, SYSTEM_PROCESS_ID};
 pub use tunnel_adapters::{
     read_adapters, Adapter as TunnelAdapter, ReadAdaptersFn, ReadServersFn, ReadTeredoPortFn, RunFn, Side as TunnelSide,
@@ -52,11 +53,12 @@ pub use windivert_driver_service::{
     DriverService, DriverServiceError, DriverServiceState, WindowsDriverService,
 };
 pub use windivert_interceptor::{
-    attribute, charge, charge_unowned, drops, filter_batch, handle_batch, limits_for, open_connections, parse_packet,
-    send_kept, slice_packet_length, try_cache_dns_response, try_read_ip_header, BatchResult, CountryLookupFn,
-    InterceptorStatus, KeptPackets, PacketFate, PacketInterceptor, PacketLimits, ParsedPacket, StartError,
-    WinDivertInterceptor, FLOW_LAYER_FLAGS, FORWARD_LAYER_FLAGS, LOOKUP_PAYLOAD_MAX, NETWORK_BATCH_SIZE,
-    NETWORK_BUFFER_BYTES, NETWORK_LAYER_FLAGS, NETWORK_QUEUE_BYTES, NETWORK_QUEUE_LENGTH, UNOWNED_TRAFFIC_ID,
+    attribute, charge, charge_unowned, drops, filter_batch, handle_batch, header_bytes, limits_for, line_of,
+    open_connections, parse_packet, send_kept, slice_packet_length, try_cache_dns_response, try_read_ip_header,
+    BatchResult, CountryLookupFn, InterceptorStatus, KeptPackets, PacketFate, PacketInterceptor, PacketLimits,
+    ParsedPacket, StartError, WinDivertInterceptor, FLOW_LAYER_FLAGS, FORWARD_LAYER_FLAGS, LOOKUP_PAYLOAD_MAX,
+    NETWORK_BATCH_SIZE, NETWORK_BUFFER_BYTES, NETWORK_LAYER_FLAGS, NETWORK_QUEUE_BYTES, NETWORK_QUEUE_LENGTH,
+    PACKET_FILTER, UNOWNED_TRAFFIC_ID,
 };
 pub use windivert_open_exception::{
     flags_to_string, WinDivertLayer, WinDivertOpenException, WINDIVERT_FLAG_DROP, WINDIVERT_FLAG_FRAGMENTS,
