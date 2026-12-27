@@ -9,8 +9,8 @@ use crate::rate_limiting::ProcessRateLimiter;
 use crate::rules::RuleEngine;
 use chrono::{DateTime, Duration, Utc};
 use onl_core::models::{
-    BandwidthRule, ProcessTrafficInfo, ProcessUsageDelta, RuleAction, TrafficPriority, TrafficSnapshot,
-    TrafficUsageDelta,
+    BandwidthRule, PortFilter, ProcessTrafficInfo, ProcessUsageDelta, RuleAction, TrafficPriority,
+    TrafficSnapshot, TrafficUsageDelta,
 };
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -767,7 +767,7 @@ mod tests {
         let mut info = ProcessTrafficInfo { process_name: "steam".into(), ..Default::default() };
         assert!(TrafficMonitor::blocked_by_rule(Some(&[block.clone(), allow.clone()]), &info, None));
         // A connection-filtered rule isn't "all connections".
-        block.remote_port_filter = Some(443);
+        block.remote_port_filter = Some(PortFilter::from(443));
         assert!(!TrafficMonitor::blocked_by_rule(Some(&[block, allow.clone()]), &info, None));
         assert!(!TrafficMonitor::blocked_by_rule(Some(&[allow]), &info, None));
         info.process_name = "zoom".into();

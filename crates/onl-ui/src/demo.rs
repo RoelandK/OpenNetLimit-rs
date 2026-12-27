@@ -141,6 +141,7 @@ impl DemoService {
                 schedule: Some(RuleSchedule {
                     start_time: TimeOfDay::from_hms(9, 0, 0),
                     end_time: TimeOfDay::from_hms(17, 0, 0),
+                    more_hours: None,
                     active_days: Some(weekdays),
                 }),
                 ..BandwidthRule::default()

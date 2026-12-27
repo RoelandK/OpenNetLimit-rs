@@ -1018,7 +1018,7 @@ mod tests {
 
         // A rule on one port already keeps the service from asking, so the Allow is added.
         let mut one_port = own(RuleAction::Limit, 0, TrafficPriority::Normal);
-        one_port.remote_port_filter = Some(443);
+        one_port.remote_port_filter = Some(PortFilter::from(443));
         let mut sink = MockSink::new(vec![one_port]);
         let outcome = set_priority(&mut sink, Lang::En, None, "steam", Some(PATH), TrafficPriority::High, true);
         assert_eq!(verbs(&sink), vec!["RULES", "ADD_RULE"]);
@@ -1037,7 +1037,7 @@ mod tests {
     fn set_limit_updates_existing_or_adds_ahead_of_a_wider_limit() {
         // Leaves a limit on one port alone and adds one for all traffic.
         let mut one_port = own(RuleAction::Limit, 0, TrafficPriority::Normal);
-        one_port.remote_port_filter = Some(443);
+        one_port.remote_port_filter = Some(PortFilter::from(443));
         let mut sink = MockSink::new(vec![one_port]);
         set_limit(&mut sink, Lang::En, None, "steam", 200 * 1024, 0, None, Some(PATH));
         assert_eq!(verbs(&sink), vec!["RULES", "ADD_RULE"]);

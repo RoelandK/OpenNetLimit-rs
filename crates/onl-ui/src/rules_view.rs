@@ -5,8 +5,8 @@ use crate::format::{self, BYTES_PER_KB, BYTES_PER_MB};
 use crate::localization::{format as tr, format_owned, text, Lang};
 use chrono::Timelike;
 use onl_core::models::{
-    BandwidthAlertRule, BandwidthRule, DayOfWeek, QuotaAction, QuotaConfig, QuotaPeriod, RuleAction,
-    RuleDirection, RuleSchedule, TimeOfDay, TrafficPriority,
+    BandwidthAlertRule, BandwidthRule, DayOfWeek, PortFilter, QuotaAction, QuotaConfig, QuotaPeriod,
+    RuleAction, RuleDirection, RuleSchedule, TimeOfDay, TrafficPriority,
 };
 use serde::Deserialize;
 
@@ -207,6 +207,7 @@ impl RuleDraft {
             Some(RuleSchedule {
                 start_time,
                 end_time,
+                more_hours: None,
                 active_days: if days.is_empty() { None } else { Some(days) },
             })
         };
@@ -738,12 +739,13 @@ mod tests {
     #[test]
     fn draft_round_trips_and_preserves_hidden_fields() {
         let mut rule = base_rule();
-        rule.remote_port_filter = Some(443);
+        rule.remote_port_filter = Some(PortFilter::from(443));
         rule.protocol_filter = Some("TCP".into());
         rule.priority = 7;
         rule.schedule = Some(RuleSchedule {
             start_time: TimeOfDay::from_hms(22, 0, 0),
             end_time: TimeOfDay::from_hms(6, 30, 0),
+            more_hours: None,
             active_days: Some(vec![DayOfWeek::Monday, DayOfWeek::Friday]),
         });
         rule.quota = Some(QuotaConfig {
@@ -767,7 +769,7 @@ mod tests {
 
         let built = draft.build(Some(&rule)).unwrap();
         assert_eq!(built.id, rule.id);
-        assert_eq!(built.remote_port_filter, Some(443));
+        assert_eq!(built.remote_port_filter, Some(PortFilter::from(443)));
         assert_eq!(built.protocol_filter.as_deref(), Some("TCP"));
         assert_eq!(built.priority, 7);
         assert_eq!(built.schedule.as_ref().unwrap().start_time, TimeOfDay::from_hms(22, 0, 0));
@@ -943,6 +945,7 @@ mod tests {
         let schedule = RuleSchedule {
             start_time: TimeOfDay::from_hms(9, 0, 0),
             end_time: TimeOfDay::from_hms(17, 0, 0),
+            more_hours: None,
             active_days: Some(vec![
                 DayOfWeek::Monday,
                 DayOfWeek::Tuesday,
@@ -958,6 +961,7 @@ mod tests {
         let gapped = RuleSchedule {
             start_time: None,
             end_time: None,
+            more_hours: None,
             active_days: Some(vec![
                 DayOfWeek::Sunday,
                 DayOfWeek::Monday,

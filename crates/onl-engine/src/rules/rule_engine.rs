@@ -129,6 +129,7 @@ impl RuleEngine {
     }
 
     pub fn add_rule(&self, mut rule: BandwidthRule) -> Result<BandwidthRule, RuleError> {
+        rule.normalize_note();
         {
             let mut inner = self.inner.write();
             // A rule copied from an export keeps its id, so a new rule whose id is taken gets its own.
@@ -194,7 +195,8 @@ impl RuleEngine {
         }
     }
 
-    pub fn update_rule(&self, rule: BandwidthRule) -> Result<(), RuleError> {
+    pub fn update_rule(&self, mut rule: BandwidthRule) -> Result<(), RuleError> {
+        rule.normalize_note();
         {
             let mut inner = self.inner.write();
             let index = inner.rules.iter().position(|r| r.id == rule.id);
@@ -222,7 +224,8 @@ impl RuleEngine {
     /// Replaces a rule that's there and returns true, or changes nothing and returns false when
     /// there's none with its id. `update_rule` adds one that's missing, which is right for an
     /// import but brought back a rule someone deleted while another window still showed it.
-    pub fn try_update_rule(&self, rule: BandwidthRule) -> Result<bool, RuleError> {
+    pub fn try_update_rule(&self, mut rule: BandwidthRule) -> Result<bool, RuleError> {
+        rule.normalize_note();
         {
             let mut inner = self.inner.write();
             let Some(index) = inner.rules.iter().position(|r| r.id == rule.id) else {
@@ -372,6 +375,9 @@ impl RuleEngine {
             Err(_) => serde_json::from_str(&json)?,
         };
         let mut rules: Vec<BandwidthRule> = parsed.into_iter().flatten().collect();
+        for rule in &mut rules {
+            rule.normalize_note();
+        }
         give_each_its_own_id(&mut rules);
         let removed_lately = load_removed(&removed_rules_path(file_path));
         {
@@ -434,6 +440,9 @@ impl RuleEngine {
             return Err(RuleError("A rule in the list is empty.".to_string()));
         }
         let mut rules: Vec<BandwidthRule> = parsed.into_iter().flatten().collect();
+        for rule in &mut rules {
+            rule.normalize_note();
+        }
         give_each_its_own_id(&mut rules);
 
         let changed;
@@ -546,9 +555,14 @@ fn validate_rule(rule: &BandwidthRule, existing: Option<&BandwidthRule>) -> Resu
     if rule.download_bytes_per_second < 0 || rule.upload_bytes_per_second < 0 {
         return Err(RuleError("Download and upload rates cannot be negative.".to_string()));
     }
-    if let Some(port) = rule.remote_port_filter {
-        if !(1..=65535).contains(&port) && existing.and_then(|e| e.remote_port_filter) != Some(port) {
-            return Err(RuleError(format!("Port filter {port} must be between 1 and 65535.")));
+    // A rule that replaces one which already had a bad value may keep it (rules.json is loaded
+    // without these checks, so an old rule can still be turned off or renamed); a new value is
+    // always checked.
+    if let Some(filter) = &rule.remote_port_filter {
+        if let Some(wrong) = filter.error() {
+            if existing.and_then(|e| e.remote_port_filter.as_ref()) != Some(filter) {
+                return Err(RuleError(format!("{wrong} Leave the filter out for any port.")));
+            }
         }
     }
     if let Some(filter) = &rule.remote_address_filter {
@@ -556,11 +570,58 @@ fn validate_rule(rule: &BandwidthRule, existing: Option<&BandwidthRule>) -> Resu
             && !BandwidthRule::is_valid_remote_address_filter(filter)
             && existing.and_then(|e| e.remote_address_filter.as_deref()) != Some(filter.as_str())
         {
-            return Err(RuleError(format!("\"{filter}\" is not a valid IP address or CIDR.")));
+            return Err(RuleError(format!(
+                "\"{filter}\" is not a valid IP address or CIDR. Leave the filter out for any address."
+            )));
+        }
+    }
+    if let Some(protocol) = &rule.protocol_filter {
+        if !BandwidthRule::is_valid_protocol_filter(protocol)
+            && existing.and_then(|e| e.protocol_filter.as_deref()) != Some(protocol.as_str())
+        {
+            return Err(RuleError(format!(
+                "\"{protocol}\" isn't a protocol a rule can filter by. Use Tcp or Udp, or leave the filter out for both."
+            )));
+        }
+    }
+    if let Some(domain) = &rule.dns_domain_filter {
+        if !BandwidthRule::is_valid_domain_filter(domain)
+            && existing.and_then(|e| e.dns_domain_filter.as_deref()) != Some(domain.as_str())
+        {
+            return Err(RuleError(format!(
+                "\"{domain}\" isn't a domain name. Use one like example.com, or *.example.com for everything under it, or leave the filter out."
+            )));
         }
     }
     if rule.quota.as_ref().is_some_and(|q| q.limit_bytes < 0) {
         return Err(RuleError("Quota limit cannot be negative.".to_string()));
+    }
+    if let Some(quota) = &rule.quota {
+        use onl_core::models::QuotaAction;
+        if quota.on_exceeded == QuotaAction::Throttle
+            && quota.throttle_bytes_per_second <= 0
+            && !(existing
+                .and_then(|e| e.quota.as_ref())
+                .is_some_and(|before| {
+                    before.on_exceeded == QuotaAction::Throttle
+                        && before.throttle_bytes_per_second == quota.throttle_bytes_per_second
+                }))
+        {
+            return Err(RuleError(
+                "A quota that slows the app down once it's used up needs a throttle speed above 0."
+                    .to_string(),
+            ));
+        }
+    }
+    if let Some(schedule) = &rule.schedule {
+        if schedule.has_wrong_more_hours()
+            && existing.and_then(|e| e.schedule.as_ref()).is_none_or(|s| !s.has_wrong_more_hours())
+        {
+            return Err(RuleError(
+                "Each of the moreHours in a schedule needs a startTime and an endTime, and so does the schedule they're in."
+                    .to_string(),
+            ));
+        }
     }
     // A blank name matches no network, so the rule would never apply and nothing would say why.
     if let Some(networks) = &rule.network_names {
@@ -577,6 +638,49 @@ fn validate_rule(rule: &BandwidthRule, existing: Option<&BandwidthRule>) -> Resu
                 ));
             }
         }
+    }
+    if let Some(countries) = &rule.country_filter {
+        let same_as_before = existing.and_then(|e| e.country_filter.as_deref()) == Some(countries.as_slice());
+        if !same_as_before {
+            if countries.iter().any(|c| is_blank(c)) {
+                return Err(RuleError("A country code in CountryFilter can't be empty.".to_string()));
+            }
+            if let Some(wrong) = countries
+                .iter()
+                .find(|code| code.trim().chars().count() != 2 || !code.trim().chars().all(|c| c.is_ascii_alphabetic()))
+            {
+                return Err(RuleError(format!(
+                    "\"{wrong}\" isn't a country code. Use the two-letter ones, like US or DE."
+                )));
+            }
+        }
+    }
+    let note = rule.note.as_deref().map(str::trim).filter(|n| !n.is_empty());
+    if let Some(note) = note {
+        let before = existing
+            .and_then(|e| e.note.as_deref())
+            .map(str::trim)
+            .filter(|n| !n.is_empty());
+        if note.chars().count() > BandwidthRule::MAX_NOTE_LENGTH && Some(note) != before {
+            return Err(RuleError(format!(
+                "A note can have at most {} characters. This one has {}.",
+                BandwidthRule::MAX_NOTE_LENGTH,
+                note.chars().count()
+            )));
+        }
+    }
+    if rule.include_children
+        && !rule.can_include_children()
+        && existing.is_none_or(|e| !e.include_children)
+    {
+        return Err(RuleError(
+            if rule.service_name.is_none() {
+                "Windows starts most programs from this one, so a rule on it can't include the programs it starts."
+            } else {
+                "A rule on a service can't include the programs it starts."
+            }
+            .to_string(),
+        ));
     }
     if let Some(service) = &rule.service_name {
         // A service rule covers whatever process the service runs in, so a name or path beside
@@ -813,12 +917,59 @@ mod tests {
         );
 
         let mut bad_port = rule("y");
-        bad_port.remote_port_filter = Some(70000);
-        assert_eq!(engine.add_rule(bad_port).unwrap_err().0, "Port filter 70000 must be between 1 and 65535.");
+        bad_port.remote_port_filter = Some(70000.into());
+        assert_eq!(
+            engine.add_rule(bad_port).unwrap_err().0,
+            "Port 70000 doesn't exist. Ports go from 1 to 65535. Leave the filter out for any port."
+        );
 
         let mut bad_ip = rule("z");
         bad_ip.remote_address_filter = Some("not-an-ip".into());
-        assert_eq!(engine.add_rule(bad_ip).unwrap_err().0, "\"not-an-ip\" is not a valid IP address or CIDR.");
+        assert_eq!(
+            engine.add_rule(bad_ip).unwrap_err().0,
+            "\"not-an-ip\" is not a valid IP address or CIDR. Leave the filter out for any address."
+        );
+
+        // 1.3.1: filters that could never match are refused instead of saving a dead rule.
+        let mut bad_protocol = rule("proto");
+        bad_protocol.protocol_filter = Some("Sctp".into());
+        assert!(engine.add_rule(bad_protocol).unwrap_err().0.contains("isn't a protocol a rule can filter by"));
+        let mut bad_domain = rule("dom");
+        bad_domain.dns_domain_filter = Some("https://example.com/".into());
+        assert!(engine.add_rule(bad_domain).unwrap_err().0.contains("isn't a domain name"));
+        let mut bad_country = rule("cc");
+        bad_country.country_filter = Some(vec!["USA".into()]);
+        assert!(engine.add_rule(bad_country).unwrap_err().0.contains("isn't a country code"));
+        let mut blank_country = rule("cc2");
+        blank_country.country_filter = Some(vec!["US".into(), " ".into()]);
+        assert!(engine.add_rule(blank_country).unwrap_err().0.contains("can't be empty"));
+        let mut long_note = rule("note");
+        long_note.note = Some("x".repeat(BandwidthRule::MAX_NOTE_LENGTH + 1));
+        assert!(engine.add_rule(long_note).unwrap_err().0.contains("at most 500 characters"));
+        let mut good_note = rule("note2");
+        good_note.note = Some("  why this rule exists  ".into());
+        assert_eq!(engine.add_rule(good_note).unwrap().note.as_deref(), Some("why this rule exists"));
+        let mut blank_note = rule("note3");
+        blank_note.note = Some("   ".into());
+        assert_eq!(engine.add_rule(blank_note).unwrap().note, None);
+        let mut shell_children = rule("children");
+        shell_children.process_name = Some("explorer".into());
+        shell_children.include_children = true;
+        assert!(engine.add_rule(shell_children).unwrap_err().0.contains("can't include the programs it starts"));
+        let mut wrong_hours = rule("hours");
+        wrong_hours.schedule = Some(onl_core::models::RuleSchedule {
+            more_hours: Some(vec![onl_core::models::ScheduleHours::default()]),
+            ..Default::default()
+        });
+        assert!(engine.add_rule(wrong_hours).unwrap_err().0.contains("moreHours"));
+        let mut throttle = rule("throttle");
+        throttle.quota = Some(onl_core::models::QuotaConfig {
+            limit_bytes: 1024,
+            on_exceeded: onl_core::models::QuotaAction::Throttle,
+            throttle_bytes_per_second: 0,
+            ..Default::default()
+        });
+        assert!(engine.add_rule(throttle).unwrap_err().0.contains("throttle speed above 0"));
 
         let mut dns = rule("dns");
         dns.process_name = None;
@@ -929,7 +1080,12 @@ mod tests {
         let mut end_h = local.format("%H").to_string().parse::<u32>().unwrap();
         end_h = (end_h + 1) % 24;
         let end = TimeOfDay::from_hms(end_h, 59, 59).unwrap();
-        scheduled.schedule = Some(RuleSchedule { start_time: Some(start), end_time: Some(end), active_days: None });
+        scheduled.schedule = Some(RuleSchedule {
+            start_time: Some(start),
+            end_time: Some(end),
+            more_hours: None,
+            active_days: None,
+        });
         engine.add_rule(scheduled).unwrap();
         assert!(engine.find_matching_rule("zoom", None, None).is_some());
     }

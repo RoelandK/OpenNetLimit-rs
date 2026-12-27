@@ -1,8 +1,10 @@
-use super::{network_state::NetworkState, traffic_priority::TrafficPriority};
+use super::{
+    network_state::NetworkState, port_filter::PortFilter, traffic_priority::TrafficPriority,
+};
 use crate::{
     impl_json_enum, normalize_process_name, wildcard_match, windows_folders::WindowsFolders,
 };
-use chrono::{DateTime, Datelike, Local, NaiveTime, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Datelike, Local, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::net::IpAddr;
 use std::str::FromStr;
@@ -36,6 +38,23 @@ impl_json_enum!(RuleDirection {
     Both = 0,
     Download = 1,
     Upload = 2,
+});
+
+/// Which side of the network a rule is for, split as the whole-PC limit splits it. Traffic
+/// within this PC is neither, so only `All` takes it in.
+#[repr(i64)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TrafficScope {
+    #[default]
+    All = 0,
+    Internet = 1,
+    Local = 2,
+}
+
+impl_json_enum!(TrafficScope {
+    All = 0,
+    Internet = 1,
+    Local = 2,
 });
 
 #[repr(i64)]
@@ -186,14 +205,32 @@ pub struct BandwidthRule {
     pub download_bytes_per_second: i64,
     pub upload_bytes_per_second: i64,
 
+    /// Every process of the program gets the rates (and a used-up data cap's slowdown) to
+    /// itself. Off: the program's processes share them. A rule with a connection filter always
+    /// has one limit for all it matches, and so do the processes of a program that runs other
+    /// apps.
+    pub limit_each_process: bool,
+
+    /// The programs it starts follow the rule with it and share its limit for as long as they
+    /// run, and so do the ones those start. Off unless set.
+    pub include_children: bool,
+
     /// How the app shares the whole-PC limit with other apps when traffic fills it.
     pub traffic_priority: TrafficPriority,
 
+    /// Leaves what the rule matches out of the whole-PC speed limit. The rule's own rates still
+    /// hold, and the traffic still counts toward every data cap.
+    pub skip_pc_limit: bool,
+
     pub remote_address_filter: Option<String>,
-    pub remote_port_filter: Option<i32>,
+    /// Remote ports the rule covers: a number (`443`), a range or a list. See [`PortFilter`].
+    pub remote_port_filter: Option<PortFilter>,
     pub protocol_filter: Option<String>,
     pub country_filter: Option<Vec<String>>,
     pub dns_domain_filter: Option<String>,
+
+    /// The rule covers only internet traffic or only the local network's. All unless set.
+    pub traffic_scope: TrafficScope,
 
     pub active_from: Option<DateTime<Utc>>,
     pub active_until: Option<DateTime<Utc>>,
@@ -211,7 +248,18 @@ pub struct BandwidthRule {
     pub profile_name: Option<String>,
     pub group_name: Option<String>,
 
+    /// What the user wrote down about the rule. Nothing goes by it.
+    #[serde(deserialize_with = "de_note")]
+    pub note: Option<String>,
+
     pub priority: i32,
+}
+
+fn de_note<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    let value = Option::<String>::deserialize(deserializer)?;
+    Ok(value
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty()))
 }
 
 impl Default for BandwidthRule {
@@ -227,12 +275,16 @@ impl Default for BandwidthRule {
             direction: RuleDirection::Both,
             download_bytes_per_second: 0,
             upload_bytes_per_second: 0,
+            limit_each_process: false,
+            include_children: false,
             traffic_priority: TrafficPriority::Normal,
+            skip_pc_limit: false,
             remote_address_filter: None,
             remote_port_filter: None,
             protocol_filter: None,
             country_filter: None,
             dns_domain_filter: None,
+            traffic_scope: TrafficScope::All,
             active_from: None,
             active_until: None,
             schedule: None,
@@ -241,6 +293,7 @@ impl Default for BandwidthRule {
             quota: None,
             profile_name: None,
             group_name: None,
+            note: None,
             priority: 0,
         }
     }
@@ -249,6 +302,24 @@ impl Default for BandwidthRule {
 impl BandwidthRule {
     /// The process Windows runs shared services in.
     pub const SERVICE_HOST_NAME: &'static str = "svchost";
+    /// The longest a rule's note may be.
+    pub const MAX_NOTE_LENGTH: usize = 500;
+
+    /// Trims the note and turns a blank one into `None`, as the original's `Note` setter does.
+    pub fn normalize_note(&mut self) {
+        self.note = self
+            .note
+            .take()
+            .map(|note| note.trim().to_string())
+            .filter(|note| !note.is_empty());
+    }
+
+    /// Whether `include_children` means something here: not for a service, and not for the parts
+    /// of Windows that start everything else.
+    pub fn can_include_children(&self) -> bool {
+        self.service_name.is_none()
+            && !is_shell_program(self.process_name.as_deref(), self.process_path.as_deref())
+    }
 
     /// The rule is on svchost itself, by name or by the file its path ends in, rather than on a
     /// service. Such a rule never matches, since a svchost is reached only through a service in
@@ -362,13 +433,13 @@ impl BandwidthRule {
         protocol: Option<&str>,
     ) -> bool {
         if let (Some(filter), Some(protocol)) = (&self.protocol_filter, protocol) {
-            if !filter.eq_ignore_ascii_case(protocol) {
+            if !filter.trim().eq_ignore_ascii_case(protocol) {
                 return false;
             }
         }
 
-        if let (Some(filter), Some(port)) = (self.remote_port_filter, remote_port) {
-            if filter != port {
+        if let (Some(filter), Some(port)) = (&self.remote_port_filter, remote_port) {
+            if !filter.contains(port) {
                 return false;
             }
         }
@@ -388,6 +459,48 @@ impl BandwidthRule {
         }
 
         true
+    }
+
+    /// Whether the rule's traffic scope fits a connection on the given side of the network.
+    /// `connection_scope` is `None` when it isn't known; `Some(TrafficScope::All)` is traffic
+    /// that stays on this PC, which only an unrestricted rule takes in.
+    pub fn matches_connection_in_scope(
+        &self,
+        remote_address: Option<&IpAddr>,
+        remote_port: Option<i32>,
+        protocol: Option<&str>,
+        connection_scope: Option<TrafficScope>,
+    ) -> bool {
+        if self.traffic_scope != TrafficScope::All {
+            if let Some(scope) = connection_scope {
+                if scope != self.traffic_scope {
+                    return false;
+                }
+            }
+        }
+        self.matches_connection(remote_address, remote_port, protocol)
+    }
+
+    /// Whether `filter` is a protocol traffic is matched by: Tcp or Udp.
+    pub fn is_valid_protocol_filter(filter: &str) -> bool {
+        let protocol = filter.trim();
+        protocol.eq_ignore_ascii_case("Tcp") || protocol.eq_ignore_ascii_case("Udp")
+    }
+
+    /// Whether `filter` is a name a lookup can have: a host name, or one after `*.` for every
+    /// name under it. An address like https://example.com/ or a * anywhere else never matches one.
+    pub fn is_valid_domain_filter(filter: &str) -> bool {
+        let name = filter.trim();
+        let name = name.strip_prefix("*.").unwrap_or(name);
+        !name.is_empty()
+            && name.len() <= 253
+            && name.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && label
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+            })
     }
 
     /// Whether `filter` is a valid IP address or IP/prefix CIDR.
@@ -413,7 +526,8 @@ impl BandwidthRule {
     }
 
     pub fn has_connection_filters(&self) -> bool {
-        self.remote_address_filter.is_some()
+        self.traffic_scope != TrafficScope::All
+            || self.remote_address_filter.is_some()
             || self.remote_port_filter.is_some()
             || self.protocol_filter.is_some()
             || self.country_filter.as_ref().is_some_and(|c| !c.is_empty())
@@ -612,48 +726,100 @@ impl Default for QuotaConfig {
     }
 }
 
+/// One stretch of a day. An end before the start is on the next day.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ScheduleHours {
+    pub start_time: Option<TimeOfDay>,
+    pub end_time: Option<TimeOfDay>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RuleSchedule {
     pub start_time: Option<TimeOfDay>,
     pub end_time: Option<TimeOfDay>,
+    /// More hours on the same days, beside `start_time` to `end_time`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub more_hours: Option<Vec<ScheduleHours>>,
     pub active_days: Option<Vec<DayOfWeek>>,
 }
 
 impl RuleSchedule {
+    /// Whether `more_hours` can't work: a time is missing in them, or there are no hours for
+    /// them to stand beside and the rule would be on all day.
+    pub fn has_wrong_more_hours(&self) -> bool {
+        self.more_hours.as_ref().is_some_and(|more| {
+            !more.is_empty()
+                && (self.start_time.is_none()
+                    || self.end_time.is_none()
+                    || more
+                        .iter()
+                        .any(|hours| hours.start_time.is_none() || hours.end_time.is_none()))
+        })
+    }
+
+    /// Whether the schedule is on. Hours that run past midnight belong to the day they started
+    /// on: Friday 22:00 to 06:00 ends on Saturday morning.
     pub fn is_active_at(&self, utc_now: DateTime<Utc>) -> bool {
         // The schedule's hours and days are local wall-clock time.
         let local_now = utc_now.with_timezone(&Local);
 
-        if let Some(days) = self.active_days.as_ref().filter(|d| !d.is_empty()) {
-            let today = DayOfWeek::from_chrono(local_now.weekday());
-            if !days.contains(&today) {
-                return false;
+        let (Some(start), Some(end)) = (self.start_time, self.end_time) else {
+            return self.is_active_day(local_now.weekday());
+        };
+        if self.is_within(start, end, local_now) {
+            return true;
+        }
+        for hours in self.more_hours.iter().flatten() {
+            if let (Some(from), Some(to)) = (hours.start_time, hours.end_time) {
+                if self.is_within(from, to, local_now) {
+                    return true;
+                }
             }
         }
+        false
+    }
 
-        if let (Some(start), Some(end)) = (self.start_time, self.end_time) {
-            let now_time = TimeOfDay(
-                NaiveTime::from_hms_opt(
-                    local_now.hour(),
-                    local_now.minute(),
-                    local_now.second(),
-                )
-                .unwrap_or_default(),
-            );
-            if start <= end {
-                return now_time >= start && now_time <= end;
-            }
-            return now_time >= start || now_time <= end;
+    fn is_within(&self, start: TimeOfDay, end: TimeOfDay, local_now: DateTime<Local>) -> bool {
+        let now_time = TimeOfDay(local_now.time());
+        if start <= end {
+            return now_time >= start && now_time <= end && self.is_active_day(local_now.weekday());
         }
+        if now_time >= start {
+            return self.is_active_day(local_now.weekday());
+        }
+        now_time <= end
+            && self.is_active_day((local_now - chrono::Duration::days(1)).weekday())
+    }
 
-        true
+    fn is_active_day(&self, weekday: chrono::Weekday) -> bool {
+        match self.active_days.as_ref().filter(|days| !days.is_empty()) {
+            None => true,
+            Some(days) => days.contains(&DayOfWeek::from_chrono(weekday)),
+        }
     }
 
     pub fn is_active_at_local(&self, local_now: DateTime<Local>) -> bool {
         let utc = local_now.with_timezone(&Utc);
         self.is_active_at(utc)
     }
+}
+
+/// The parts of Windows that start everything else: the desktop starts what people open, the
+/// service manager starts the services. What they start has nothing to do with them, so a rule
+/// that includes the programs a program starts never reaches through one of these.
+pub fn is_shell_program(process_name: Option<&str>, process_path: Option<&str>) -> bool {
+    let source = match process_path {
+        Some(path) => crate::windows_folders::file_name(path).unwrap_or_default(),
+        None => process_name.unwrap_or("").to_string(),
+    };
+    normalize_process_name(Some(&source)).is_some_and(|name| {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "explorer" | "services" | "smss" | "svchost" | "userinit" | "wininit" | "winlogon"
+        )
+    })
 }
 
 /// Local time helpers for callers that need to know the current period.
@@ -739,7 +905,7 @@ mod tests {
     fn matches_connection_filters() {
         let mut r = rule();
         r.remote_address_filter = Some("10.0.0.0/8".into());
-        r.remote_port_filter = Some(443);
+        r.remote_port_filter = Some(PortFilter::from(443));
         r.protocol_filter = Some("TCP".into());
         let addr: IpAddr = Ipv4Addr::new(10, 1, 2, 3).into();
         assert!(r.matches_connection(Some(&addr), Some(443), Some("tcp")));
@@ -793,24 +959,194 @@ mod tests {
         })));
     }
 
+    fn local_at(date: chrono::NaiveDate, hour: u32, minute: u32) -> DateTime<Utc> {
+        Local
+            .from_local_datetime(&date.and_hms_opt(hour, minute, 0).unwrap())
+            .earliest()
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
     #[test]
     fn schedule_wraps_midnight() {
         let schedule = RuleSchedule {
             start_time: Some(TimeOfDay::from_hms(22, 0, 0).unwrap()),
             end_time: Some(TimeOfDay::from_hms(6, 0, 0).unwrap()),
             active_days: None,
+            ..Default::default()
         };
-        let local = Local::now();
-        let date = local.date_naive();
-        let at = |h, m| -> DateTime<Utc> {
-            Local
-                .from_local_datetime(&date.and_hms_opt(h, m, 0).unwrap())
-                .single()
-                .unwrap()
-                .with_timezone(&Utc)
+        let date = Local::now().date_naive();
+        assert!(schedule.is_active_at(local_at(date, 23, 30)));
+        assert!(schedule.is_active_at(local_at(date, 5, 0)));
+        assert!(!schedule.is_active_at(local_at(date, 12, 0)));
+    }
+
+    #[test]
+    fn overnight_hours_belong_to_the_day_they_start_on() {
+        // 1.3.1: Friday 22:00 to 06:00 covers early Saturday, not early Friday.
+        let schedule = RuleSchedule {
+            start_time: Some(TimeOfDay::from_hms(22, 0, 0).unwrap()),
+            end_time: Some(TimeOfDay::from_hms(6, 0, 0).unwrap()),
+            active_days: Some(vec![DayOfWeek::Friday]),
+            ..Default::default()
         };
-        assert!(schedule.is_active_at(at(23, 30)));
-        assert!(schedule.is_active_at(at(5, 0)));
-        assert!(!schedule.is_active_at(at(12, 0)));
+        let mut friday = Local::now().date_naive();
+        while friday.weekday() != chrono::Weekday::Fri {
+            friday -= chrono::Duration::days(1);
+        }
+        let saturday = friday + chrono::Duration::days(1);
+        let thursday = friday - chrono::Duration::days(1);
+        assert!(schedule.is_active_at(local_at(friday, 23, 0)));
+        assert!(schedule.is_active_at(local_at(saturday, 5, 0)), "Friday's window runs into Saturday");
+        assert!(!schedule.is_active_at(local_at(friday, 5, 0)), "early Friday belongs to Thursday's window");
+        assert!(!schedule.is_active_at(local_at(thursday, 23, 0)));
+        assert!(!schedule.is_active_at(local_at(saturday, 23, 0)), "Saturday is not an active day");
+    }
+
+    #[test]
+    fn more_hours_add_more_stretches_on_the_same_days() {
+        let schedule = RuleSchedule {
+            start_time: Some(TimeOfDay::from_hms(8, 0, 0).unwrap()),
+            end_time: Some(TimeOfDay::from_hms(12, 0, 0).unwrap()),
+            more_hours: Some(vec![ScheduleHours {
+                start_time: Some(TimeOfDay::from_hms(13, 0, 0).unwrap()),
+                end_time: Some(TimeOfDay::from_hms(17, 0, 0).unwrap()),
+            }]),
+            active_days: None,
+        };
+        assert!(!schedule.has_wrong_more_hours());
+        let today = Local::now().date_naive();
+        assert!(schedule.is_active_at(local_at(today, 9, 0)));
+        assert!(schedule.is_active_at(local_at(today, 14, 0)));
+        assert!(!schedule.is_active_at(local_at(today, 12, 30)));
+        assert!(!schedule.is_active_at(local_at(today, 18, 0)));
+
+        // A stretch with a missing time, or more hours with no main hours, can't work.
+        let missing_end = RuleSchedule {
+            more_hours: Some(vec![ScheduleHours {
+                start_time: Some(TimeOfDay::from_hms(13, 0, 0).unwrap()),
+                end_time: None,
+            }]),
+            ..Default::default()
+        };
+        assert!(missing_end.has_wrong_more_hours());
+        let no_main_hours = RuleSchedule {
+            start_time: Some(TimeOfDay::from_hms(8, 0, 0).unwrap()),
+            more_hours: Some(vec![ScheduleHours {
+                start_time: Some(TimeOfDay::from_hms(13, 0, 0).unwrap()),
+                end_time: Some(TimeOfDay::from_hms(17, 0, 0).unwrap()),
+            }]),
+            ..Default::default()
+        };
+        assert!(no_main_hours.has_wrong_more_hours());
+        // JSON carries the extra stretches as "moreHours".
+        let json = serde_json::to_value(&schedule).unwrap();
+        assert_eq!(json["moreHours"][0]["startTime"], "13:00:00");
+        assert_eq!(json["moreHours"][0]["endTime"], "17:00:00");
+        let back: RuleSchedule = serde_json::from_value(json).unwrap();
+        assert_eq!(back.more_hours.as_ref().unwrap().len(), 1);
+        assert!(!back.has_wrong_more_hours());
+    }
+
+    #[test]
+    fn port_ranges_protocol_and_scope_match_connections() {
+        let mut r = rule();
+        r.process_name = Some("steam".into());
+        r.remote_port_filter = Some(PortFilter::parse("27015-27050, 80"));
+        r.protocol_filter = Some(" Tcp ".into());
+        r.traffic_scope = TrafficScope::Internet;
+        assert!(r.matches_connection(None, Some(27020), Some("tcp")));
+        assert!(r.matches_connection(None, Some(80), Some("TCP")));
+        assert!(!r.matches_connection(None, Some(27051), Some("tcp")));
+        assert!(!r.matches_connection(None, Some(80), Some("udp")));
+        // Scope: an Internet-only rule skips local and on-PC traffic; unknown scope doesn't fail it.
+        assert!(r.matches_connection_in_scope(None, Some(80), Some("tcp"), Some(TrafficScope::Internet)));
+        assert!(!r.matches_connection_in_scope(None, Some(80), Some("tcp"), Some(TrafficScope::Local)));
+        assert!(!r.matches_connection_in_scope(None, Some(80), Some("tcp"), Some(TrafficScope::All)));
+        assert!(r.matches_connection_in_scope(None, Some(80), Some("tcp"), None));
+        assert!(r.has_connection_filters());
+        // An All-scope rule ignores the connection's side.
+        r.traffic_scope = TrafficScope::All;
+        assert!(r.matches_connection_in_scope(None, Some(80), Some("tcp"), Some(TrafficScope::Local)));
+    }
+
+    #[test]
+    fn filter_validators_accept_what_can_match_and_nothing_else() {
+        assert!(BandwidthRule::is_valid_protocol_filter("tcp"));
+        assert!(BandwidthRule::is_valid_protocol_filter(" UDP "));
+        assert!(!BandwidthRule::is_valid_protocol_filter("Sctp"));
+        assert!(!BandwidthRule::is_valid_protocol_filter(""));
+
+        assert!(BandwidthRule::is_valid_domain_filter("example.com"));
+        assert!(BandwidthRule::is_valid_domain_filter(" *.example.com "));
+        assert!(BandwidthRule::is_valid_domain_filter("my-host_1.example.co.uk"));
+        assert!(!BandwidthRule::is_valid_domain_filter("https://example.com/"));
+        assert!(!BandwidthRule::is_valid_domain_filter("a.*.com"));
+        assert!(!BandwidthRule::is_valid_domain_filter("example..com"));
+        assert!(!BandwidthRule::is_valid_domain_filter(""));
+    }
+
+    #[test]
+    fn new_rule_fields_round_trip_and_default_for_old_files() {
+        let mut r = rule();
+        r.process_name = Some("steam".into());
+        r.limit_each_process = true;
+        r.include_children = true;
+        r.skip_pc_limit = true;
+        r.traffic_scope = TrafficScope::Local;
+        r.note = Some("why it exists".into());
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["limitEachProcess"], true);
+        assert_eq!(json["includeChildren"], true);
+        assert_eq!(json["skipPcLimit"], true);
+        assert_eq!(json["trafficScope"], 2);
+        assert_eq!(json["note"], "why it exists");
+        let back: BandwidthRule = serde_json::from_value(json).unwrap();
+        assert!(back.limit_each_process && back.include_children && back.skip_pc_limit);
+        assert_eq!(back.traffic_scope, TrafficScope::Local);
+        assert_eq!(back.note.as_deref(), Some("why it exists"));
+
+        // Names are accepted for the scope too, and old files without it get All and false flags.
+        let named: BandwidthRule = serde_json::from_str(r#"{"processName":"zoom","trafficScope":"Internet"}"#).unwrap();
+        assert_eq!(named.traffic_scope, TrafficScope::Internet);
+        let old: BandwidthRule =
+            serde_json::from_str(r#"{"processName":"zoom","remotePortFilter":443}"#).unwrap();
+        assert_eq!(old.traffic_scope, TrafficScope::All);
+        assert!(!old.limit_each_process && !old.include_children && !old.skip_pc_limit);
+        assert_eq!(old.note, None);
+        assert!(old.matches_connection(None, Some(443), None));
+        assert!(old.remote_port_filter.as_ref().unwrap().contains(443));
+
+        // Note text is trimmed and a blank note becomes None when read.
+        let noted: BandwidthRule =
+            serde_json::from_str(r#"{"processName":"x","note":"  keep me  "}"#).unwrap();
+        assert_eq!(noted.note.as_deref(), Some("keep me"));
+        let blank: BandwidthRule = serde_json::from_str(r#"{"processName":"x","note":"   "}"#).unwrap();
+        assert_eq!(blank.note, None);
+
+        // Port lists survive JSON as text.
+        let listed: BandwidthRule =
+            serde_json::from_str(r#"{"processName":"x","remotePortFilter":"80, 443, 8000-8100"}"#).unwrap();
+        assert!(listed.remote_port_filter.as_ref().unwrap().contains(8050));
+        let value = serde_json::to_value(&listed).unwrap();
+        assert_eq!(value["remotePortFilter"], "80, 443, 8000-8100");
+    }
+
+    #[test]
+    fn shell_programs_and_services_cannot_include_children() {
+        let mut r = rule();
+        r.process_name = Some("steam".into());
+        assert!(r.can_include_children());
+        r.process_name = Some("explorer".into());
+        assert!(!r.can_include_children());
+        r.process_name = Some("something".into());
+        r.process_path = Some(r"C:\Windows\explorer.exe".into());
+        assert!(!r.can_include_children(), "judged by the file name when a path is known");
+        r.process_path = None;
+        r.process_name = Some("steam".into());
+        r.service_name = Some("BITS".into());
+        assert!(!r.can_include_children());
+        assert!(is_shell_program(Some("svchost.exe"), None));
+        assert!(!is_shell_program(Some("steam"), None));
     }
 }
