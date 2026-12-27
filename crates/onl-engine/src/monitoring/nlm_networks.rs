@@ -91,7 +91,7 @@ unsafe fn read_inner() -> Result<NetworkState, String> {
     let names = connected_names(&manager);
     manager.release();
     let names = names?;
-    Ok(NetworkState {
+    Ok(NetworkState { metered_by_user: None,
         metered: cost.is_some_and(is_metered),
         network_names: names,
     })

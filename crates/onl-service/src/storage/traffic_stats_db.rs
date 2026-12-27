@@ -4,7 +4,7 @@
 //! the original service, so an existing `traffic.db` stays readable by both.
 
 use chrono::{DateTime, Duration, Utc};
-use onl_core::models::TrafficUsageDelta;
+use onl_core::models::{PcLimitSuggestion, TrafficUsageDelta};
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::cmp::Ordering;
@@ -135,6 +135,11 @@ impl TrafficStatsDb {
                 bytes_sent INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (process_name, date_utc)
             );
+            CREATE TABLE IF NOT EXISTS line_speed_daily (
+                date_utc TEXT NOT NULL PRIMARY KEY,
+                highest_received INTEGER NOT NULL DEFAULT 0,
+                highest_sent INTEGER NOT NULL DEFAULT 0
+            );
             CREATE INDEX IF NOT EXISTS idx_hourly_hour ON traffic_hourly(hour_utc);
             CREATE INDEX IF NOT EXISTS idx_daily_date ON traffic_daily(date_utc);
             PRAGMA journal_mode=WAL;
@@ -182,6 +187,24 @@ impl TrafficStatsDb {
                     bytes_sent = bytes_sent + excluded.bytes_sent
                 "#,
             )?;
+            if usage.line_download_bytes_per_second > 0
+                || usage.line_upload_bytes_per_second > 0
+            {
+                transaction.execute(
+                    r#"
+                    INSERT INTO line_speed_daily (date_utc, highest_received, highest_sent)
+                    VALUES (?1, ?2, ?3)
+                    ON CONFLICT(date_utc) DO UPDATE SET
+                        highest_received = MAX(highest_received, excluded.highest_received),
+                        highest_sent = MAX(highest_sent, excluded.highest_sent)
+                    "#,
+                    params![
+                        date_key,
+                        usage.line_download_bytes_per_second,
+                        usage.line_upload_bytes_per_second
+                    ],
+                )?;
+            }
             for proc in &usage.processes {
                 if proc.bytes_received == 0 && proc.bytes_sent == 0 {
                     continue;
@@ -304,6 +327,19 @@ impl TrafficStatsDb {
         })
     }
 
+    /// A whole-PC limit from the highest speeds in the history.
+    pub fn suggest_pc_limit(&self) -> TrafficStatsResult<PcLimitSuggestion> {
+        self.with_connection(|conn| {
+            conn.query_row(
+                "SELECT COALESCE(MAX(highest_received), 0), COALESCE(MAX(highest_sent), 0) FROM line_speed_daily",
+                [],
+                |row| {
+                    Ok(PcLimitSuggestion::from_highest(row.get(0)?, row.get(1)?))
+                },
+            )
+        })
+    }
+
     /// Largest traffic users over the last `days`, ordered by total bytes descending.
     pub fn get_top_processes(&self, days: i32, limit: i32) -> TrafficStatsResult<Vec<ProcessTotalEntry>> {
         let since = ((self.clock)() - Duration::days(days as i64))
@@ -367,6 +403,10 @@ impl TrafficStatsDb {
             let date_cutoff = cutoff.format("%Y-%m-%d").to_string();
             transaction.execute(
                 "DELETE FROM traffic_daily WHERE date_utc < ?1",
+                params![date_cutoff],
+            )?;
+            transaction.execute(
+                "DELETE FROM line_speed_daily WHERE date_utc < ?1",
                 params![date_cutoff],
             )?;
         }

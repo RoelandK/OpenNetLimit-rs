@@ -10,24 +10,29 @@ use crate::control::{ControlPlaneState, EnginePauseState};
 use crate::geo::{FreeIpApiGeoIpResolver, GeoIpOptions, IGeoIpResolver};
 use crate::ipc::{PipeServer, PipeServerHandle};
 use crate::plugins::{PluginManager, PluginOptions};
-use crate::security::{IProcessVerifier, VirusTotalOptions, VirusTotalVerifier};
+use crate::security::{
+    IProcessVerifier, VirusTotalKeyError, VirusTotalKeySettings, VirusTotalOptions,
+    VirusTotalVerifier,
+};
 use crate::storage::{
     ProcessTotalEntry, SetupBackup, StateFileStore, TrafficStatEntry, TrafficStatsDb,
 };
+use crate::backend::{build_profiles_snapshot, find_profile};
 use crate::sys_admin;
 use onl_core::ipc::DiagnosticInfo;
 use onl_core::models::{
-    AskAnswer, AskChoice, AskStatus, BandwidthAlertEvent, BandwidthAlertRule, BandwidthRule,
-    GeoIpInfo, HistoryRetention, HistoryRetentionChange, HistoryRetentionStatus, NetworkState,
-    OpenConnection, ProcessTrafficInfo, ProcessVerificationInfo, RestoreResult, TrafficSnapshot,
-    WholePcLimit, WholePcLimitChange,
+    AskAnswer, AskChoice, AskStatus, AutoPauseConfig, BandwidthAlertEvent, BandwidthAlertRule,
+    BandwidthRule, GeoIpInfo, HistoryRetention, HistoryRetentionChange, HistoryRetentionStatus,
+    MeteredNetworks, NetworkState, OpenConnection, PcLimitSuggestion, ProcessTrafficInfo,
+    ProcessVerificationInfo, ProfileChoice, ProfileChooser, ProfileTriggers, ProfilesSnapshot,
+    ProfilesState, RestoreResult, TrafficSnapshot, WholePcLimit, WholePcLimitChange,
 };
 use onl_engine::interception::cancel_token::CancelToken;
 use onl_engine::interception::windivert_interceptor::{StartError, WinDivertInterceptor};
 use onl_engine::interception::FlowTracker;
 use onl_engine::monitoring::{
-    process_token, ConnectionLogEntry, NetworkWatcher, ServiceHosts,
-    ServiceHostsSource, TrafficMonitor, TrafficUsageSource,
+    process_token, AutoPauseDecision, AutoPauseWatcher, ConnectionLogEntry, NetworkWatcher,
+    ServiceHosts, ServiceHostsSource, TrafficMonitor, TrafficUsageSource,
 };
 use onl_engine::rate_limiting::ProcessRateLimiter;
 use onl_engine::rules::{
@@ -54,6 +59,7 @@ const SERVICE_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const STATS_PURGE_INITIAL_DELAY: Duration = Duration::from_secs(3600);
 const STATS_PURGE_INTERVAL: Duration = Duration::from_secs(86_400);
 const STAY_PAUSED_RETRY_EVERY_MS: i64 = 30_000;
+const PROGRAM_WATCH_INTERVAL: Duration = Duration::from_secs(2);
 
 pub struct EngineHost {
     // Engine components
@@ -74,8 +80,11 @@ pub struct EngineHost {
     stats: Mutex<Option<Arc<TrafficStatsDb>>>,
     plugin_manager: Arc<PluginManager>,
     verifier: Arc<VirusTotalVerifier>,
+    virus_total_options: VirusTotalOptions,
+    virus_total_keys: Arc<VirusTotalKeySettings>,
     geoip: Arc<FreeIpApiGeoIpResolver>,
     api_keys: Arc<ApiKeySettings>,
+    auto_pause_watcher: Arc<AutoPauseWatcher>,
     rest_options: RestApiOptions,
     data_dir: PathBuf,
     // Lifecycle state
@@ -84,6 +93,7 @@ pub struct EngineHost {
     prerequisites_met: bool,
     paused: AtomicBool,
     stay_paused: AtomicBool,
+    auto_paused_by_process: RwLock<Option<String>>,
     engine_started: AtomicBool,
     changing_driver: AtomicBool,
     engine_error: Mutex<Option<String>>,
@@ -92,9 +102,10 @@ pub struct EngineHost {
     history_retention: RwLock<HistoryRetention>,
     last_cleanup_at: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
     next_cleanup_at: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
-    raw_profiles: RwLock<serde_json::Value>,
-    raw_auto_pause: RwLock<serde_json::Value>,
-    raw_metered_networks: RwLock<serde_json::Value>,
+    profiles: RwLock<ProfilesState>,
+    profile_choice: RwLock<ProfileChoice>,
+    profiles_lock: Mutex<()>,
+    metered_networks: RwLock<MeteredNetworks>,
     /// Connections the API asked to close; hidden from the open list until the engine drops them.
     closed_connections: Mutex<Vec<OpenConnection>>,
     ask_answer_lock: Mutex<()>,
@@ -188,7 +199,10 @@ impl EngineHost {
         control_plane.set_api_keys(api_keys.clone());
         let state_store = Arc::new(StateFileStore::new(&data_dir, control_plane.clone()));
         let plugin_manager = Arc::new(PluginManager::new(PluginOptions::from_env()));
-        let verifier = Arc::new(VirusTotalVerifier::new(VirusTotalOptions::from_env()));
+        let virus_total_options = VirusTotalOptions::from_env();
+        let verifier = Arc::new(VirusTotalVerifier::new(virus_total_options.clone()));
+        let virus_total_keys = Arc::new(VirusTotalKeySettings::new(virus_total_options.clone()));
+        let auto_pause_watcher = Arc::new(AutoPauseWatcher::new());
         let today = chrono::Local::now().date_naive();
 
         let host = Arc::new(Self {
@@ -208,8 +222,11 @@ impl EngineHost {
             stats: Mutex::new(None),
             plugin_manager,
             verifier,
+            virus_total_options,
+            virus_total_keys,
             geoip,
             api_keys,
+            auto_pause_watcher,
             rest_options,
             data_dir,
             started_at: chrono::Utc::now(),
@@ -217,6 +234,7 @@ impl EngineHost {
             prerequisites_met: is_admin,
             paused: AtomicBool::new(false),
             stay_paused: AtomicBool::new(false),
+            auto_paused_by_process: RwLock::new(None),
             engine_started: AtomicBool::new(false),
             changing_driver: AtomicBool::new(false),
             engine_error: Mutex::new(None),
@@ -225,11 +243,10 @@ impl EngineHost {
             history_retention: RwLock::new(HistoryRetention::DEFAULT),
             last_cleanup_at: Mutex::new(None),
             next_cleanup_at: Mutex::new(None),
-            raw_profiles: RwLock::new(crate::storage::setup_backup::default_profiles()),
-            raw_auto_pause: RwLock::new(crate::storage::setup_backup::default_auto_pause()),
-            raw_metered_networks: RwLock::new(
-                crate::storage::setup_backup::default_metered_networks(),
-            ),
+            profiles: RwLock::new(ProfilesState::default()),
+            profile_choice: RwLock::new(ProfileChoice::new(ProfileChooser::Nothing)),
+            profiles_lock: Mutex::new(()),
+            metered_networks: RwLock::new(MeteredNetworks::default()),
             closed_connections: Mutex::new(Vec::new()),
             ask_answer_lock: Mutex::new(()),
             engine_gate: Mutex::new(()),
@@ -409,20 +426,145 @@ impl EngineHost {
         self.save_rules(false);
     }
 
+    /// The network as Windows reports it, metered as well when the user said it is.
+    fn applied_network(&self) -> Option<NetworkState> {
+        self.metered_networks
+            .read()
+            .apply_to(self.network.current())
+    }
+
     fn on_network_changed(&self) {
-        let network = self.network.current();
+        let network;
+        {
+            let _profile_guard = self.profiles_lock.lock();
+            // Read with the lock held, so of two changes at once the later one stays.
+            network = self.applied_network();
+            self.rule_engine.set_network(network.clone());
+            self.apply_profile_locked();
+        }
         let metered = network.as_ref().is_some_and(|n| n.metered);
         // "Also ask on metered connections" follows the connection's metered flag (1.3.1).
         self.ask_gate.set_metered(metered);
         eprintln!(
-            "The network changed: {} connected, metered {}",
+            "The network changed: {} connected, metered {}, set by the user {}",
             network.as_ref().map_or(0, |n| n.network_names.len()),
-            metered
+            metered,
+            network
+                .as_ref()
+                .is_some_and(|n| n.metered_by_user.is_some())
         );
-        self.rule_engine.set_network(network);
         self.reconciler.reconcile_after_rule_change();
         self.save_quotas(true);
     }
+
+    /// Puts the profile in force that a running program or a connected network switches to, or the
+    /// one last picked when none does, and the whole-PC limit that goes with it. Call it with
+    /// `profiles_lock` held, then reconcile when it says the profile changed.
+    fn apply_profile_locked(&self) -> bool {
+        let profiles = self.profiles.read().clone();
+        let triggered = profiles.find_triggered(
+            || self.auto_pause_watcher.get_running_programs(),
+            self.rule_engine.network().as_ref(),
+        );
+        *self.profile_choice.write() = triggered
+            .as_ref()
+            .map(|(_, choice)| choice.clone())
+            .unwrap_or_else(|| {
+                ProfileChoice::new(if profiles.is_automatic() {
+                    ProfileChooser::Nothing
+                } else {
+                    ProfileChooser::Hand
+                })
+            });
+        let profile = triggered
+            .map(|(profile, _)| profile)
+            .unwrap_or_else(|| profiles.active_profile.clone());
+        let pc_limit = profiles
+            .pc_limit_of(&profile)
+            .unwrap_or_else(|| *self.pc_limit.read());
+        self.rate_limiter.set_pc_limit(Some(pc_limit));
+        if profile.eq_ignore_ascii_case(&self.rule_engine.active_profile()) {
+            return false;
+        }
+        self.rule_engine.set_active_profile(&profile);
+        eprintln!(
+            "The active rule profile is now {profile}, chosen by {:?}",
+            self.profile_choice.read().by
+        );
+        true
+    }
+
+    /// Switches the profile when a listed program started or closed.
+    pub fn evaluate_profile(&self) {
+        if !self.prerequisites_met || self.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let changed = {
+            let _profile_guard = self.profiles_lock.lock();
+            self.apply_profile_locked()
+        };
+        if changed {
+            self.reconcile_after_profile_change();
+        }
+    }
+
+    /// Saves the change to the profiles, then puts the profile it leaves in force.
+    fn change_profiles<F>(&self, change: F) -> Result<ProfilesSnapshot, BackendError>
+    where
+        F: FnOnce(&mut ProfilesState) -> Result<(), BackendError>,
+    {
+        let changed;
+        {
+            let _profile_guard = self.profiles_lock.lock();
+            let mut next = self.profiles.read().clone_state();
+            change(&mut next)?;
+            self.state_store
+                .save_profiles(next, |saved| *self.profiles.write() = saved);
+            changed = self.apply_profile_locked();
+        }
+        if changed {
+            self.reconcile_after_profile_change();
+        }
+        Ok(self.profiles())
+    }
+
+    fn reconcile_after_profile_change(&self) {
+        self.reconciler.reconcile_after_rule_change();
+        self.save_quotas(true);
+    }
+
+    pub fn use_automatic_profile(&self) -> Result<ProfilesSnapshot, BackendError> {
+        self.change_profiles(|next| {
+            next.automatic = Some(true);
+            Ok(())
+        })
+    }
+
+    pub fn set_metered_networks_value(
+        &self,
+        networks: MeteredNetworks,
+    ) -> Result<MeteredNetworks, BackendError> {
+        let saved = self
+            .state_store
+            .save_metered_networks(networks, |normalized| {
+                *self.metered_networks.write() = normalized;
+            });
+        self.on_network_changed();
+        Ok(saved)
+    }
+
+    pub fn set_auto_pause_config_value(
+        &self,
+        config: AutoPauseConfig,
+    ) -> Result<AutoPauseConfig, BackendError> {
+        self.state_store
+            .save_auto_pause_config(config, |normalized| {
+                self.auto_pause_watcher.set_config(normalized);
+            });
+        self.evaluate_auto_pause();
+        Ok(self.auto_pause_watcher.get_config())
+    }
+
 
     /// The data directory this host stores its state files in.
     pub fn data_dir(&self) -> &std::path::Path {
@@ -478,19 +620,21 @@ impl EngineHost {
         *self.pc_limit.write() = limit;
         let retention = self.state_store.load_history_retention();
         *self.history_retention.write() = retention;
-        if let Some(profiles) = self.state_store.load_json_section("profiles.json", "profiles") {
-            *self.raw_profiles.write() = profiles;
+        *self.metered_networks.write() = self.state_store.load_metered_networks();
+        let profiles = self.state_store.load_profiles();
+        *self.profiles.write() = profiles;
+        self.auto_pause_watcher
+            .set_config(self.state_store.load_auto_pause_config());
+        let network = self.applied_network();
+        {
+            let _profile_guard = self.profiles_lock.lock();
+            self.rule_engine.set_network(network.clone());
+            if self.apply_profile_locked() {
+                // The first apply only puts the loaded profile in force; reconcile runs below.
+            }
         }
-        if let Some(auto_pause) = self.state_store.load_json_section("auto-pause.json", "auto-pause") {
-            *self.raw_auto_pause.write() = auto_pause;
-        }
-        if let Some(metered) = self.state_store.load_json_section("metered-networks.json", "metered-networks") {
-            *self.raw_metered_networks.write() = metered;
-        }
-        let network = self.network.current();
         self.ask_gate
             .set_metered(network.as_ref().is_some_and(|n| n.metered));
-        self.rule_engine.set_network(network);
         self.state_store.load_ask_mode(Some(&self.ask_gate));
         let plugins = self.plugin_manager.reload();
         eprintln!("Loaded {} plugins", plugins.len());
@@ -539,6 +683,22 @@ impl EngineHost {
             self.paused.store(true, Ordering::SeqCst);
             self.stay_paused.store(true, Ordering::SeqCst);
             eprintln!("The packet engine stays paused, as asked before the restart");
+            let reason = match self.interceptor.driver_unloader().unload(&CancelToken::new()) {
+                Ok(reason) => reason,
+                Err(_) => Some(EnginePauseState::UNLOADING_REASON.to_string()),
+            };
+            *self.driver_loaded_reason.lock() = reason;
+            self.changing_driver.store(false, Ordering::SeqCst);
+            return;
+        }
+        if let Some(trigger) = self.auto_pause_watcher.find_active_trigger() {
+            *self.driver_loaded_reason.lock() = Some(EnginePauseState::UNLOADING_REASON.to_string());
+            self.changing_driver.store(true, Ordering::SeqCst);
+            self.paused.store(true, Ordering::SeqCst);
+            *self.auto_paused_by_process.write() = Some(trigger.clone());
+            eprintln!(
+                "The packet engine starts auto-paused because {trigger} is already running"
+            );
             let reason = match self.interceptor.driver_unloader().unload(&CancelToken::new()) {
                 Ok(reason) => reason,
                 Err(_) => Some(EnginePauseState::UNLOADING_REASON.to_string()),
@@ -628,7 +788,13 @@ impl EngineHost {
         let stats = self.stats.lock().clone();
         if let Some(db) = stats {
             let usage = self.traffic_monitor.take_usage();
-            if usage.processes.iter().any(|p| p.bytes_received != 0 || p.bytes_sent != 0) {
+            if usage
+                .processes
+                .iter()
+                .any(|p| p.bytes_received != 0 || p.bytes_sent != 0)
+                || usage.line_download_bytes_per_second > 0
+                || usage.line_upload_bytes_per_second > 0
+            {
                 match db.record_usage(&usage) {
                     Ok(()) => self.control_plane.save_problems().saved("history"),
                     Err(error) => {
@@ -702,6 +868,7 @@ impl EngineHost {
         *self.driver_loaded_reason.lock() = Some(EnginePauseState::UNLOADING_REASON.to_string());
         self.changing_driver.store(true, Ordering::SeqCst);
         self.paused.store(true, Ordering::SeqCst);
+        *self.auto_paused_by_process.write() = None;
         *self.engine_error.lock() = None;
         self.interceptor.stop();
         let stay = self.state_store.set_stay_paused_marker(stay_paused);
@@ -750,6 +917,7 @@ impl EngineHost {
             Ok(()) => {
                 *self.engine_error.lock() = None;
                 self.paused.store(false, Ordering::SeqCst);
+                *self.auto_paused_by_process.write() = None;
                 *self.driver_loaded_reason.lock() = None;
                 let stay = self.state_store.set_stay_paused_marker(false);
                 self.stay_paused.store(stay, Ordering::SeqCst);
@@ -776,13 +944,130 @@ impl EngineHost {
         Ok(self.diagnostics())
     }
 
+    /// Every two seconds: programs that started or closed can switch the profile and pause the engine.
+    pub fn evaluate_auto_pause(&self) {
+        if !self.prerequisites_met || self.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let current_trigger = self.auto_paused_by_process.read().clone();
+        let evaluation = self.auto_pause_watcher.evaluate(
+            self.paused.load(Ordering::SeqCst),
+            current_trigger.is_some(),
+            self.stay_paused.load(Ordering::SeqCst),
+            current_trigger.as_deref(),
+        );
+        match (evaluation.decision, evaluation.trigger_process) {
+            (AutoPauseDecision::Pause, Some(trigger)) => self.pause_for_auto_pause(trigger),
+            (AutoPauseDecision::UpdateTrigger, Some(trigger)) => {
+                self.update_auto_pause_trigger(trigger)
+            }
+            (AutoPauseDecision::Resume, _) => self.resume_from_auto_pause(),
+            _ => {}
+        }
+    }
+
+    fn pause_for_auto_pause(&self, process_name: String) {
+        if !self.prerequisites_met {
+            return;
+        }
+        let _gate = self.engine_gate.lock();
+        if self.stop.load(Ordering::SeqCst) || self.paused.load(Ordering::SeqCst) {
+            return;
+        }
+        *self.driver_loaded_reason.lock() = Some(EnginePauseState::UNLOADING_REASON.to_string());
+        self.changing_driver.store(true, Ordering::SeqCst);
+        self.paused.store(true, Ordering::SeqCst);
+        *self.auto_paused_by_process.write() = Some(process_name.clone());
+        *self.engine_error.lock() = None;
+        self.interceptor.stop();
+        eprintln!("Packet engine auto-paused because {process_name} started");
+        let reason = match self.interceptor.driver_unloader().unload(&CancelToken::new()) {
+            Ok(reason) => reason,
+            Err(_) => Some(EnginePauseState::UNLOADING_REASON.to_string()),
+        };
+        *self.driver_loaded_reason.lock() = reason;
+        self.changing_driver.store(false, Ordering::SeqCst);
+    }
+
+    fn update_auto_pause_trigger(&self, process_name: String) {
+        let _gate = self.engine_gate.lock();
+        if !self.stop.load(Ordering::SeqCst)
+            && self.paused.load(Ordering::SeqCst)
+            && self.auto_paused_by_process.read().is_some()
+        {
+            *self.auto_paused_by_process.write() = Some(process_name);
+        }
+    }
+
+    fn resume_from_auto_pause(&self) {
+        if !self.prerequisites_met
+            || !self.paused.load(Ordering::SeqCst)
+            || self.auto_paused_by_process.read().is_none()
+            || self.stay_paused.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let _gate = self.engine_gate.lock();
+        if self.stop.load(Ordering::SeqCst)
+            || !self.paused.load(Ordering::SeqCst)
+            || self.auto_paused_by_process.read().is_none()
+            || self.stay_paused.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let unloader = self.interceptor.driver_unloader();
+        if unloader.is_stop_pending() && unloader.why_loaded().reason.is_some() {
+            return;
+        }
+        let driver_was_unloaded = unloader.is_unloaded();
+        *self.engine_error.lock() = None;
+        *self.driver_loaded_reason.lock() = Some(EnginePauseState::LOADING_REASON.to_string());
+        self.changing_driver.store(true, Ordering::SeqCst);
+        self.interceptor.stop();
+        match self.interceptor.start() {
+            Ok(()) => {
+                let previous_trigger = self.auto_paused_by_process.read().clone();
+                *self.engine_error.lock() = None;
+                self.paused.store(false, Ordering::SeqCst);
+                *self.auto_paused_by_process.write() = None;
+                *self.driver_loaded_reason.lock() = None;
+                self.engine_started.store(true, Ordering::SeqCst);
+                self.state_store.clear_last_error(Some("engine"));
+                eprintln!(
+                    "Packet engine automatically resumed after {} exited",
+                    previous_trigger.unwrap_or_else(|| "the watched process".to_string())
+                );
+            }
+            Err(error) => {
+                let message = describe_start_failure(&error);
+                eprintln!("Resuming the packet engine automatically failed: {message}");
+                *self.engine_error.lock() = Some(message);
+                *self.auto_paused_by_process.write() = None;
+                if driver_was_unloaded {
+                    let reason = match unloader.unload(&CancelToken::new()) {
+                        Ok(reason) => reason,
+                        Err(_) => None,
+                    };
+                    *self.driver_loaded_reason.lock() = reason;
+                } else {
+                    *self.driver_loaded_reason.lock() = unloader.why_loaded().reason;
+                }
+            }
+        }
+        self.changing_driver.store(false, Ordering::SeqCst);
+    }
+
     fn set_pc_limit_inner(&self, update: impl FnOnce(WholePcLimit) -> WholePcLimit) -> Result<WholePcLimit, BackendError> {
+        let _profile_guard = self.profiles_lock.lock();
         let result = self.state_store.update_pc_limit(
             || *self.pc_limit.read(),
             update,
             |limit| {
-                self.rate_limiter.set_pc_limit(Some(limit));
                 *self.pc_limit.write() = limit;
+                let active = self.rule_engine.active_profile();
+                if self.profiles.read().pc_limit_of(&active).is_none() {
+                    self.rate_limiter.set_pc_limit(Some(limit));
+                }
             },
         );
         result.map_err(BackendError::invalid)
@@ -818,6 +1103,18 @@ impl EngineHost {
     pub fn interceptor(&self) -> &WinDivertInterceptor {
         &self.interceptor
     }
+
+    /// Replaces the process list the auto-pause watcher reads (tests).
+    pub fn set_auto_pause_process_source(
+        &self,
+        enumerator: impl Fn() -> Vec<String> + Send + Sync + 'static,
+    ) {
+        self.auto_pause_watcher.set_enumerator(enumerator);
+    }
+
+    pub fn auto_pause_watcher(&self) -> Arc<AutoPauseWatcher> {
+        self.auto_pause_watcher.clone()
+    }
 }
 
 fn same_connection(a: &OpenConnection, b: &OpenConnection) -> bool {
@@ -846,6 +1143,7 @@ fn maintenance_loop(weak: Weak<EngineHost>, stats: Option<Arc<TrafficStatsDb>>) 
     let mut last_stats = Instant::now();
     let mut last_purge = Instant::now();
     let mut last_service_refresh = Instant::now();
+    let mut last_program_watch = Instant::now();
     let mut last_stats_purge: Option<Instant> = None;
     loop {
         let Some(host) = weak.upgrade() else { return };
@@ -884,6 +1182,11 @@ fn maintenance_loop(weak: Weak<EngineHost>, stats: Option<Arc<TrafficStatsDb>>) 
         if now.duration_since(last_alert) >= ALERT_INTERVAL {
             last_alert = now;
             host.alert_tracker.update();
+        }
+        if now.duration_since(last_program_watch) >= PROGRAM_WATCH_INTERVAL {
+            last_program_watch = now;
+            host.evaluate_profile();
+            host.evaluate_auto_pause();
         }
         if now.duration_since(last_stats) >= STATS_INTERVAL {
             last_stats = now;
@@ -952,34 +1255,47 @@ impl ServiceBackend for EngineHost {
         {
             self.retry_clearing_stay_paused();
         }
-        let network: Option<NetworkState> = self.network.current();
+        let network: Option<NetworkState> = self.applied_network();
+        let active_profile = self.rule_engine.active_profile();
         let now = chrono::Utc::now();
         let active_rules = self
             .rule_engine
             .get_all_rules()
             .iter()
-            .filter(|rule| rule.is_active_at(now, network.as_ref()))
+            .filter(|rule| rule.is_active_for(now, network.as_ref(), &active_profile))
             .count() as i32;
-        DiagnosticInfo {
+        let mut info = DiagnosticInfo {
             protocol_version: onl_core::ipc::PROTOCOL_VERSION,
             running,
             engine_error,
             paused,
             stay_paused: self.stay_paused.load(Ordering::SeqCst),
+            auto_paused_by_process: if paused {
+                self.auto_paused_by_process.read().clone()
+            } else {
+                None
+            },
             driver_loaded_reason: if paused { driver_reason } else { None },
             changes_refused: self.control_plane.changes_refused(),
             active_flows: self.flows.get_active_connections().len() as i32,
             active_rules,
+            active_profile,
+            profile_choice: Some(self.profile_choice.read().clone()),
             network,
             packets_delayed: self.interceptor.total_delayed(),
             packets_dropped: self.interceptor.total_dropped(),
             packets_sent: self.interceptor.total_sent(),
             packets_blocked: self.interceptor.total_blocked(),
             started_at: self.started_at,
+            virus_total_configured: false,
+            virus_total_key_saved: false,
+            virus_total_key_in_environment: false,
             problem: self.control_plane.save_problems().newest(),
             stats_retention_days: self.history_retention.read().daily_days,
             stats_hourly_retention_days: self.history_retention.read().hourly_days,
-        }
+        };
+        self.virus_total_options.describe(&mut info);
+        info
     }
 
     fn snapshot(&self) -> TrafficSnapshot {
@@ -1197,6 +1513,190 @@ impl ServiceBackend for EngineHost {
         self.resume_engine()
     }
 
+    fn auto_pause_config(&self) -> AutoPauseConfig {
+        self.auto_pause_watcher.get_config()
+    }
+
+    fn set_auto_pause_config(
+        &self,
+        config: AutoPauseConfig,
+    ) -> Result<AutoPauseConfig, BackendError> {
+        self.set_auto_pause_config_value(config)
+    }
+
+    fn metered_networks(&self) -> MeteredNetworks {
+        self.metered_networks.read().clone()
+    }
+
+    fn set_metered_networks(
+        &self,
+        networks: MeteredNetworks,
+    ) -> Result<MeteredNetworks, BackendError> {
+        self.set_metered_networks_value(networks)
+    }
+
+    fn profiles(&self) -> ProfilesSnapshot {
+        let state = self.profiles.read().clone();
+        let active = self.rule_engine.active_profile();
+        let choice = self.profile_choice.read().clone();
+        build_profiles_snapshot(&state, &active, choice, &self.rule_engine.get_all_rules())
+    }
+
+    fn create_profile(&self, raw_name: &str) -> Result<ProfilesSnapshot, BackendError> {
+        let name = ProfilesState::try_normalize_name(raw_name).map_err(BackendError::invalid)?;
+        {
+            let _profile_guard = self.profiles_lock.lock();
+            let mut next = self.profiles.read().clone_state();
+            if next
+                .profiles
+                .iter()
+                .any(|profile| profile.eq_ignore_ascii_case(&name))
+            {
+                return Err(BackendError::invalid(format!(
+                    "Profile \"{name}\" already exists."
+                )));
+            }
+            if next.profiles.len() >= ProfilesState::MAX_PROFILES {
+                return Err(BackendError::invalid(format!(
+                    "Cannot create more than {} profiles.",
+                    ProfilesState::MAX_PROFILES
+                )));
+            }
+            next.profiles.push(name);
+            self.state_store
+                .save_profiles(next, |saved| *self.profiles.write() = saved);
+        }
+        Ok(self.profiles())
+    }
+
+    fn switch_profile(&self, raw_name: &str) -> Result<ProfilesSnapshot, BackendError> {
+        let name = ProfilesState::try_normalize_name(raw_name).map_err(BackendError::invalid)?;
+        self.change_profiles(|next| {
+            let Some(found) = find_profile(next, &name) else {
+                return Err(BackendError::not_found(format!(
+                    "Profile \"{name}\" does not exist."
+                )));
+            };
+            next.active_profile = found;
+            next.automatic = Some(false);
+            Ok(())
+        })
+    }
+
+    fn use_automatic_profile(&self) -> Result<ProfilesSnapshot, BackendError> {
+        self.use_automatic_profile()
+    }
+
+    fn delete_profile(&self, raw_name: &str) -> Result<ProfilesSnapshot, BackendError> {
+        let name = ProfilesState::try_normalize_name(raw_name).map_err(BackendError::invalid)?;
+        if ProfilesState::is_default_name(&name) {
+            return Err(BackendError::invalid(format!(
+                "The {} profile cannot be deleted.",
+                ProfilesState::DEFAULT_PROFILE_NAME
+            )));
+        }
+        self.change_profiles(|next| {
+            let Some(removed) = find_profile(next, &name) else {
+                return Err(BackendError::not_found(format!(
+                    "Profile \"{name}\" does not exist."
+                )));
+            };
+            next.profiles.retain(|profile| profile != &removed);
+            next.triggers.remove(&removed);
+            next.pc_limits.remove(&removed);
+            if next.active_profile.eq_ignore_ascii_case(&removed) {
+                next.active_profile = ProfilesState::DEFAULT_PROFILE_NAME.to_string();
+                next.automatic = Some(true);
+            }
+            Ok(())
+        })
+    }
+
+    fn set_profile_triggers(
+        &self,
+        raw_name: &str,
+        json: &str,
+    ) -> Result<ProfilesSnapshot, BackendError> {
+        let name = ProfilesState::try_normalize_name(raw_name).map_err(BackendError::invalid)?;
+        self.change_profiles(|next| {
+            let Some(found) = find_profile(next, &name) else {
+                return Err(BackendError::not_found(format!(
+                    "Profile \"{name}\" does not exist."
+                )));
+            };
+            let current = next.triggers_of(&found);
+            let triggers = ProfileTriggers::apply(json, &current).map_err(BackendError::invalid)?;
+            next.triggers.insert(found, triggers);
+            Ok(())
+        })
+    }
+
+    fn set_profile_pc_limit(
+        &self,
+        raw_name: &str,
+        limit: Option<WholePcLimit>,
+    ) -> Result<ProfilesSnapshot, BackendError> {
+        let name = ProfilesState::try_normalize_name(raw_name).map_err(BackendError::invalid)?;
+        if let Some(problem) = limit.and_then(|limit| limit.problem()) {
+            return Err(BackendError::invalid(problem));
+        }
+        self.change_profiles(|next| {
+            let Some(found) = find_profile(next, &name) else {
+                return Err(BackendError::not_found(format!(
+                    "Profile \"{name}\" does not exist."
+                )));
+            };
+            match limit {
+                None => {
+                    next.pc_limits.remove(&found);
+                }
+                Some(limit) => {
+                    next.pc_limits.insert(found, limit);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn active_profile(&self) -> String {
+        self.rule_engine.active_profile()
+    }
+
+    fn pc_limit_suggestion(&self) -> Result<PcLimitSuggestion, BackendError> {
+        let stats = self
+            .stats
+            .lock()
+            .clone()
+            .ok_or_else(|| BackendError::unavailable("stats unavailable"))?;
+        stats
+            .suggest_pc_limit()
+            .map_err(|e| BackendError::internal(e.to_string()))
+    }
+
+    fn has_virus_total_key_settings(&self) -> bool {
+        true
+    }
+
+    fn set_virus_total_key(&self, key: Option<&str>) -> Result<String, BackendError> {
+        match self.virus_total_keys.set(key) {
+            Ok(message) => Ok(message),
+            Err(VirusTotalKeyError::Invalid(message)) => Err(BackendError::invalid(message)),
+            Err(VirusTotalKeyError::Storage(message)) => Err(BackendError::unavailable(format!(
+                "couldn't save the key: {message}"
+            ))),
+        }
+    }
+
+    fn clear_virus_total_key(&self) -> Result<String, BackendError> {
+        match self.virus_total_keys.clear() {
+            Ok(message) => Ok(message),
+            Err(VirusTotalKeyError::Invalid(message)) => Err(BackendError::invalid(message)),
+            Err(VirusTotalKeyError::Storage(message)) => Err(BackendError::unavailable(format!(
+                "couldn't remove the key: {message}"
+            ))),
+        }
+    }
+
     fn has_api_key_settings(&self) -> bool {
         true
     }
@@ -1300,11 +1800,19 @@ impl ServiceBackend for EngineHost {
             version: crate::storage::setup_backup::CURRENT_VERSION,
             rules: Some(rules),
             alerts: Some(self.alert_rules()),
-            profiles: Some(self.raw_profiles.read().clone()),
+            profiles: Some(
+                serde_json::to_value(&*self.profiles.read()).unwrap_or(serde_json::Value::Null),
+            ),
             pc_limit: Some(self.pc_limit()),
-            auto_pause: Some(self.raw_auto_pause.read().clone()),
+            auto_pause: Some(
+                serde_json::to_value(self.auto_pause_watcher.get_config())
+                    .unwrap_or(serde_json::Value::Null),
+            ),
             ask_mode: Some(self.state_store.saved_ask_mode()),
-            metered_networks: Some(self.raw_metered_networks.read().clone()),
+            metered_networks: Some(
+                serde_json::to_value(&*self.metered_networks.read())
+                    .unwrap_or(serde_json::Value::Null),
+            ),
         };
         Ok(backup.to_json())
     }
@@ -1325,11 +1833,19 @@ impl ServiceBackend for EngineHost {
             version: crate::storage::setup_backup::CURRENT_VERSION,
             rules: Some(self.rules()),
             alerts: Some(self.alert_rules()),
-            profiles: Some(self.raw_profiles.read().clone()),
+            profiles: Some(
+                serde_json::to_value(&*self.profiles.read()).unwrap_or(serde_json::Value::Null),
+            ),
             pc_limit: Some(self.pc_limit()),
-            auto_pause: Some(self.raw_auto_pause.read().clone()),
+            auto_pause: Some(
+                serde_json::to_value(self.auto_pause_watcher.get_config())
+                    .unwrap_or(serde_json::Value::Null),
+            ),
             ask_mode: Some(self.state_store.saved_ask_mode()),
-            metered_networks: Some(self.raw_metered_networks.read().clone()),
+            metered_networks: Some(
+                serde_json::to_value(&*self.metered_networks.read())
+                    .unwrap_or(serde_json::Value::Null),
+            ),
         };
         let before = current.counts_over(&current);
         if let Some(rules) = &backup.rules {
@@ -1357,29 +1873,33 @@ impl ServiceBackend for EngineHost {
                 self.alert_tracker.add_rule(alert);
             }
         }
-        if let Some(profiles) = backup.profiles {
-            self.state_store
-                .save_json_section("profiles", "profiles.json", &profiles)
-                .map_err(BackendError::internal)?;
-            *self.raw_profiles.write() = profiles;
+        if let Some(metered) = backup.metered_networks {
+            let parsed = MeteredNetworks::parse(&metered.to_string())
+                .map_err(BackendError::invalid)?;
+            self.set_metered_networks_value(parsed)?;
         }
         if let Some(limit) = backup.pc_limit {
             self.set_pc_limit(limit)?;
         }
-        if let Some(auto_pause) = backup.auto_pause {
-            self.state_store
-                .save_json_section("auto-pause", "auto-pause.json", &auto_pause)
-                .map_err(BackendError::internal)?;
-            *self.raw_auto_pause.write() = auto_pause;
+        if let Some(profiles) = backup.profiles {
+            let parsed = ProfilesState::try_parse_json(&profiles.to_string())
+                .map_err(BackendError::invalid)?;
+            self.change_profiles(|next| {
+                next.active_profile = parsed.active_profile.clone();
+                next.profiles = parsed.profiles.clone();
+                next.automatic = parsed.automatic;
+                next.triggers = parsed.triggers.clone();
+                next.pc_limits = parsed.pc_limits.clone();
+                Ok(())
+            })?;
         }
         if let Some(ask) = backup.ask_mode {
             self.state_store.save_ask_mode_file(&self.ask_gate, ask);
         }
-        if let Some(metered) = backup.metered_networks {
-            self.state_store
-                .save_json_section("metered-networks", "metered-networks.json", &metered)
-                .map_err(BackendError::internal)?;
-            *self.raw_metered_networks.write() = metered;
+        if let Some(auto_pause) = backup.auto_pause {
+            let parsed = AutoPauseConfig::parse_json(&auto_pause.to_string())
+                .map_err(BackendError::invalid)?;
+            self.set_auto_pause_config_value(parsed)?;
         }
         eprintln!(
             "Restored a backup: {} rules, {} alerts and {} profiles are in force",
@@ -1834,6 +2354,188 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 202 Accepted\r\n"), "{response}");
         assert!(response.ends_with("\r\n\r\n"), "{response}");
 
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profiles_activate_rules_limits_and_triggers_and_survive_restart() {
+        let dir = temp_dir("profiles_host");
+        let host = EngineHost::with_admin(dir.clone(), true);
+        host.load_state();
+
+        let mut gaming = limit_rule("steam");
+        gaming.name = "Gaming Steam".into();
+        gaming.profile_name = Some("Gaming".into());
+        gaming.download_bytes_per_second = 262_144;
+        host.add_rule(gaming).unwrap();
+        assert!(host.rule_engine.find_matching_rule("steam", None, None).is_none());
+
+        let created = host.create_profile("Gaming").unwrap();
+        assert_eq!(created.profiles.len(), 2);
+        let gaming_summary = created.profiles.iter().find(|p| p.name == "Gaming").unwrap();
+        assert_eq!(gaming_summary.rule_count, 1);
+        assert!(host.create_profile("gaming").unwrap_err().message.contains("already exists"));
+
+        let base = WholePcLimit { download_bytes_per_second: 5_000_000, upload_bytes_per_second: 0, include_lan: false };
+        host.set_pc_limit(base).unwrap();
+        let profile_limit = WholePcLimit { download_bytes_per_second: 1_048_576, upload_bytes_per_second: 0, include_lan: true };
+        host.set_profile_pc_limit("Gaming", Some(profile_limit)).unwrap();
+        assert_eq!(host.rate_limiter.pc_limit(), Some(base));
+
+        let switched = host.switch_profile("Gaming").unwrap();
+        assert_eq!(switched.active_profile, "Gaming");
+        assert_eq!(host.rule_engine.active_profile(), "Gaming");
+        assert_eq!(host.rate_limiter.pc_limit(), Some(profile_limit));
+        assert!(host.rule_engine.find_matching_rule("steam", None, None).is_some());
+        assert_eq!(host.diagnostics().active_profile, "Gaming");
+        assert_eq!(host.diagnostics().active_rules, 1);
+
+        // Changing the usual limit behind the active profile's own keeps the profile's own in force.
+        host.set_pc_limit(WholePcLimit { download_bytes_per_second: 3_000_000, upload_bytes_per_second: 0, include_lan: false }).unwrap();
+        assert_eq!(host.rate_limiter.pc_limit(), Some(profile_limit));
+        host.switch_profile("Default").unwrap();
+        assert_eq!(host.rate_limiter.pc_limit().unwrap().download_bytes_per_second, 3_000_000);
+        assert!(host.rule_engine.find_matching_rule("steam", None, None).is_none());
+        assert_eq!(host.pc_limit().download_bytes_per_second, 3_000_000);
+
+        // Triggers switch automatically and a hand pick stays until automatic is asked for again.
+        let running = Arc::new(Mutex::new(Vec::<String>::new()));
+        let r = running.clone();
+        host.set_auto_pause_process_source(move || r.lock().clone());
+        host.set_profile_triggers(
+            "Gaming",
+            r#"{"programs":["steam.exe"],"networks":["Office"]}"#,
+        )
+        .unwrap();
+        host.switch_profile("Default").unwrap();
+        host.use_automatic_profile().unwrap();
+        running.lock().push("Steam".into());
+        host.evaluate_profile();
+        assert_eq!(host.rule_engine.active_profile(), "Gaming");
+        assert_eq!(host.diagnostics().profile_choice.as_ref().unwrap().by, onl_core::models::ProfileChooser::Program);
+        running.lock().clear();
+        host.evaluate_profile();
+        assert_eq!(host.rule_engine.active_profile(), "Default");
+
+        // Deleting Default is refused; deleting the active profile resets to Default.
+        assert!(host.delete_profile("Default").unwrap_err().message.contains("cannot be deleted"));
+        host.switch_profile("Gaming").unwrap();
+        let deleted = host.delete_profile("Gaming").unwrap();
+        assert_eq!(deleted.active_profile, "Default");
+        assert_eq!(host.rule_engine.active_profile(), "Default");
+        host.shutdown();
+
+        // Profiles, triggers and limits persist across a restart.
+        let host2 = EngineHost::with_admin(dir.clone(), true);
+        host2.load_state();
+        let restored = host2.profiles();
+        assert_eq!(restored.profiles.len(), 1);
+        assert_eq!(host2.pc_limit().download_bytes_per_second, 3_000_000);
+        host2.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_pause_pauses_and_resumes_with_a_distinct_trigger() {
+        let dir = temp_dir("autopause_host");
+        let host = EngineHost::with_admin(dir.clone(), true);
+        host.load_state();
+        let running = Arc::new(Mutex::new(Vec::<String>::new()));
+        let r = running.clone();
+        host.set_auto_pause_process_source(move || r.lock().clone());
+        let saved = host
+            .set_auto_pause_config(AutoPauseConfig {
+                enabled: true,
+                processes: vec!["vgc.exe".into(), "cod".into()],
+            })
+            .unwrap();
+        assert_eq!(saved.processes, vec!["vgc", "cod"]);
+        assert!(dir.join("auto-pause.json").exists());
+        assert!(!host.diagnostics().paused);
+
+        running.lock().push("COD".into());
+        host.evaluate_auto_pause();
+        let paused = host.diagnostics();
+        assert!(paused.paused);
+        assert!(!paused.running);
+        assert_eq!(paused.auto_paused_by_process.as_deref(), Some("cod"));
+        assert!(!paused.stay_paused);
+
+        // Switching to another watched process only updates the label.
+        running.lock().clear();
+        running.lock().push("vgc".into());
+        host.evaluate_auto_pause();
+        assert_eq!(host.diagnostics().auto_paused_by_process.as_deref(), Some("vgc"));
+
+        // All watched processes exit: the resume clears the trigger even when the driver
+        // can't start in this test environment, so the loop doesn't keep retrying.
+        running.lock().clear();
+        host.evaluate_auto_pause();
+        let after_failed_resume = host.diagnostics();
+        assert!(after_failed_resume.paused);
+        assert!(after_failed_resume.auto_paused_by_process.is_none());
+        assert!(after_failed_resume.engine_error.is_some());
+
+        // A manual stay-paused pause is never auto-resumed.
+        host.pause(true).unwrap();
+        assert!(host.diagnostics().stay_paused);
+        assert!(host.diagnostics().auto_paused_by_process.is_none());
+        host.evaluate_auto_pause();
+        assert!(host.diagnostics().paused);
+        assert!(host.diagnostics().stay_paused);
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metered_networks_change_the_network_state_and_survive_restart() {
+        let dir = temp_dir("metered_host");
+        let host = EngineHost::with_admin(dir.clone(), true);
+        host.load_state();
+        let saved = host
+            .set_metered_networks(MeteredNetworks { names: vec!["My phone".into()] })
+            .unwrap();
+        assert_eq!(saved.names, vec!["My phone"]);
+        assert!(dir.join("metered-networks.json").exists());
+        let state = NetworkState {
+            metered: false,
+            metered_by_user: None,
+            network_names: vec!["my phone".into()],
+        };
+        let applied = saved.apply_to(Some(state)).unwrap();
+        assert!(applied.metered);
+        assert_eq!(applied.metered_by_user.as_deref(), Some("My phone"));
+        host.shutdown();
+        let host2 = EngineHost::with_admin(dir.clone(), true);
+        host2.load_state();
+        assert_eq!(host2.metered_networks().names, vec!["My phone"]);
+        host2.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pc_limit_suggestion_and_virus_total_status_from_host() {
+        let dir = temp_dir("suggest_host");
+        let host = EngineHost::with_admin(dir.clone(), true);
+        let db = Arc::new(TrafficStatsDb::new(host.state_store.stats_db_path()).unwrap());
+        let usage = onl_core::models::TrafficUsageDelta {
+            line_download_bytes_per_second: 2_000_000,
+            line_upload_bytes_per_second: 400_000,
+            ..Default::default()
+        };
+        db.record_usage(&usage).unwrap();
+        *host.stats.lock() = Some(db.clone());
+        let suggestion = host.pc_limit_suggestion().unwrap();
+        assert_eq!(suggestion.highest_download_bytes_per_second, 2_000_000);
+        assert_eq!(suggestion.download_bytes_per_second, 1_800_000);
+        assert_eq!(suggestion.upload_bytes_per_second, 360_000);
+        let diag = host.diagnostics();
+        assert!(!diag.virus_total_configured);
+        assert!(!diag.virus_total_key_saved);
+        db.dispose();
+        *host.stats.lock() = None;
+        assert_eq!(host.pc_limit_suggestion().unwrap_err().message, "stats unavailable");
         host.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

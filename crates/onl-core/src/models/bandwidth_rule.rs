@@ -596,6 +596,28 @@ impl BandwidthRule {
         self.is_active_at(Utc::now(), network)
     }
 
+    /// Whether this rule applies under `active_profile`. Rules without a `profile_name` apply in
+    /// every profile.
+    pub fn applies_in_profile(&self, active_profile: Option<&str>) -> bool {
+        let Some(profile_name) = self.profile_name.as_deref().map(str::trim).filter(|p| !p.is_empty()) else {
+            return true;
+        };
+        active_profile.is_some_and(|active| {
+            let active = active.trim();
+            !active.is_empty() && profile_name.eq_ignore_ascii_case(active)
+        })
+    }
+
+    /// `is_active_at`, and it applies under `active_profile`.
+    pub fn is_active_for(
+        &self,
+        now_utc: DateTime<Utc>,
+        network: Option<&NetworkState>,
+        active_profile: &str,
+    ) -> bool {
+        self.applies_in_profile(Some(active_profile)) && self.is_active_at(now_utc, network)
+    }
+
     pub fn is_active_at(&self, now_utc: DateTime<Utc>, network: Option<&NetworkState>) -> bool {
         if !self.enabled {
             return false;
@@ -1027,17 +1049,17 @@ mod tests {
 
         r.metered_only = true;
         assert!(!r.applies_on(None));
-        let metered = NetworkState { metered: true, network_names: vec![] };
+        let metered = NetworkState { metered_by_user: None, metered: true, network_names: vec![] };
         assert!(r.applies_on(Some(&metered)));
-        let unmetered = NetworkState { metered: false, network_names: vec![] };
+        let unmetered = NetworkState { metered_by_user: None, metered: false, network_names: vec![] };
         assert!(!r.applies_on(Some(&unmetered)));
 
         r.network_names = Some(vec!["Home WiFi".into()]);
-        assert!(r.applies_on(Some(&NetworkState {
+        assert!(r.applies_on(Some(&NetworkState { metered_by_user: None,
             metered: true,
             network_names: vec![" home wifi ".into()]
         })));
-        assert!(!r.applies_on(Some(&NetworkState {
+        assert!(!r.applies_on(Some(&NetworkState { metered_by_user: None,
             metered: true,
             network_names: vec!["Office".into()]
         })));

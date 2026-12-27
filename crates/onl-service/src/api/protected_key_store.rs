@@ -12,6 +12,7 @@ use std::ptr;
 use std::slice;
 
 pub const CREDENTIAL_TARGET: &str = "OpenNetLimit/ApiKey";
+pub const VIRUSTOTAL_CREDENTIAL_TARGET: &str = "OpenNetLimit/VirusTotalApiKey";
 const CRED_TYPE_GENERIC: u32 = 1;
 const CRED_PERSIST_LOCAL_MACHINE: u32 = 2;
 const ERROR_NOT_FOUND: u32 = 1168;
@@ -115,6 +116,21 @@ impl ProtectedKeyStore {
             std::fs::remove_file(&legacy).map_err(|e| e.to_string())?;
         }
         Ok(())
+    }
+
+    /// Loads the VirusTotal key saved with `onl virustotal-key set`, or None.
+    pub fn load_virustotal_key() -> Option<String> {
+        Self::load_from_credential_manager(VIRUSTOTAL_CREDENTIAL_TARGET)
+    }
+
+    /// Saves the VirusTotal key in Credential Manager for the service account.
+    pub fn save_virustotal_key(api_key: &str) -> Result<(), String> {
+        Self::save_to_credential_manager(VIRUSTOTAL_CREDENTIAL_TARGET, api_key)
+    }
+
+    /// Removes the saved VirusTotal key. One that isn't there is already removed.
+    pub fn delete_virustotal_key() -> Result<(), String> {
+        Self::delete_from_credential_manager(VIRUSTOTAL_CREDENTIAL_TARGET)
     }
 
     pub fn load_from_credential_manager(target: &str) -> Option<String> {

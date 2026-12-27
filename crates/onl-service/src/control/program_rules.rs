@@ -48,6 +48,7 @@ fn state_of(
     rule: &BandwidthRule,
     now: DateTime<Utc>,
     network: Option<&NetworkState>,
+    active_profile: &str,
     process_name: &str,
     process_path: Option<&str>,
 ) -> &'static str {
@@ -58,6 +59,9 @@ fn state_of(
         if now > until {
             return "Expired";
         }
+    }
+    if !rule.applies_in_profile(Some(active_profile)) {
+        return "OtherProfile";
     }
     if let Some(from) = rule.active_from {
         if now < from {
@@ -131,6 +135,7 @@ pub fn explain<B: ServiceBackend + ?Sized>(
     let rules = backend.rules();
     let now = Utc::now();
     let network = backend.network_state();
+    let active_profile = backend.active_profile();
     let paused = backend.diagnostics().paused;
 
     let mut running: Vec<(String, Option<String>, Vec<String>, bool)> = Vec::new();
@@ -173,7 +178,14 @@ pub fn explain<B: ServiceBackend + ?Sized>(
                 .iter()
                 .map(|rule| RuleStanding {
                     rule: rule.clone(),
-                    state: state_of(rule, now, network.as_ref(), &proc_name, proc_path.as_deref()),
+                    state: state_of(
+                        rule,
+                        now,
+                        network.as_ref(),
+                        &active_profile,
+                        &proc_name,
+                        proc_path.as_deref(),
+                    ),
                     starts_at: None,
                     overridden_by: None,
                 })

@@ -115,9 +115,12 @@ impl ProcessFamilies {
 
     /// `refresh` with the rules given, for callers that already read them and tests.
     pub fn refresh_for_rules(&self, rules: &[BandwidthRule], now_ms: i64) -> bool {
+        let active_profile = self.rules.active_profile();
         let including: Vec<BandwidthRule> = rules
             .iter()
-            .filter(|r| r.enabled && r.include_children)
+            .filter(|r| {
+                r.enabled && r.include_children && r.applies_in_profile(Some(&active_profile))
+            })
             .cloned()
             .collect();
         let mut inner = self.inner.lock();

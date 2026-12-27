@@ -11,7 +11,7 @@ pub mod rest_client_limits;
 pub use api_key_settings::{
     ApiKeyError, ApiKeySettings, ApiKeyStore, MemoryKeyStore, MINIMUM_KEY_LENGTH,
 };
-pub use protected_key_store::{ProtectedKeyStore, CREDENTIAL_TARGET};
+pub use protected_key_store::{ProtectedKeyStore, CREDENTIAL_TARGET, VIRUSTOTAL_CREDENTIAL_TARGET};
 pub use rest_api_options::{RestApiOptions, DEFAULT_API_URL};
 pub use rest_api_request::{RestApiRequest, RestApiResponse};
 pub use rest_api_router::{normalize_path, RestApiRouter};

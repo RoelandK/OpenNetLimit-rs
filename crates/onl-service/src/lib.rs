@@ -40,7 +40,10 @@ pub use ipc::{
     PipeServerHandle,
 };
 pub use plugins::{PluginManager, PluginOptions};
-pub use security::{IProcessVerifier, VirusTotalOptions, VirusTotalVerifier};
+pub use security::{
+    IProcessVerifier, MemoryVirusTotalKeyStore, VirusTotalKeyError, VirusTotalKeySettings,
+    VirusTotalKeyStore, VirusTotalOptions, VirusTotalVerifier,
+};
 pub use storage::{
     ProcessTotalEntry, StateFileStore, TrackedFileKind, TrackedFileState, TrafficStatEntry,
     TrafficStatsDb, TrafficStatsError,

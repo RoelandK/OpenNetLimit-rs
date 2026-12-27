@@ -4,6 +4,7 @@
 //! the lookup services. [`InMemoryBackend`] is the simple test/demo implementation.
 
 use crate::api::{ApiKeyError, ApiKeySettings};
+use crate::security::{VirusTotalKeyError, VirusTotalKeySettings};
 use crate::control::SaveProblems;
 use crate::plugins::PluginManager;
 use crate::storage::{ProcessTotalEntry, SetupBackup, TrafficStatEntry, TrafficStatsDb};
@@ -13,10 +14,12 @@ use onl_core::ipc::{
 };
 use onl_core::normalize_process_name;
 use onl_core::models::{
-    AskAnswer, AskChoice, AskStatus, BandwidthAlertEvent, BandwidthAlertRule, BandwidthRule,
-    GeoIpInfo, GeoIpStatus, HistoryRetention, HistoryRetentionChange, HistoryRetentionStatus,
-    NetworkState, OpenConnection, PluginManifest, ProcessTrafficInfo, ProcessVerificationInfo,
-    ProcessVerificationStatus, RestoreResult, TrafficSnapshot, WholePcLimit, WholePcLimitChange,
+    AskAnswer, AskChoice, AskStatus, AutoPauseConfig, BandwidthAlertEvent, BandwidthAlertRule,
+    BandwidthRule, GeoIpInfo, GeoIpStatus, HistoryRetention, HistoryRetentionChange,
+    HistoryRetentionStatus, MeteredNetworks, NetworkState, OpenConnection, PcLimitSuggestion,
+    PluginManifest, ProcessTrafficInfo, ProcessVerificationInfo, ProcessVerificationStatus,
+    ProfileChoice, ProfileChooser, ProfilesSnapshot, ProfilesState, ProfileTriggers, RestoreResult, TrafficSnapshot,
+    WholePcLimit, WholePcLimitChange,
 };
 use onl_engine::monitoring::ConnectionLogEntry;
 use onl_engine::rules::QuotaState;
@@ -286,6 +289,76 @@ pub trait ServiceBackend: Send + Sync {
         Err(BackendError::unavailable("engine control unavailable"))
     }
 
+    // ---- Auto-pause / metered networks / rule profiles ----
+    fn auto_pause_config(&self) -> AutoPauseConfig {
+        AutoPauseConfig::default()
+    }
+    fn set_auto_pause_config(
+        &self,
+        _config: AutoPauseConfig,
+    ) -> Result<AutoPauseConfig, BackendError> {
+        Err(BackendError::unavailable("engine control unavailable"))
+    }
+    fn metered_networks(&self) -> MeteredNetworks {
+        MeteredNetworks::default()
+    }
+    fn set_metered_networks(
+        &self,
+        _networks: MeteredNetworks,
+    ) -> Result<MeteredNetworks, BackendError> {
+        Err(BackendError::unavailable("engine control unavailable"))
+    }
+    fn profiles(&self) -> ProfilesSnapshot {
+        ProfilesSnapshot::default()
+    }
+    fn create_profile(&self, _name: &str) -> Result<ProfilesSnapshot, BackendError> {
+        Err(BackendError::unavailable("engine control unavailable"))
+    }
+    fn switch_profile(&self, _name: &str) -> Result<ProfilesSnapshot, BackendError> {
+        Err(BackendError::unavailable("engine control unavailable"))
+    }
+    fn use_automatic_profile(&self) -> Result<ProfilesSnapshot, BackendError> {
+        Err(BackendError::unavailable("engine control unavailable"))
+    }
+    fn delete_profile(&self, _name: &str) -> Result<ProfilesSnapshot, BackendError> {
+        Err(BackendError::unavailable("engine control unavailable"))
+    }
+    fn set_profile_triggers(
+        &self,
+        _name: &str,
+        _json: &str,
+    ) -> Result<ProfilesSnapshot, BackendError> {
+        Err(BackendError::unavailable("engine control unavailable"))
+    }
+    fn set_profile_pc_limit(
+        &self,
+        _name: &str,
+        _limit: Option<WholePcLimit>,
+    ) -> Result<ProfilesSnapshot, BackendError> {
+        Err(BackendError::unavailable("engine control unavailable"))
+    }
+    fn active_profile(&self) -> String {
+        ProfilesState::DEFAULT_PROFILE_NAME.to_string()
+    }
+
+    // ---- Stats / whole-PC limit suggestion ----
+    fn pc_limit_suggestion(&self) -> Result<PcLimitSuggestion, BackendError> {
+        Err(BackendError::unavailable("stats unavailable"))
+    }
+
+    // ---- VirusTotal key settings ----
+    /// Whether [`set_virus_total_key`](Self::set_virus_total_key) /
+    /// [`clear_virus_total_key`](Self::clear_virus_total_key) are backed by settings.
+    fn has_virus_total_key_settings(&self) -> bool {
+        false
+    }
+    fn set_virus_total_key(&self, _key: Option<&str>) -> Result<String, BackendError> {
+        Err(BackendError::unavailable("VirusTotal key settings unavailable"))
+    }
+    fn clear_virus_total_key(&self) -> Result<String, BackendError> {
+        Err(BackendError::unavailable("VirusTotal key settings unavailable"))
+    }
+
     // ---- API key settings ----
     /// Whether [`set_api_key`](Self::set_api_key) / [`clear_api_key`](Self::clear_api_key) are
     /// backed by settings. Checked before payload parsing, as the original does.
@@ -414,14 +487,65 @@ pub trait ServiceBackend: Send + Sync {
                     Err(BackendError::not_found(CONNECTION_NOT_OPEN))
                 }
             }
-            "AUTO_PAUSE" | "METERED_NETWORKS" | "PROFILES" | "SET_AUTO_PAUSE"
-            | "SET_METERED_NETWORKS" | "ADD_PROFILE" | "USE_PROFILE" | "DELETE_PROFILE"
-            | "SET_PROFILE_TRIGGERS" | "SET_PROFILE_PC_LIMIT" => {
-                Err(BackendError::unavailable("engine control unavailable"))
+            "AUTO_PAUSE" => to_json(&self.auto_pause_config()),
+            "SET_AUTO_PAUSE" => {
+                let current = self.auto_pause_config();
+                let config = AutoPauseConfig::apply_json(payload, &current)
+                    .map_err(BackendError::invalid)?;
+                to_json(&self.set_auto_pause_config(config)?)
             }
-            "PC_LIMIT_SUGGESTION" => Err(BackendError::unavailable("stats unavailable")),
-            "SET_VIRUSTOTAL_KEY" | "CLEAR_VIRUSTOTAL_KEY" => {
-                Err(BackendError::unavailable("VirusTotal key settings unavailable"))
+            "METERED_NETWORKS" => to_json(&self.metered_networks()),
+            "SET_METERED_NETWORKS" => {
+                let networks = MeteredNetworks::parse(payload).map_err(BackendError::invalid)?;
+                to_json(&self.set_metered_networks(networks)?)
+            }
+            "PROFILES" => to_json(&self.profiles()),
+            "ADD_PROFILE" => {
+                let name = profile_mutation_name(payload)?;
+                to_json(&self.create_profile(&name)?)
+            }
+            "USE_PROFILE" => {
+                if payload.trim_start().starts_with('{') {
+                    let request = parse_profile_name_request(payload)?;
+                    if request.automatic == Some(true) && request.name.is_none() {
+                        return to_json(&self.use_automatic_profile()?);
+                    }
+                }
+                let name = profile_mutation_name(payload)?;
+                to_json(&self.switch_profile(&name)?)
+            }
+            "DELETE_PROFILE" => {
+                let name = profile_mutation_name(payload)?;
+                to_json(&self.delete_profile(&name)?)
+            }
+            "SET_PROFILE_TRIGGERS" => {
+                let name = profile_mutation_name(payload)?;
+                to_json(&self.set_profile_triggers(&name, payload)?)
+            }
+            "SET_PROFILE_PC_LIMIT" => {
+                let name = profile_mutation_name(payload)?;
+                let limit = parse_profile_pc_limit_payload(payload)?;
+                to_json(&self.set_profile_pc_limit(&name, limit)?)
+            }
+            "PC_LIMIT_SUGGESTION" => to_json(&self.pc_limit_suggestion()?),
+            "SET_VIRUSTOTAL_KEY" => {
+                if !self.has_virus_total_key_settings() {
+                    return Err(BackendError::unavailable(
+                        "VirusTotal key settings unavailable",
+                    ));
+                }
+                let key = parse_api_key_request(payload).map_err(BackendError::invalid)?;
+                let message = self.set_virus_total_key(key.as_deref())?;
+                to_json(&serde_json::json!({ "ok": true, "message": message }))
+            }
+            "CLEAR_VIRUSTOTAL_KEY" => {
+                if !self.has_virus_total_key_settings() {
+                    return Err(BackendError::unavailable(
+                        "VirusTotal key settings unavailable",
+                    ));
+                }
+                let message = self.clear_virus_total_key()?;
+                to_json(&serde_json::json!({ "ok": true, "message": message }))
             }
             "ADD_RULE" => {
                 let rule = parse_rule_payload(payload, "invalid rule")?;
@@ -583,6 +707,176 @@ fn daily_stats_payload(payload: &str) -> (Option<String>, i32) {
     (pipe_process_arg(payload), 30)
 }
 
+/// The fields of a profile name request (`{"name": "...", "automatic": ...}`), case-insensitive.
+#[derive(Debug, Default)]
+pub(crate) struct ProfileNameRequest {
+    pub(crate) name: Option<String>,
+    pub(crate) automatic: Option<bool>,
+}
+
+pub(crate) fn parse_profile_name_request(payload: &str) -> Result<ProfileNameRequest, BackendError> {
+    let value: serde_json::Value = serde_json::from_str(payload).map_err(|e| {
+        BackendError::invalid(format!(
+            "invalid JSON: {}",
+            enrich_json_message(&e.to_string())
+        ))
+    })?;
+    let map = match value {
+        serde_json::Value::Null => return Ok(ProfileNameRequest::default()),
+        serde_json::Value::Object(map) => map,
+        _ => {
+            return Err(BackendError::invalid(
+                "invalid JSON: expected a JSON object",
+            ))
+        }
+    };
+    let mut request = ProfileNameRequest::default();
+    for (key, value) in map {
+        if key.eq_ignore_ascii_case("name") {
+            match value {
+                serde_json::Value::Null => {}
+                serde_json::Value::String(name) => request.name = Some(name),
+                _ => return Err(BackendError::invalid("invalid JSON: name must be a string")),
+            }
+        } else if key.eq_ignore_ascii_case("automatic") {
+            match value {
+                serde_json::Value::Null => {}
+                serde_json::Value::Bool(flag) => request.automatic = Some(flag),
+                _ => {
+                    return Err(BackendError::invalid(
+                        "invalid JSON: automatic must be true or false",
+                    ))
+                }
+            }
+        }
+    }
+    Ok(request)
+}
+
+fn profile_mutation_name(payload: &str) -> Result<String, BackendError> {
+    let trimmed = payload.trim();
+    let name = if trimmed.starts_with('{') {
+        parse_profile_name_request(trimmed)?.name
+    } else {
+        Some(trimmed.to_string())
+    };
+    match name {
+        Some(name) if !name.trim().is_empty() => Ok(name),
+        _ => Err(BackendError::invalid("profile name is required")),
+    }
+}
+
+/// The limit in `{"name":"Gaming","limit":{...}}`, or None when it's sent as null to take the
+/// profile's own away.
+fn parse_profile_pc_limit_payload(payload: &str) -> Result<Option<WholePcLimit>, BackendError> {
+    const MISSING: &str = "send the profile's limit, or null for none of its own: {\"name\":\"Gaming\",\"limit\":{\"downloadBytesPerSecond\":1048576}}";
+    let trimmed = payload.trim_start();
+    if !trimmed.starts_with('{') {
+        return Err(BackendError::invalid(MISSING));
+    }
+    let value: serde_json::Value = serde_json::from_str(payload).map_err(|e| {
+        BackendError::invalid(format!(
+            "invalid JSON: {}",
+            enrich_json_message(&e.to_string())
+        ))
+    })?;
+    let Some(map) = value.as_object() else {
+        return Err(BackendError::invalid(MISSING));
+    };
+    let Some(limit) = map
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("limit"))
+        .map(|(_, value)| value)
+    else {
+        return Err(BackendError::invalid(MISSING));
+    };
+    if limit.is_null() {
+        return Ok(None);
+    }
+    WholePcLimit::parse(&limit.to_string())
+        .map(Some)
+        .map_err(BackendError::invalid)
+}
+
+pub(crate) fn build_profiles_snapshot(
+    state: &ProfilesState,
+    active: &str,
+    choice: ProfileChoice,
+    rules: &[BandwidthRule],
+) -> ProfilesSnapshot {
+    let mut counts: Vec<(String, i32)> = Vec::new();
+    for rule in rules {
+        let Some(profile) = rule
+            .profile_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        if let Some((_, count)) = counts
+            .iter_mut()
+            .find(|(name, _)| name.eq_ignore_ascii_case(profile))
+        {
+            *count += 1;
+        } else {
+            counts.push((profile.to_string(), 1));
+        }
+    }
+    let summaries = state
+        .profiles
+        .iter()
+        .map(|name| {
+            let rule_count = counts
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, count)| *count)
+                .unwrap_or(0);
+            let triggers = state.triggers_of(name);
+            ProfileSummaryFields {
+                name: name.clone(),
+                is_active: name.eq_ignore_ascii_case(active),
+                is_default: ProfilesState::is_default_name(name),
+                rule_count,
+                programs: triggers.programs,
+                networks: triggers.networks,
+                pc_limit: state.pc_limit_of(name),
+            }
+            .into()
+        })
+        .collect();
+    ProfilesSnapshot {
+        active_profile: active.to_string(),
+        profiles: summaries,
+        automatic: state.is_automatic(),
+        choice: Some(choice),
+    }
+}
+
+struct ProfileSummaryFields {
+    name: String,
+    is_active: bool,
+    is_default: bool,
+    rule_count: i32,
+    programs: Vec<String>,
+    networks: Vec<String>,
+    pc_limit: Option<WholePcLimit>,
+}
+
+impl From<ProfileSummaryFields> for onl_core::models::ProfileSummary {
+    fn from(fields: ProfileSummaryFields) -> Self {
+        Self {
+            name: fields.name,
+            is_active: fields.is_active,
+            is_default: fields.is_default,
+            rule_count: fields.rule_count,
+            programs: fields.programs,
+            networks: fields.networks,
+            pc_limit: fields.pc_limit,
+        }
+    }
+}
+
 fn parse_guid_payload(payload: &str) -> Result<Uuid, BackendError> {
     Uuid::parse_str(payload.trim()).map_err(|_| BackendError::invalid("invalid guid"))
 }
@@ -727,6 +1021,15 @@ pub(crate) fn parse_ask_answer(payload: &str) -> Result<Option<AskAnswer>, Strin
     Ok(Some(answer))
 }
 
+pub(crate) fn find_profile(state: &ProfilesState, name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    state
+        .profiles
+        .iter()
+        .find(|profile| profile.eq_ignore_ascii_case(trimmed))
+        .cloned()
+}
+
 fn validate_rule(rule: &BandwidthRule) -> Result<(), BackendError> {
     let has_name = rule
         .process_name
@@ -774,10 +1077,12 @@ pub struct InMemoryBackend {
     engine_control: AtomicBool,
     save_problems: SaveProblems,
     history: RwLock<HistoryRetention>,
-    profiles: RwLock<serde_json::Value>,
-    auto_pause: RwLock<serde_json::Value>,
-    metered_networks: RwLock<serde_json::Value>,
+    profiles: RwLock<ProfilesState>,
+    profile_choice: RwLock<ProfileChoice>,
+    auto_pause: RwLock<AutoPauseConfig>,
+    metered_networks: RwLock<MeteredNetworks>,
     ask_when_metered: AtomicBool,
+    virus_total_keys: RwLock<Option<Arc<VirusTotalKeySettings>>>,
 }
 
 impl Default for InMemoryBackend {
@@ -813,10 +1118,12 @@ impl InMemoryBackend {
             engine_control: AtomicBool::new(true),
             save_problems: SaveProblems::new(),
             history: RwLock::new(HistoryRetention::DEFAULT),
-            profiles: RwLock::new(crate::storage::setup_backup::default_profiles()),
-            auto_pause: RwLock::new(crate::storage::setup_backup::default_auto_pause()),
-            metered_networks: RwLock::new(crate::storage::setup_backup::default_metered_networks()),
+            profiles: RwLock::new(ProfilesState::default()),
+            profile_choice: RwLock::new(ProfileChoice::new(ProfileChooser::Nothing)),
+            auto_pause: RwLock::new(AutoPauseConfig::default()),
+            metered_networks: RwLock::new(MeteredNetworks::default()),
             ask_when_metered: AtomicBool::new(false),
+            virus_total_keys: RwLock::new(None),
         }
     }
 
@@ -827,6 +1134,11 @@ impl InMemoryBackend {
 
     pub fn with_api_key_settings(self, settings: Arc<ApiKeySettings>) -> Self {
         *self.api_keys.write() = Some(settings);
+        self
+    }
+
+    pub fn with_virus_total_key_settings(self, settings: Arc<VirusTotalKeySettings>) -> Self {
+        *self.virus_total_keys.write() = Some(settings);
         self
     }
 
@@ -894,26 +1206,55 @@ impl InMemoryBackend {
             version: crate::storage::setup_backup::CURRENT_VERSION,
             rules: Some(self.rules()),
             alerts: Some(self.alert_rules()),
-            profiles: Some(self.profiles.read().clone()),
+            profiles: Some(
+                serde_json::to_value(&*self.profiles.read()).unwrap_or(serde_json::Value::Null),
+            ),
             pc_limit: Some(*self.pc_limit.read()),
-            auto_pause: Some(self.auto_pause.read().clone()),
+            auto_pause: Some(
+                serde_json::to_value(&*self.auto_pause.read()).unwrap_or(serde_json::Value::Null),
+            ),
             ask_mode: Some(crate::storage::state_file_store::AskModeFile {
                 enabled: self.ask_status.read().enabled,
                 ask_when_metered: self.ask_when_metered.load(Ordering::SeqCst),
             }),
-            metered_networks: Some(self.metered_networks.read().clone()),
+            metered_networks: Some(
+                serde_json::to_value(&*self.metered_networks.read())
+                    .unwrap_or(serde_json::Value::Null),
+            ),
         }
     }
 
     pub fn set_history_retention_value(&self, retention: HistoryRetention) {
         *self.history.write() = retention;
     }
+    pub fn set_profiles_value(&self, state: ProfilesState) {
+        *self.profiles.write() = state.normalized();
+    }
+    pub fn set_auto_pause_value(&self, config: AutoPauseConfig) {
+        *self.auto_pause.write() = config.normalized();
+    }
+    pub fn set_metered_networks_value(&self, networks: MeteredNetworks) {
+        *self.metered_networks.write() = networks.normalized();
+    }
 }
 
 impl ServiceBackend for InMemoryBackend {
     fn diagnostics(&self) -> DiagnosticInfo {
         let mut diag = self.diagnostics.read().clone();
-        diag.active_rules = self.rules.read().len() as i32;
+        let profiles = self.profiles.read().clone();
+        let active_profile = profiles.active_profile.clone();
+        diag.network = self.metered_networks.read().apply_to(diag.network);
+        let now = chrono::Utc::now();
+        diag.active_rules = self
+            .rules
+            .read()
+            .iter()
+            .filter(|rule| {
+                rule.is_active_for(now, diag.network.as_ref(), &active_profile)
+            })
+            .count() as i32;
+        diag.active_profile = active_profile;
+        diag.profile_choice = Some(self.profile_choice.read().clone());
         diag.changes_refused = self.changes_refused.read().clone();
         if diag.problem.is_none() {
             diag.problem = self.save_problems.newest();
@@ -921,6 +1262,9 @@ impl ServiceBackend for InMemoryBackend {
         let kept = *self.history.read();
         diag.stats_retention_days = kept.daily_days;
         diag.stats_hourly_retention_days = kept.hourly_days;
+        if let Some(settings) = self.virus_total_keys.read().clone() {
+            settings.options().describe(&mut diag);
+        }
         diag
     }
 
@@ -1287,6 +1631,215 @@ impl ServiceBackend for InMemoryBackend {
         Ok(diag.clone())
     }
 
+    fn auto_pause_config(&self) -> AutoPauseConfig {
+        self.auto_pause.read().clone()
+    }
+
+    fn set_auto_pause_config(
+        &self,
+        config: AutoPauseConfig,
+    ) -> Result<AutoPauseConfig, BackendError> {
+        let normalized = config.normalized();
+        *self.auto_pause.write() = normalized.clone();
+        Ok(normalized)
+    }
+
+    fn metered_networks(&self) -> MeteredNetworks {
+        self.metered_networks.read().clone()
+    }
+
+    fn set_metered_networks(
+        &self,
+        networks: MeteredNetworks,
+    ) -> Result<MeteredNetworks, BackendError> {
+        let normalized = networks.normalized();
+        *self.metered_networks.write() = normalized.clone();
+        Ok(normalized)
+    }
+
+    fn profiles(&self) -> ProfilesSnapshot {
+        let state = self.profiles.read().clone();
+        let active = state.active_profile.clone();
+        build_profiles_snapshot(
+            &state,
+            &active,
+            self.profile_choice.read().clone(),
+            &self.rules.read(),
+        )
+    }
+
+    fn create_profile(&self, raw_name: &str) -> Result<ProfilesSnapshot, BackendError> {
+        let name = ProfilesState::try_normalize_name(raw_name).map_err(BackendError::invalid)?;
+        {
+            let mut state = self.profiles.write();
+            if state
+                .profiles
+                .iter()
+                .any(|profile| profile.eq_ignore_ascii_case(&name))
+            {
+                return Err(BackendError::invalid(format!(
+                    "Profile \"{name}\" already exists."
+                )));
+            }
+            if state.profiles.len() >= ProfilesState::MAX_PROFILES {
+                return Err(BackendError::invalid(format!(
+                    "Cannot create more than {} profiles.",
+                    ProfilesState::MAX_PROFILES
+                )));
+            }
+            state.profiles.push(name);
+        }
+        Ok(self.profiles())
+    }
+
+    fn switch_profile(&self, raw_name: &str) -> Result<ProfilesSnapshot, BackendError> {
+        let name = ProfilesState::try_normalize_name(raw_name).map_err(BackendError::invalid)?;
+        {
+            let mut state = self.profiles.write();
+            let Some(found) = find_profile(&state, &name) else {
+                return Err(BackendError::not_found(format!(
+                    "Profile \"{name}\" does not exist."
+                )));
+            };
+            state.active_profile = found;
+            state.automatic = Some(false);
+        }
+        *self.profile_choice.write() = ProfileChoice::new(ProfileChooser::Hand);
+        Ok(self.profiles())
+    }
+
+    fn use_automatic_profile(&self) -> Result<ProfilesSnapshot, BackendError> {
+        {
+            let mut state = self.profiles.write();
+            state.automatic = Some(true);
+        }
+        *self.profile_choice.write() = ProfileChoice::new(ProfileChooser::Nothing);
+        Ok(self.profiles())
+    }
+
+    fn delete_profile(&self, raw_name: &str) -> Result<ProfilesSnapshot, BackendError> {
+        let name = ProfilesState::try_normalize_name(raw_name).map_err(BackendError::invalid)?;
+        if ProfilesState::is_default_name(&name) {
+            return Err(BackendError::invalid(format!(
+                "The {} profile cannot be deleted.",
+                ProfilesState::DEFAULT_PROFILE_NAME
+            )));
+        }
+        {
+            let mut state = self.profiles.write();
+            let Some(removed) = find_profile(&state, &name) else {
+                return Err(BackendError::not_found(format!(
+                    "Profile \"{name}\" does not exist."
+                )));
+            };
+            state.profiles.retain(|profile| profile != &removed);
+            state.triggers.remove(&removed);
+            state.pc_limits.remove(&removed);
+            if state.active_profile.eq_ignore_ascii_case(&removed) {
+                state.active_profile = ProfilesState::DEFAULT_PROFILE_NAME.to_string();
+                state.automatic = Some(true);
+            }
+        }
+        Ok(self.profiles())
+    }
+
+    fn set_profile_triggers(
+        &self,
+        raw_name: &str,
+        json: &str,
+    ) -> Result<ProfilesSnapshot, BackendError> {
+        let name = ProfilesState::try_normalize_name(raw_name).map_err(BackendError::invalid)?;
+        {
+            let mut state = self.profiles.write();
+            let Some(found) = find_profile(&state, &name) else {
+                return Err(BackendError::not_found(format!(
+                    "Profile \"{name}\" does not exist."
+                )));
+            };
+            let current = state.triggers_of(&found);
+            let triggers = ProfileTriggers::apply(json, &current).map_err(BackendError::invalid)?;
+            state.triggers.insert(found, triggers);
+        }
+        Ok(self.profiles())
+    }
+
+    fn set_profile_pc_limit(
+        &self,
+        raw_name: &str,
+        limit: Option<WholePcLimit>,
+    ) -> Result<ProfilesSnapshot, BackendError> {
+        let name = ProfilesState::try_normalize_name(raw_name).map_err(BackendError::invalid)?;
+        if let Some(problem) = limit.and_then(|limit| limit.problem()) {
+            return Err(BackendError::invalid(problem));
+        }
+        {
+            let mut state = self.profiles.write();
+            let Some(found) = find_profile(&state, &name) else {
+                return Err(BackendError::not_found(format!(
+                    "Profile \"{name}\" does not exist."
+                )));
+            };
+            match limit {
+                None => {
+                    state.pc_limits.remove(&found);
+                }
+                Some(limit) => {
+                    state.pc_limits.insert(found, limit);
+                }
+            }
+        }
+        Ok(self.profiles())
+    }
+
+    fn active_profile(&self) -> String {
+        self.profiles.read().active_profile.clone()
+    }
+
+    fn pc_limit_suggestion(&self) -> Result<PcLimitSuggestion, BackendError> {
+        let stats = self
+            .stats
+            .read()
+            .clone()
+            .ok_or_else(|| BackendError::unavailable("stats unavailable"))?;
+        stats
+            .suggest_pc_limit()
+            .map_err(|e| BackendError::internal(e.to_string()))
+    }
+
+    fn has_virus_total_key_settings(&self) -> bool {
+        self.virus_total_keys.read().is_some()
+    }
+
+    fn set_virus_total_key(&self, key: Option<&str>) -> Result<String, BackendError> {
+        let settings = self
+            .virus_total_keys
+            .read()
+            .clone()
+            .ok_or_else(|| BackendError::unavailable("VirusTotal key settings unavailable"))?;
+        match settings.set(key) {
+            Ok(message) => Ok(message),
+            Err(VirusTotalKeyError::Invalid(message)) => Err(BackendError::invalid(message)),
+            Err(VirusTotalKeyError::Storage(message)) => Err(BackendError::unavailable(format!(
+                "couldn't save the key: {message}"
+            ))),
+        }
+    }
+
+    fn clear_virus_total_key(&self) -> Result<String, BackendError> {
+        let settings = self
+            .virus_total_keys
+            .read()
+            .clone()
+            .ok_or_else(|| BackendError::unavailable("VirusTotal key settings unavailable"))?;
+        match settings.clear() {
+            Ok(message) => Ok(message),
+            Err(VirusTotalKeyError::Invalid(message)) => Err(BackendError::invalid(message)),
+            Err(VirusTotalKeyError::Storage(message)) => Err(BackendError::unavailable(format!(
+                "couldn't remove the key: {message}"
+            ))),
+        }
+    }
+
     fn has_api_key_settings(&self) -> bool {
         self.api_keys.read().is_some()
     }
@@ -1403,20 +1956,32 @@ impl ServiceBackend for InMemoryBackend {
             *self.alert_rules.write() = alerts;
         }
         if let Some(profiles) = backup.profiles {
-            *self.profiles.write() = profiles;
+            let parsed =
+                ProfilesState::try_parse_json(&profiles.to_string()).map_err(BackendError::invalid)?;
+            let automatic = parsed.is_automatic();
+            *self.profiles.write() = parsed;
+            *self.profile_choice.write() = ProfileChoice::new(if automatic {
+                ProfileChooser::Nothing
+            } else {
+                ProfileChooser::Hand
+            });
         }
         if let Some(limit) = backup.pc_limit {
             self.set_pc_limit(limit)?;
         }
         if let Some(auto_pause) = backup.auto_pause {
-            *self.auto_pause.write() = auto_pause;
+            let parsed = AutoPauseConfig::parse_json(&auto_pause.to_string())
+                .map_err(BackendError::invalid)?;
+            *self.auto_pause.write() = parsed;
         }
         if let Some(ask) = backup.ask_mode {
             self.ask_status.write().enabled = ask.enabled;
             self.ask_when_metered.store(ask.ask_when_metered, Ordering::SeqCst);
         }
         if let Some(metered) = backup.metered_networks {
-            *self.metered_networks.write() = metered;
+            let parsed = MeteredNetworks::parse(&metered.to_string())
+                .map_err(BackendError::invalid)?;
+            *self.metered_networks.write() = parsed;
         }
         Ok(result)
     }

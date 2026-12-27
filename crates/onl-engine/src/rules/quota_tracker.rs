@@ -407,6 +407,7 @@ impl QuotaTracker {
     fn update_locked(&self, inner: &mut QuotaTrackerInner, notices: &mut Vec<(NoticeKind, String, QuotaState)>) {
         let (all_rules, quota_stops) = self.rule_engine.get_all_rules_with_quota_stops();
         let network = self.rule_engine.network();
+        let active_profile = self.rule_engine.active_profile();
         let rules: Vec<BandwidthRule> = all_rules.iter().filter(|r| counts(r)).cloned().collect();
         let processes = self.traffic_monitor.get_usage_totals();
         let now = (self.local_now)();
@@ -499,7 +500,8 @@ impl QuotaTracker {
                 }
             }
             state.total_at_last_update = Some(total_bytes);
-            state.applied_at_last_update = rule.is_active_at(now_utc, network.as_ref());
+            state.applied_at_last_update =
+                rule.is_active_for(now_utc, network.as_ref(), &active_profile);
             state.used_bytes = total_bytes - state.baseline_bytes;
             // A quota moved to another period keeps its use, now as the new period's. A monthly
             // cap moved to a new reset day leaves out what was used before the new period began.
@@ -1332,8 +1334,8 @@ mod tests {
         let clock = Arc::new(Mutex::new(local(2025, 1, 6, 10)));
         let (tracker, _clock) = make_tracker(engine.clone(), traffic.clone(), now, clock);
 
-        let metered = onl_core::models::NetworkState { metered: true, network_names: vec![] };
-        let unmetered = onl_core::models::NetworkState { metered: false, network_names: vec![] };
+        let metered = onl_core::models::NetworkState { metered_by_user: None, metered: true, network_names: vec![] };
+        let unmetered = onl_core::models::NetworkState { metered_by_user: None, metered: false, network_names: vec![] };
 
         // On the network: traffic counts.
         engine.set_network(Some(metered.clone()));

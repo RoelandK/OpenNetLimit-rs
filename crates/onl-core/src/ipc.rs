@@ -166,18 +166,30 @@ pub struct DiagnosticInfo {
     pub engine_error: Option<String>,
     pub paused: bool,
     pub stay_paused: bool,
+    /// Name of the watchlisted process that triggered an automatic pause, or None.
+    pub auto_paused_by_process: Option<String>,
     pub driver_loaded_reason: Option<String>,
     pub changes_refused: Option<String>,
     /// The newest thing that went wrong beside the engine, such as a change that couldn't be saved.
     pub problem: Option<ServiceProblem>,
     pub active_flows: i32,
     pub active_rules: i32,
+    /// Name of the active rule profile (e.g. "Default", "Gaming", "Work").
+    pub active_profile: String,
+    /// What chose the active profile. None from a service too old to say.
+    pub profile_choice: Option<crate::models::ProfileChoice>,
     pub network: Option<crate::models::NetworkState>,
     pub packets_delayed: i64,
     pub packets_dropped: i64,
     pub packets_sent: i64,
     pub packets_blocked: i64,
     pub started_at: chrono::DateTime<chrono::Utc>,
+    /// Whether VirusTotal lookups have a key and are turned on.
+    pub virus_total_configured: bool,
+    /// Whether the VirusTotal key in use was saved with `onl virustotal-key set`.
+    pub virus_total_key_saved: bool,
+    /// Whether the service's environment holds a VirusTotal key, in use or not.
+    pub virus_total_key_in_environment: bool,
     /// Days the history keeps an app's daily totals, or 0 when they're kept for good.
     pub stats_retention_days: i32,
     /// Days the history keeps an app's traffic hour by hour.
@@ -192,17 +204,23 @@ impl Default for DiagnosticInfo {
             engine_error: None,
             paused: false,
             stay_paused: false,
+            auto_paused_by_process: None,
             driver_loaded_reason: None,
             changes_refused: None,
             problem: None,
             active_flows: 0,
             active_rules: 0,
+            active_profile: crate::models::ProfilesState::DEFAULT_PROFILE_NAME.to_string(),
+            profile_choice: None,
             network: None,
             packets_delayed: 0,
             packets_dropped: 0,
             packets_sent: 0,
             packets_blocked: 0,
             started_at: chrono::DateTime::default(),
+            virus_total_configured: false,
+            virus_total_key_saved: false,
+            virus_total_key_in_environment: false,
             stats_retention_days: crate::models::HistoryRetention::DEFAULT.daily_days,
             stats_hourly_retention_days: crate::models::HistoryRetention::DEFAULT.hourly_days,
         }

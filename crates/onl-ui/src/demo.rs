@@ -214,7 +214,7 @@ impl DemoService {
             pending,
             paused: false,
             stay_paused: false,
-            network: NetworkState { metered: false, network_names: vec!["Home WiFi".into()] },
+            network: NetworkState { metered_by_user: None, metered: false, network_names: vec!["Home WiFi".into()] },
             started_at: now - Duration::hours(2),
             tick: 0,
             processes,
@@ -356,6 +356,7 @@ impl DemoService {
             problem: None,
             stats_retention_days: 90,
             stats_hourly_retention_days: 90,
+            ..DiagnosticInfo::new()
         }
     }
 

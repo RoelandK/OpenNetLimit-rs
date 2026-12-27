@@ -76,6 +76,10 @@ struct MonitorInner {
     held: HashMap<u32, HeldEntry>,
     next_serial: u64,
     disposed: bool,
+    internet_received: i64,
+    internet_sent: i64,
+    usage_taken_tick_ms: i64,
+    internet_at_usage: (i64, i64),
 }
 
 pub struct TrafficMonitorOptions {
@@ -153,6 +157,10 @@ impl TrafficMonitor {
                 held: HashMap::new(),
                 next_serial: 0,
                 disposed: false,
+                internet_received: 0,
+                internet_sent: 0,
+                usage_taken_tick_ms: 0,
+                internet_at_usage: (0, 0),
             }),
             rate_limiter: options.rate_limiter,
             rule_engine: options.rule_engine,
@@ -172,6 +180,10 @@ impl TrafficMonitor {
             adapter_of: options.adapter_of,
             families: options.families,
         });
+        {
+            let now_tick = (monitor.tick_ms)();
+            monitor.inner.lock().usage_taken_tick_ms = now_tick;
+        }
         if sample_on_timer {
             monitor.clone().start_timer();
         }
@@ -259,6 +271,13 @@ impl TrafficMonitor {
         let mut hold_install: Option<(u64, Moment)> = None;
         {
             let mut inner = self.inner.lock();
+            if byte_count > 0 {
+                if is_upload {
+                    inner.internet_sent = inner.internet_sent.saturating_add(byte_count as i64);
+                } else {
+                    inner.internet_received = inner.internet_received.saturating_add(byte_count as i64);
+                }
+            }
             let counter = inner.counters.entry(process_id).or_insert((0, 0));
             if is_upload {
                 counter.1 += byte_count as i64;
@@ -341,6 +360,11 @@ impl TrafficMonitor {
     pub fn sample_rates(&self) {
         let rules = self.rule_engine.as_ref().map(|e| e.get_all_rules());
         let network = self.rule_engine.as_ref().and_then(|e| e.network());
+        let active_profile = self
+            .rule_engine
+            .as_ref()
+            .map(|e| e.active_profile())
+            .unwrap_or_else(|| "Default".to_string());
         let mut retired: Vec<(u32, Option<HeldState>)> = Vec::new();
         let mut overruns: Vec<(LimitOverrun, u32)> = Vec::new();
         {
@@ -388,9 +412,19 @@ impl TrafficMonitor {
                     entry.info.traffic_priority = limiter.priority_of(pid);
                 }
                 let blocked = self.rate_limiter.as_ref().is_some_and(|l| l.is_blocked(pid))
-                    || Self::blocked_by_rule(rules.as_deref(), &entry.info, network.as_ref());
+                    || Self::blocked_by_rule_for(
+                        rules.as_deref(),
+                        &entry.info,
+                        network.as_ref(),
+                        &active_profile,
+                    );
                 entry.info.is_blocked = !entry.info.is_protected && blocked;
-                let wide = Self::process_wide_rule(rules.as_deref(), network.as_ref(), &entry.info);
+                let wide = Self::process_wide_rule(
+                    rules.as_deref(),
+                    network.as_ref(),
+                    &entry.info,
+                    &active_profile,
+                );
                 entry.info.skips_pc_limit = wide.as_ref().is_some_and(|r| r.skip_pc_limit);
                 entry.info.has_own_limit = wide.as_ref().is_some_and(|r| {
                     r.limit_each_process
@@ -399,7 +433,12 @@ impl TrafficMonitor {
                             entry.info.process_path.as_deref(),
                         )
                 });
-                if let Some(limit) = Self::limit_on(rules.as_deref(), network.as_ref(), &entry.info) {
+                if let Some(limit) = Self::limit_on(
+                    rules.as_deref(),
+                    network.as_ref(),
+                    &entry.info,
+                    &active_profile,
+                ) {
                     watched.push(limit);
                 }
             }
@@ -435,11 +474,12 @@ impl TrafficMonitor {
         rules: Option<&'a [BandwidthRule]>,
         network: Option<&NetworkState>,
         info: &ProcessTrafficInfo,
+        active_profile: &str,
     ) -> Option<&'a BandwidthRule> {
         let now = Utc::now();
         rules?.iter().find(|rule| {
             !rule.has_connection_filters()
-                && rule.is_active_at(now, network)
+                && rule.is_active_for(now, network, active_profile)
                 && rule.covers(
                     &info.process_name,
                     info.process_path.as_deref(),
@@ -455,6 +495,7 @@ impl TrafficMonitor {
         rules: Option<&[BandwidthRule]>,
         network: Option<&NetworkState>,
         info: &ProcessTrafficInfo,
+        active_profile: &str,
     ) -> Option<Limited> {
         if info.is_protected || info.is_blocked {
             return None;
@@ -462,7 +503,7 @@ impl TrafficMonitor {
         let now = Utc::now();
         let mut rule: Option<&BandwidthRule> = None;
         for candidate in rules.unwrap_or(&[]) {
-            if !candidate.is_active_at(now, network)
+            if !candidate.is_active_for(now, network, active_profile)
                 || !candidate.covers(
                     &info.process_name,
                     info.process_path.as_deref(),
@@ -546,11 +587,20 @@ impl TrafficMonitor {
 
     /// Whether the packets of every connection of the app fall under a Block rule.
     pub fn blocked_by_rule(rules: Option<&[BandwidthRule]>, info: &ProcessTrafficInfo, network: Option<&onl_core::models::NetworkState>) -> bool {
+        Self::blocked_by_rule_for(rules, info, network, "Default")
+    }
+
+    fn blocked_by_rule_for(
+        rules: Option<&[BandwidthRule]>,
+        info: &ProcessTrafficInfo,
+        network: Option<&onl_core::models::NetworkState>,
+        active_profile: &str,
+    ) -> bool {
         let Some(rules) = rules else { return false };
         let now = Utc::now();
         for rule in rules {
             if rule.has_connection_filters()
-                || !rule.is_active_at(now, network)
+                || !rule.is_active_for(now, network, active_profile)
                 || !rule.covers(
                     &info.process_name,
                     info.process_path.as_deref(),
@@ -689,11 +739,37 @@ impl TrafficMonitor {
             });
         }
         inner.usage_marks.retain(|serial, _| seen.contains(serial));
+        let now_tick = (self.tick_ms)();
+        let ms = now_tick - inner.usage_taken_tick_ms;
+        inner.usage_taken_tick_ms = now_tick;
+        let total = (inner.internet_received, inner.internet_sent);
+        let received = total.0 - inner.internet_at_usage.0;
+        let sent = total.1 - inner.internet_at_usage.1;
+        inner.internet_at_usage = total;
+        let (line_down, line_up) = if ms < 5000 {
+            (0, 0)
+        } else {
+            let limit = self.rate_limiter.as_ref().and_then(|l| l.pc_limit());
+            (
+                if limit.is_some_and(|l| l.download_bytes_per_second > 0) {
+                    0
+                } else {
+                    received.saturating_mul(1000) / ms
+                },
+                if limit.is_some_and(|l| l.upload_bytes_per_second > 0) {
+                    0
+                } else {
+                    sent.saturating_mul(1000) / ms
+                },
+            )
+        };
         TrafficUsageDelta {
             timestamp: (self.utc_now)(),
             processes,
             total_bytes_received: total_down,
             total_bytes_sent: total_up,
+            line_download_bytes_per_second: line_down,
+            line_upload_bytes_per_second: line_up,
         }
     }
 

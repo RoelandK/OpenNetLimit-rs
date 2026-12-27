@@ -4,7 +4,8 @@ use super::{
     RestApiOptions, RestApiRequest, RestApiResponse,
 };
 use crate::backend::{
-    error_response, parse_ask_answer, parse_ask_mode_request, ServiceBackend,
+    error_response, parse_ask_answer, parse_ask_mode_request, parse_profile_name_request,
+    ServiceBackend,
 };
 use crate::storage::TrafficStatEntry;
 use crate::util::{
@@ -12,8 +13,8 @@ use crate::util::{
 };
 use onl_core::ipc::{CONNECTION_NOT_OPEN, RULE_NOT_FOUND};
 use onl_core::models::{
-    BandwidthAlertRule, BandwidthRule, HistoryRetentionChange, OpenConnection, WholePcLimit,
-    WholePcLimitChange,
+    AutoPauseConfig, BandwidthAlertRule, BandwidthRule, HistoryRetentionChange, MeteredNetworks,
+    OpenConnection, WholePcLimit, WholePcLimitChange,
 };
 use onl_core::normalize_process_name;
 use std::collections::HashMap;
@@ -230,6 +231,21 @@ impl RestApiRouter {
                 return RestApiResponse::json(200, &self.backend.ask_status());
             }
             ("PUT", "/api/v1/ask") => return self.set_ask_mode(&request.body),
+            ("GET", "/api/v1/auto-pause") => {
+                return RestApiResponse::json(200, &self.backend.auto_pause_config());
+            }
+            ("PUT", "/api/v1/auto-pause") => return self.set_auto_pause(&request.body),
+            ("GET", "/api/v1/metered-networks") => {
+                return RestApiResponse::json(200, &self.backend.metered_networks());
+            }
+            ("PUT", "/api/v1/metered-networks") => {
+                return self.set_metered_networks(&request.body);
+            }
+            ("GET", "/api/v1/profiles") => {
+                return RestApiResponse::json(200, &self.backend.profiles());
+            }
+            ("POST", "/api/v1/profiles") => return self.create_profile(&request.body),
+            ("PUT", "/api/v1/profiles/active") => return self.switch_profile(&request.body),
             ("POST", "/api/v1/ask/answer") => return self.answer_ask(&request.body),
             ("GET", "/api/v1/verification") => return self.verify_process(&query),
             ("GET", "/api/v1/verification/cache") => {
@@ -265,6 +281,12 @@ impl RestApiRouter {
             ("GET", "/api/v1/pc-limit") => {
                 return RestApiResponse::json(200, &self.backend.pc_limit());
             }
+            ("GET", "/api/v1/pc-limit/suggestion") => {
+                return match self.backend.pc_limit_suggestion() {
+                    Ok(suggestion) => RestApiResponse::json(200, &suggestion),
+                    Err(e) => error_response(e),
+                };
+            }
             ("PUT", "/api/v1/pc-limit") => return self.set_pc_limit(&request.body),
             ("PATCH", "/api/v1/pc-limit") => return self.patch_pc_limit(&request.body),
             ("DELETE", "/api/v1/pc-limit") => {
@@ -286,10 +308,114 @@ impl RestApiRouter {
         if path.starts_with("/api/v1/groups/") && method == "GET" {
             return self.handle_group_by_name(&path);
         }
+        if path.starts_with("/api/v1/profiles/") {
+            return self.handle_profile_path(&method, &path, &request.body);
+        }
         if path.starts_with("/api/v1/alerts/rules/") {
             return self.handle_alert_rule_by_id(&method, &path, &request.body);
         }
         self.handle_rule_by_id(&method, &path, &request.body)
+    }
+
+    fn set_auto_pause(&self, body: &str) -> RestApiResponse {
+        let current = self.backend.auto_pause_config();
+        let config = match AutoPauseConfig::apply_json(body, &current) {
+            Ok(config) => config,
+            Err(message) => return RestApiResponse::error(400, message),
+        };
+        match self.backend.set_auto_pause_config(config) {
+            Ok(saved) => RestApiResponse::json(200, &saved),
+            Err(e) => error_response(e),
+        }
+    }
+
+    fn set_metered_networks(&self, body: &str) -> RestApiResponse {
+        let networks = match MeteredNetworks::parse(body) {
+            Ok(networks) => networks,
+            Err(message) => return RestApiResponse::error(400, message),
+        };
+        match self.backend.set_metered_networks(networks) {
+            Ok(saved) => RestApiResponse::json(200, &saved),
+            Err(e) => error_response(e),
+        }
+    }
+
+    fn create_profile(&self, body: &str) -> RestApiResponse {
+        let parsed = match parse_profile_name_request(body) {
+            Ok(parsed) => parsed,
+            Err(e) => return error_response(e),
+        };
+        let Some(name) = parsed.name.filter(|name| !name.trim().is_empty()) else {
+            return RestApiResponse::error(400, "profile name is required: {\"name\": \"Gaming\"}");
+        };
+        match self.backend.create_profile(&name) {
+            Ok(snapshot) => RestApiResponse::json(201, &snapshot),
+            Err(e) => error_response(e),
+        }
+    }
+
+    fn switch_profile(&self, body: &str) -> RestApiResponse {
+        let parsed = match parse_profile_name_request(body) {
+            Ok(parsed) => parsed,
+            Err(e) => return error_response(e),
+        };
+        match parsed.name.filter(|name| !name.trim().is_empty()) {
+            Some(name) => match self.backend.switch_profile(&name) {
+                Ok(snapshot) => RestApiResponse::json(200, &snapshot),
+                Err(e) => error_response(e),
+            },
+            None if parsed.automatic == Some(true) => {
+                match self.backend.use_automatic_profile() {
+                    Ok(snapshot) => RestApiResponse::json(200, &snapshot),
+                    Err(e) => error_response(e),
+                }
+            }
+            None => RestApiResponse::error(
+                400,
+                "send a profile's name or automatic: {\"name\": \"Gaming\"} or {\"automatic\": true}",
+            ),
+        }
+    }
+
+    fn handle_profile_path(&self, method: &str, path: &str, body: &str) -> RestApiResponse {
+        const PREFIX: &str = "/api/v1/profiles/";
+        let rest = &path[PREFIX.len()..];
+        let lower = rest.to_ascii_lowercase();
+        if matches!(method, "PUT" | "DELETE") && lower.ends_with("/pc-limit") {
+            let raw_name = &rest[..rest.len() - "/pc-limit".len()];
+            let name = percent_decode(raw_name);
+            let limit = if method == "PUT" {
+                match WholePcLimit::parse(body) {
+                    Ok(limit) => Some(limit),
+                    Err(problem) => return RestApiResponse::error(400, problem),
+                }
+            } else {
+                None
+            };
+            return match self.backend.set_profile_pc_limit(&name, limit) {
+                Ok(snapshot) => RestApiResponse::json(200, &snapshot),
+                Err(e) => error_response(e),
+            };
+        }
+        if method == "DELETE" {
+            let name = percent_decode(rest);
+            if name.trim().is_empty() {
+                return RestApiResponse::error(400, "profile name is required");
+            }
+            return match self.backend.delete_profile(&name) {
+                Ok(snapshot) => RestApiResponse::json(200, &snapshot),
+                Err(e) => error_response(e),
+            };
+        }
+        if method == "PUT" && lower.ends_with("/triggers") {
+            let raw_name = &rest[..rest.len() - "/triggers".len()];
+            let name = percent_decode(raw_name);
+            return match self.backend.set_profile_triggers(&name, body) {
+                Ok(snapshot) => RestApiResponse::json(200, &snapshot),
+                Err(e) => error_response(e),
+            };
+        }
+        RestApiResponse::error(404, "not found")
     }
 
     fn add_rule(&self, body: &str) -> RestApiResponse {

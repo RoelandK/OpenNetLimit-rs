@@ -882,3 +882,502 @@ fn a_held_pipe_name_is_retried_until_free() {
     drop(client);
     handle.stop();
 }
+
+
+// ---- Metered networks and auto-pause ----
+
+#[test]
+fn metered_networks_and_auto_pause_rest_and_pipe_handlers() {
+    let (backend, router) = router_with(Some("secret"));
+    let auto = router.handle(req("GET", "/api/v1/auto-pause", "", "", None));
+    assert_eq!(auto.status_code, 200);
+    assert_eq!(json(&auto)["enabled"], true);
+    assert!(json(&auto)["processes"].as_array().unwrap().is_empty());
+
+    let no_key = router.handle(req(
+        "PUT",
+        "/api/v1/auto-pause",
+        "",
+        r#"{"enabled":false}"#,
+        None,
+    ));
+    assert_eq!(no_key.status_code, 401);
+    let set = router.handle(req(
+        "PUT",
+        "/api/v1/auto-pause",
+        "",
+        r#"{"processes":["vgc.exe","VGC"]}"#,
+        Some("secret"),
+    ));
+    assert_eq!(set.status_code, 200, "{}", set.body);
+    let value = json(&set);
+    assert_eq!(value["enabled"], true, "a list sent alone keeps enabled");
+    assert_eq!(value["processes"], serde_json::json!(["vgc"]));
+    let bad = router.handle(req(
+        "PUT",
+        "/api/v1/auto-pause",
+        "",
+        r#"{"processes":["bad*name"]}"#,
+        Some("secret"),
+    ));
+    assert_eq!(bad.status_code, 400);
+    assert!(bad.body.contains("not a process name"), "{}", bad.body);
+    let off = router.handle(req(
+        "PUT",
+        "/api/v1/auto-pause",
+        "",
+        r#"{"enabled":false}"#,
+        Some("secret"),
+    ));
+    assert_eq!(off.status_code, 200);
+    assert_eq!(json(&off)["enabled"], false);
+    assert_eq!(json(&off)["processes"], serde_json::json!(["vgc"]));
+
+    let metered = router.handle(req("GET", "/api/v1/metered-networks", "", "", None));
+    assert_eq!(metered.status_code, 200);
+    assert_eq!(json(&metered)["names"], serde_json::json!([]));
+    let put = router.handle(req(
+        "PUT",
+        "/api/v1/metered-networks",
+        "",
+        r#"{"names":[" My phone ","my phone","Home"]}"#,
+        Some("secret"),
+    ));
+    assert_eq!(put.status_code, 200, "{}", put.body);
+    assert_eq!(json(&put)["names"], serde_json::json!(["My phone", "Home"]));
+    let missing = router.handle(req(
+        "PUT",
+        "/api/v1/metered-networks",
+        "",
+        "{}",
+        Some("secret"),
+    ));
+    assert_eq!(missing.status_code, 400);
+    assert!(missing.body.contains("send the networks' names"), "{}", missing.body);
+
+    // Pipe commands use the same state and admin rules.
+    let pipe = PipeServer::new(backend.clone());
+    assert!(pipe.process_command_as("AUTO_PAUSE", "", false).contains("\"vgc\""));
+    assert!(pipe.process_command_as("SET_AUTO_PAUSE", r#"{"enabled":true}"#, false).contains("unauthorized"));
+    let reply = pipe.process_command_as("SET_AUTO_PAUSE", r#"{"enabled":true,"processes":["cod.exe"]}"#, true);
+    assert!(reply.contains("\"cod\""), "{reply}");
+    assert_eq!(backend.auto_pause_config().processes, vec!["cod"]);
+    assert!(pipe.process_command_as("METERED_NETWORKS", "", false).contains("My phone"));
+    assert!(pipe.process_command_as("SET_METERED_NETWORKS", r#"{"names":[]}"#, false).contains("unauthorized"));
+    let reply = pipe.process_command_as("SET_METERED_NETWORKS", r#"{"names":["Office"]}"#, true);
+    assert!(reply.contains("Office"), "{reply}");
+    assert_eq!(backend.metered_networks().names, vec!["Office"]);
+
+    // A service that refused changes turns both changes away with 503.
+    backend.set_changes_refused(Some("rules failed to load"));
+    let refused_pipe = pipe.process_command_as("SET_AUTO_PAUSE", r#"{"enabled":false}"#, true);
+    assert!(refused_pipe.contains("rules failed to load"), "{refused_pipe}");
+    let refused_rest = router.handle(req(
+        "PUT",
+        "/api/v1/auto-pause",
+        "",
+        r#"{"enabled":false}"#,
+        Some("secret"),
+    ));
+    assert_eq!(refused_rest.status_code, 503);
+    let refused_metered = router.handle(req(
+        "PUT",
+        "/api/v1/metered-networks",
+        "",
+        r#"{"names":[]}"#,
+        Some("secret"),
+    ));
+    assert_eq!(refused_metered.status_code, 503);
+}
+
+// ---- Rule profiles ----
+
+#[test]
+fn profiles_rest_and_pipe_crud_triggers_and_limits() {
+    let (backend, router) = router_with(Some("secret"));
+    let initial = router.handle(req("GET", "/api/v1/profiles", "", "", None));
+    assert_eq!(initial.status_code, 200);
+    let value = json(&initial);
+    assert_eq!(value["activeProfile"], "Default");
+    assert_eq!(value["automatic"], true);
+    assert_eq!(value["profiles"][0]["name"], "Default");
+    assert_eq!(value["profiles"][0]["isDefault"], true);
+    assert!(value["profiles"][0]["pcLimit"].is_null());
+
+    let unauth = router.handle(req("POST", "/api/v1/profiles", "", r#"{"name":"Gaming"}"#, None));
+    assert_eq!(unauth.status_code, 401);
+    let missing = router.handle(req("POST", "/api/v1/profiles", "", r#"{}"#, Some("secret")));
+    assert_eq!(missing.status_code, 400);
+    assert!(missing.body.contains("profile name is required"), "{}", missing.body);
+    let created = router.handle(req(
+        "POST",
+        "/api/v1/profiles",
+        "",
+        r#"{"name":"Gaming"}"#,
+        Some("secret"),
+    ));
+    assert_eq!(created.status_code, 201, "{}", created.body);
+    assert_eq!(json(&created)["profiles"].as_array().unwrap().len(), 2);
+    let duplicate = router.handle(req(
+        "POST",
+        "/api/v1/profiles",
+        "",
+        r#"{"name":"gaming"}"#,
+        Some("secret"),
+    ));
+    assert_eq!(duplicate.status_code, 400);
+    assert!(duplicate.body.contains("already exists"), "{}", duplicate.body);
+
+    let sw = router.handle(req(
+        "PUT",
+        "/api/v1/profiles/active",
+        "",
+        r#"{"name":"Gaming"}"#,
+        Some("secret"),
+    ));
+    assert_eq!(sw.status_code, 200, "{}", sw.body);
+    assert_eq!(json(&sw)["activeProfile"], "Gaming");
+    assert_eq!(json(&sw)["automatic"], false);
+    assert_eq!(json(&sw)["choice"]["by"], 0);
+    assert_eq!(backend.active_profile(), "Gaming");
+
+    let auto = router.handle(req(
+        "PUT",
+        "/api/v1/profiles/active",
+        "",
+        r#"{"automatic":true}"#,
+        Some("secret"),
+    ));
+    assert_eq!(auto.status_code, 200, "{}", auto.body);
+    assert_eq!(json(&auto)["automatic"], true);
+    let no_name = router.handle(req(
+        "PUT",
+        "/api/v1/profiles/active",
+        "",
+        r#"{}"#,
+        Some("secret"),
+    ));
+    assert_eq!(no_name.status_code, 400);
+    let unknown = router.handle(req(
+        "PUT",
+        "/api/v1/profiles/active",
+        "",
+        r#"{"name":"Nope"}"#,
+        Some("secret"),
+    ));
+    assert_eq!(unknown.status_code, 404);
+    assert!(unknown.body.contains("does not exist"), "{}", unknown.body);
+
+    let triggers = router.handle(req(
+        "PUT",
+        "/api/v1/profiles/Gaming/triggers",
+        "",
+        r#"{"programs":["steam.exe"],"networks":["Office"]}"#,
+        Some("secret"),
+    ));
+    assert_eq!(triggers.status_code, 200, "{}", triggers.body);
+    let value = json(&triggers);
+    let gaming = value["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "Gaming")
+        .unwrap();
+    assert_eq!(gaming["programs"], serde_json::json!(["steam"]));
+    assert_eq!(gaming["networks"], serde_json::json!(["Office"]));
+    let partial = router.handle(req(
+        "PUT",
+        "/api/v1/profiles/Gaming/triggers",
+        "",
+        r#"{"programs":[]}"#,
+        Some("secret"),
+    ));
+    assert_eq!(partial.status_code, 200);
+    let gaming = json(&partial)["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "Gaming")
+        .unwrap()
+        .clone();
+    assert_eq!(gaming["programs"], serde_json::json!([]));
+    assert_eq!(gaming["networks"], serde_json::json!(["Office"]));
+    let bad_trigger = router.handle(req(
+        "PUT",
+        "/api/v1/profiles/Gaming/triggers",
+        "",
+        r#"{"programs":["C:\\Games\\x.exe"]}"#,
+        Some("secret"),
+    ));
+    assert_eq!(bad_trigger.status_code, 400);
+    assert!(bad_trigger.body.contains("not a program's name"), "{}", bad_trigger.body);
+    let missing_profile = router.handle(req(
+        "PUT",
+        "/api/v1/profiles/Nope/triggers",
+        "",
+        r#"{"programs":[]}"#,
+        Some("secret"),
+    ));
+    assert_eq!(missing_profile.status_code, 404);
+
+    let limit = router.handle(req(
+        "PUT",
+        "/api/v1/profiles/Gaming/pc-limit",
+        "",
+        r#"{"downloadBytesPerSecond":1048576,"uploadBytesPerSecond":0,"includeLan":true,"followLine":false}"#,
+        Some("secret"),
+    ));
+    assert_eq!(limit.status_code, 200, "{}", limit.body);
+    let gaming = json(&limit)["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "Gaming")
+        .unwrap()
+        .clone();
+    assert_eq!(gaming["pcLimit"]["downloadBytesPerSecond"], 1048576);
+    assert_eq!(gaming["pcLimit"]["includeLan"], true);
+    let cleared = router.handle(req(
+        "DELETE",
+        "/api/v1/profiles/Gaming/pc-limit",
+        "",
+        "",
+        Some("secret"),
+    ));
+    assert_eq!(cleared.status_code, 200);
+    let gaming = json(&cleared)["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "Gaming")
+        .unwrap()
+        .clone();
+    assert!(gaming["pcLimit"].is_null());
+
+    let default_delete = router.handle(req(
+        "DELETE",
+        "/api/v1/profiles/Default",
+        "",
+        "",
+        Some("secret"),
+    ));
+    assert_eq!(default_delete.status_code, 400);
+    assert!(default_delete.body.contains("cannot be deleted"), "{}", default_delete.body);
+    let deleted = router.handle(req(
+        "DELETE",
+        "/api/v1/profiles/Gaming",
+        "",
+        "",
+        Some("secret"),
+    ));
+    assert_eq!(deleted.status_code, 200, "{}", deleted.body);
+    assert_eq!(json(&deleted)["activeProfile"], "Default");
+
+    // Pipe commands.
+    let pipe = PipeServer::new(backend);
+    assert!(pipe.process_command_as("ADD_PROFILE", r#"{"name":"Travel"}"#, false).contains("admin required"));
+    let added = pipe.process_command_as("ADD_PROFILE", r#"{"name":"Travel"}"#, true);
+    assert!(added.contains("Travel"), "{added}");
+    let used = pipe.process_command_as("USE_PROFILE", r#"{"name":"Travel"}"#, true);
+    assert!(used.contains("\"activeProfile\":\"Travel\""), "{used}");
+    let triggers = pipe.process_command_as(
+        "SET_PROFILE_TRIGGERS",
+        r#"{"name":"Travel","networks":["Cafe"]}"#,
+        true,
+    );
+    assert!(triggers.contains("Cafe"), "{triggers}");
+    let limit = pipe.process_command_as(
+        "SET_PROFILE_PC_LIMIT",
+        r#"{"name":"Travel","limit":{"downloadBytesPerSecond":2048}}"#,
+        true,
+    );
+    assert!(limit.contains("2048"), "{limit}");
+    let removed = pipe.process_command_as(
+        "SET_PROFILE_PC_LIMIT",
+        r#"{"name":"Travel","limit":null}"#,
+        true,
+    );
+    assert!(removed.contains("\"pcLimit\":null"), "{removed}");
+    let bad_limit = pipe.process_command_as("SET_PROFILE_PC_LIMIT", r#"{"name":"Travel"}"#, true);
+    assert!(bad_limit.contains("send the profile's limit"), "{bad_limit}");
+    let switched = pipe.process_command_as("USE_PROFILE", r#"{"automatic":true}"#, true);
+    assert!(switched.contains("\"automatic\":true"), "{switched}");
+    let deleted = pipe.process_command_as("DELETE_PROFILE", r#"{"name":"Travel"}"#, true);
+    assert!(deleted.contains("\"activeProfile\":\"Default\""), "{deleted}");
+}
+
+// ---- PC limit suggestion ----
+
+#[test]
+fn pc_limit_suggestion_rest_and_pipe_return_the_ninety_percent_shape() {
+    let (_, router) = router_with(None);
+    let unavailable = router.handle(req("GET", "/api/v1/pc-limit/suggestion", "", "", None));
+    assert_eq!(unavailable.status_code, 503);
+    assert!(unavailable.body.contains("stats unavailable"));
+
+    let dir = temp_dir("suggest");
+    let db = Arc::new(
+        onl_service::storage::TrafficStatsDb::new(dir.join("traffic.db")).unwrap(),
+    );
+    let mut first = onl_core::models::TrafficUsageDelta::default();
+    first.line_download_bytes_per_second = 1_000_000;
+    first.line_upload_bytes_per_second = 200_000;
+    db.record_usage(&first).unwrap();
+    let mut second = onl_core::models::TrafficUsageDelta::default();
+    second.line_download_bytes_per_second = 800_000;
+    second.line_upload_bytes_per_second = 500_000;
+    db.record_usage(&second).unwrap();
+    let suggestion = db.suggest_pc_limit().unwrap();
+    assert_eq!(suggestion.highest_download_bytes_per_second, 1_000_000);
+    assert_eq!(suggestion.highest_upload_bytes_per_second, 500_000);
+    assert_eq!(suggestion.download_bytes_per_second, 900_000);
+    assert_eq!(suggestion.upload_bytes_per_second, 450_000);
+
+    let backend = Arc::new(InMemoryBackend::new().with_stats(db));
+    let router2 = RestApiRouter::new(
+        backend.clone(),
+        RestApiOptions::create(None, None, false, false),
+    );
+    let response = router2.handle(req("GET", "/api/v1/pc-limit/suggestion", "", "", None));
+    assert_eq!(response.status_code, 200, "{}", response.body);
+    let value = json(&response);
+    assert_eq!(value["highestDownloadBytesPerSecond"], 1_000_000);
+    assert_eq!(value["highestUploadBytesPerSecond"], 500_000);
+    assert_eq!(value["downloadBytesPerSecond"], 900_000);
+    assert_eq!(value["uploadBytesPerSecond"], 450_000);
+
+    let pipe = PipeServer::new(backend);
+    let reply = pipe.process_command_as("PC_LIMIT_SUGGESTION", "", false);
+    let value: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(value["downloadBytesPerSecond"], 900_000);
+    assert_eq!(value["uploadBytesPerSecond"], 450_000);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- VirusTotal key ----
+
+struct RecordingTransport {
+    keys: Mutex<Vec<String>>,
+}
+
+impl onl_service::http_client::HttpTransport for RecordingTransport {
+    fn send(
+        &self,
+        request: &onl_service::http_client::HttpRequest,
+    ) -> Result<onl_service::http_client::HttpResponse, onl_service::http_client::HttpError> {
+        let key = request
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("x-apikey"))
+            .map(|(_, value)| value.clone())
+            .unwrap_or_default();
+        self.keys.lock().unwrap().push(key);
+        Ok(onl_service::http_client::HttpResponse {
+            status: 404,
+            headers: vec![],
+            body: vec![],
+        })
+    }
+}
+
+#[test]
+fn virus_total_key_pipe_saves_clears_reports_status_and_verifier_uses_it() {
+    use onl_service::security::{
+        IProcessVerifier, MemoryVirusTotalKeyStore, VirusTotalKeySettings, VirusTotalOptions,
+        VirusTotalVerifier,
+    };
+    const OLD_KEY: &str = "old-key-0123456789abcdef";
+    const NEW_KEY: &str = "vt-key-0123456789abcdef";
+    let store = Arc::new(MemoryVirusTotalKeyStore::new());
+    let options = VirusTotalOptions::create(None, None, false, Duration::from_secs(3600));
+    let settings = Arc::new(VirusTotalKeySettings::with_store(options.clone(), store.clone()));
+    let backend = Arc::new(InMemoryBackend::new().with_virus_total_key_settings(settings));
+    let pipe = PipeServer::new(backend.clone());
+    let router = RestApiRouter::new(
+        backend.clone(),
+        RestApiOptions::create(None, Some("secret"), false, false),
+    );
+
+    let refused = pipe.process_command_as(
+        "SET_VIRUSTOTAL_KEY",
+        &format!(r#"{{"key":"{NEW_KEY}"}}"#),
+        false,
+    );
+    assert!(refused.contains("admin required"), "{refused}");
+
+    let saved = pipe.process_command_as(
+        "SET_VIRUSTOTAL_KEY",
+        &format!(r#"{{"key":"{NEW_KEY}"}}"#),
+        true,
+    );
+    let value: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(value["ok"], true);
+    assert!(value["message"].as_str().unwrap().contains("from now on"), "{saved}");
+    assert!(!saved.contains(NEW_KEY), "the key must not be echoed");
+    assert_eq!(store.saved().as_deref(), Some(NEW_KEY));
+    assert_eq!(options.current_api_key().as_deref(), Some(NEW_KEY));
+
+    let status = router.handle(req("GET", "/api/v1/status", "", "", None));
+    let value = json(&status);
+    assert_eq!(value["virusTotalConfigured"], true);
+    assert_eq!(value["virusTotalKeySaved"], true);
+    assert_eq!(value["virusTotalKeyInEnvironment"], false);
+    assert!(!status.body.contains(NEW_KEY));
+
+    for (payload, why) in [
+        (r#"{"key":"has a space"}"#, "no spaces"),
+        (r#"{"key":" "}"#, "give a key"),
+        ("{}", "give a key"),
+        (r#"{"key":"unterminated"#, "invalid JSON"),
+    ] {
+        let reply = pipe.process_command_as("SET_VIRUSTOTAL_KEY", payload, true);
+        assert!(reply.contains(why), "{payload}: {reply}");
+        assert!(reply.contains("\"error\""), "{reply}");
+        assert!(!reply.contains(NEW_KEY), "{reply}");
+    }
+    assert_eq!(options.current_api_key().as_deref(), Some(NEW_KEY));
+
+    // The verifier reads the live key on its next lookup.
+    let transport = Arc::new(RecordingTransport { keys: Mutex::new(Vec::new()) });
+    let verifier = VirusTotalVerifier::with_transport(options.clone(), transport.clone());
+    let file = std::env::temp_dir().join(format!("onl_vt_key_test_{}.bin", Uuid::new_v4()));
+    std::fs::write(&file, b"sample").unwrap();
+    let looked = verifier.verify_file(&file.to_string_lossy());
+    assert_eq!(looked.status, onl_core::models::ProcessVerificationStatus::Unknown);
+    assert_eq!(transport.keys.lock().unwrap().as_slice(), &[NEW_KEY.to_string()]);
+    let _ = std::fs::remove_file(&file);
+
+    let cleared = pipe.process_command_as("CLEAR_VIRUSTOTAL_KEY", "", true);
+    let value: serde_json::Value = serde_json::from_str(&cleared).unwrap();
+    assert_eq!(value["ok"], true);
+    assert!(value["message"].as_str().unwrap().contains("Removed the saved VirusTotal key"), "{cleared}");
+    assert!(store.saved().is_none());
+    let status = json(&router.handle(req("GET", "/api/v1/status", "", "", None)));
+    assert_eq!(status["virusTotalConfigured"], false);
+    assert_eq!(status["virusTotalKeySaved"], false);
+    let file2 = std::env::temp_dir().join(format!("onl_vt_key_test_{}.bin", Uuid::new_v4()));
+    std::fs::write(&file2, b"sample").unwrap();
+    let looked = verifier.verify_file(&file2.to_string_lossy());
+    assert_eq!(looked.status, onl_core::models::ProcessVerificationStatus::NotConfigured);
+    assert!(looked.error.as_deref().unwrap().contains("onl virustotal-key set"));
+    let _ = std::fs::remove_file(&file2);
+
+    // Clearing goes back to the environment key as the next start would.
+    let env_options = VirusTotalOptions::create(
+        Some(NEW_KEY),
+        Some(OLD_KEY),
+        false,
+        Duration::from_secs(3600),
+    );
+    let env_store = Arc::new(MemoryVirusTotalKeyStore::with_saved(NEW_KEY));
+    let env_settings = Arc::new(VirusTotalKeySettings::with_store(
+        env_options.clone(),
+        env_store.clone(),
+    ));
+    let env_backend = Arc::new(InMemoryBackend::new().with_virus_total_key_settings(env_settings));
+    let env_pipe = PipeServer::new(env_backend);
+    let reply = env_pipe.process_command_as("CLEAR_VIRUSTOTAL_KEY", "", true);
+    assert!(reply.contains("every account on this PC can read it"), "{reply}");
+    assert_eq!(env_options.current_api_key().as_deref(), Some(OLD_KEY));
+    assert!(env_store.saved().is_none());
+}

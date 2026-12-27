@@ -125,12 +125,13 @@ impl RuleReconciler {
         let mut inner = self.inner.lock();
         let rules = self.rule_engine.get_all_rules();
         let network = self.rule_engine.network();
+        let active_profile = self.rule_engine.active_profile();
         let now = Utc::now();
-        let used_up = self.used_up_quotas(&rules, network.as_ref());
-        inner.inputs = inputs(&rules, &used_up, network.as_ref(), now);
+        let used_up = self.used_up_quotas(&rules, network.as_ref(), &active_profile);
+        inner.inputs = inputs(&rules, &used_up, network.as_ref(), now, &active_profile);
         inner.service_ruled = rules
             .iter()
-            .any(|r| r.service_name.is_some() && r.is_active_at(now, network.as_ref()));
+            .any(|r| r.service_name.is_some() && r.is_active_for(now, network.as_ref(), &active_profile));
         inner.used_up_quotas = used_up;
 
         let connections = self.flow_tracker.get_active_connections();
@@ -191,8 +192,9 @@ impl RuleReconciler {
             let inner = self.inner.lock();
             let rules = self.rule_engine.get_all_rules();
             let network = self.rule_engine.network();
-            let used_up = self.used_up_quotas(&rules, network.as_ref());
-            inputs(&rules, &used_up, network.as_ref(), Utc::now()) != inner.inputs
+            let active_profile = self.rule_engine.active_profile();
+            let used_up = self.used_up_quotas(&rules, network.as_ref(), &active_profile);
+            inputs(&rules, &used_up, network.as_ref(), Utc::now(), &active_profile) != inner.inputs
         };
         if changed {
             self.reconcile();
@@ -342,10 +344,13 @@ impl RuleReconciler {
     ) -> Option<Policy> {
         let _ = process_id;
         let network = self.rule_engine.network();
+        let active_profile = self.rule_engine.active_profile();
         let rule = self
             .rule_engine
             .find_process_wide_rule_for(process_name, process_path, services, head)?;
-        if rule.action == RuleAction::Block || !rule.is_active_now_on(network.as_ref()) {
+        if rule.action == RuleAction::Block
+            || !rule.is_active_for(Utc::now(), network.as_ref(), &active_profile)
+        {
             return None;
         }
         // An Allow rule sets no rates, only how the app shares the whole-PC limit.
@@ -387,7 +392,12 @@ impl RuleReconciler {
         }
     }
 
-    fn used_up_quotas(&self, rules: &[BandwidthRule], network: Option<&NetworkState>) -> Vec<BandwidthRule> {
+    fn used_up_quotas(
+        &self,
+        rules: &[BandwidthRule],
+        network: Option<&NetworkState>,
+        active_profile: &str,
+    ) -> Vec<BandwidthRule> {
         let Some(quota_tracker) = &self.quota_tracker else {
             return Vec::new();
         };
@@ -405,7 +415,7 @@ impl RuleReconciler {
                 let Some(quota) = &r.quota else { return false };
                 used_up.get(&r.id).is_some_and(|state| state.is_for(r))
                     && matches!(quota.on_exceeded, QuotaAction::Block | QuotaAction::Throttle)
-                    && r.is_active_at(now, network)
+                    && r.is_active_for(now, network, active_profile)
             })
             .cloned()
             .collect()
@@ -417,11 +427,12 @@ fn inputs(
     used_up_quotas: &[BandwidthRule],
     network: Option<&NetworkState>,
     now: chrono::DateTime<Utc>,
+    active_profile: &str,
 ) -> HashSet<(Uuid, bool)> {
     let used_up: HashSet<Uuid> = used_up_quotas.iter().map(|r| r.id).collect();
     rules
         .iter()
-        .filter(|r| r.is_active_at(now, network))
+        .filter(|r| r.is_active_for(now, network, active_profile))
         .map(|r| (r.id, used_up.contains(&r.id)))
         .collect()
 }
@@ -681,15 +692,15 @@ mod tests {
         let mut rule = limit_rule("steam", 5000, 0);
         rule.metered_only = true;
         h.engine.add_rule(rule).unwrap();
-        h.engine.set_network(Some(NetworkState { metered: false, network_names: vec![] }));
+        h.engine.set_network(Some(NetworkState { metered_by_user: None, metered: false, network_names: vec![] }));
         h.reconciler.reconcile();
         assert!(!h.reconciler.reconcile_if_changed());
         h.flows.register_flow(flow(1), 700, "steam", None, None, None);
         assert!(!h.limiter.has_limit(700));
-        h.engine.set_network(Some(NetworkState { metered: true, network_names: vec![] }));
+        h.engine.set_network(Some(NetworkState { metered_by_user: None, metered: true, network_names: vec![] }));
         assert!(h.reconciler.reconcile_if_changed());
         assert_eq!(h.limiter.try_get_limit(700), Some((5000, 0)));
-        h.engine.set_network(Some(NetworkState { metered: false, network_names: vec![] }));
+        h.engine.set_network(Some(NetworkState { metered_by_user: None, metered: false, network_names: vec![] }));
         assert!(h.reconciler.reconcile_if_changed());
         assert!(!h.limiter.has_limit(700));
     }

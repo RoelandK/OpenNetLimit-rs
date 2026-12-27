@@ -7,7 +7,8 @@ use crate::storage::data_folder_access;
 use chrono::{NaiveDate, Utc};
 use onl_core::ipc::{service_problem_kinds, ServiceProblem};
 use onl_core::models::{
-    AskStatus, HistoryRetention, HistoryRetentionChange, QuotaPeriod, WholePcLimit,
+    AskStatus, AutoPauseConfig, HistoryRetention, HistoryRetentionChange, MeteredNetworks,
+    ProfileTriggers, ProfilesState, QuotaPeriod, WholePcLimit,
 };
 use onl_engine::clock::monotonic_ms;
 use onl_engine::rules::{
@@ -93,6 +94,9 @@ pub struct StateFileStore {
     history_path: PathBuf,
     ask_mode_path: PathBuf,
     quotas_path: PathBuf,
+    auto_pause_path: PathBuf,
+    profiles_path: PathBuf,
+    metered_networks_path: PathBuf,
     may_load: RwLock<Arc<dyn Fn(&Path) -> bool + Send + Sync>>,
     unread: Mutex<Vec<PathBuf>>,
     saved_ask_mode: Mutex<AskModeFile>,
@@ -111,6 +115,9 @@ impl StateFileStore {
             history_path: data_dir.join("history.json"),
             ask_mode_path: data_dir.join("ask-mode.json"),
             quotas_path: data_dir.join("quotas.json"),
+            auto_pause_path: data_dir.join("auto-pause.json"),
+            profiles_path: data_dir.join("profiles.json"),
+            metered_networks_path: data_dir.join("metered-networks.json"),
             may_load: RwLock::new(Arc::new(|_| true)),
             unread: Mutex::new(Vec::new()),
             saved_ask_mode: Mutex::new(AskModeFile::default()),
@@ -170,6 +177,15 @@ impl StateFileStore {
     pub fn history_path(&self) -> &Path {
         &self.history_path
     }
+    pub fn auto_pause_path(&self) -> &Path {
+        &self.auto_pause_path
+    }
+    pub fn profiles_path(&self) -> &Path {
+        &self.profiles_path
+    }
+    pub fn metered_networks_path(&self) -> &Path {
+        &self.metered_networks_path
+    }
 
     // ---- Data folder access ----
 
@@ -217,65 +233,192 @@ impl StateFileStore {
         self.unread.lock().retain(|p| p != path);
     }
 
-    /// Reads a JSON settings file (profiles, auto-pause, metered networks) from the data folder.
-    /// Returns None when it's missing or can't be used, recording the problem like the others.
-    pub fn load_json_section(&self, file_name: &str, key: &str) -> Option<serde_json::Value> {
-        let path = self.data_dir.join(file_name);
-        if !path.exists() {
-            return None;
+    /// Loads `auto-pause.json`. A file that can't be read or used records the problem and
+    /// leaves the default (enabled, empty list) in force until saved over.
+    pub fn load_auto_pause_config(&self) -> AutoPauseConfig {
+        if !self.auto_pause_path.exists() {
+            return AutoPauseConfig::default();
         }
-        let result = match self.untrusted_refusal(&path) {
+        let result = match self.untrusted_refusal(&self.auto_pause_path) {
             Some(message) => Err(message),
             None => self
-                .read_all_text_with_sharing_retry(&path)
+                .read_all_text_with_sharing_retry(&self.auto_pause_path)
                 .map_err(|e| e.to_string())
-                .and_then(|text| {
-                    serde_json::from_str::<serde_json::Value>(&text)
-                        .map_err(|e| format!("invalid JSON: {e}"))
-                }),
+                .and_then(|raw| AutoPauseConfig::parse_json(&raw)),
         };
         match result {
-            Ok(value) => Some(value),
-            Err(problem) => {
-                eprintln!("Failed to load {} from {}: {problem}", key, path.display());
-                self.mark_unread(&path);
-                self.record_last_error(key, &format!("Failed to load {key}: {problem}"));
-                None
+            Ok(parsed) => {
+                eprintln!(
+                    "Loaded auto-pause watchlist ({} processes, enabled={})",
+                    parsed.processes.len(),
+                    parsed.enabled
+                );
+                parsed
+            }
+            Err(message) => {
+                eprintln!(
+                    "Failed to load auto-pause watchlist from {}; using empty list: {message}",
+                    self.auto_pause_path.display()
+                );
+                self.record_last_error(
+                    "auto-pause",
+                    &format!("Failed to load the auto-pause watchlist: {message}"),
+                );
+                self.mark_unread(&self.auto_pause_path);
+                AutoPauseConfig::default()
             }
         }
     }
 
-    /// Saves a JSON settings file atomically and records any save problem under `key`.
-    pub fn save_json_section(
+    pub fn save_auto_pause_config(
         &self,
+        config: AutoPauseConfig,
+        apply_in_memory: impl FnOnce(AutoPauseConfig),
+    ) -> AutoPauseConfig {
+        let normalized = config.normalized();
+        let _save_guard = self.save_lock.lock();
+        apply_in_memory(normalized.clone());
+        self.write_typed_state(
+            &self.auto_pause_path,
+            "auto-pause",
+            &normalized,
+            "Auto-pause watchlist is active but wasn't saved, so a restart will lose it",
+        );
+        normalized
+    }
+
+    /// Loads `profiles.json`. A file that can't be read or used records the problem and leaves the
+    /// Default profile in force until saved over.
+    pub fn load_profiles(&self) -> ProfilesState {
+        if !self.profiles_path.exists() {
+            return ProfilesState::default();
+        }
+        let result = match self.untrusted_refusal(&self.profiles_path) {
+            Some(message) => Err(message),
+            None => self
+                .read_all_text_with_sharing_retry(&self.profiles_path)
+                .map_err(|e| e.to_string())
+                .and_then(|raw| ProfilesState::try_parse_json(&raw)),
+        };
+        match result {
+            Ok(parsed) => {
+                eprintln!(
+                    "Loaded {} profiles (active: {})",
+                    parsed.profiles.len(),
+                    parsed.active_profile
+                );
+                parsed
+            }
+            Err(message) => {
+                eprintln!(
+                    "Failed to load profiles from {}; using Default profile: {message}",
+                    self.profiles_path.display()
+                );
+                self.record_last_error("profiles", &format!("Failed to load profiles: {message}"));
+                self.mark_unread(&self.profiles_path);
+                ProfilesState::default()
+            }
+        }
+    }
+
+    pub fn save_profiles(
+        &self,
+        state: ProfilesState,
+        apply_in_memory: impl FnOnce(ProfilesState),
+    ) -> ProfilesState {
+        let normalized = state.normalized();
+        let _save_guard = self.save_lock.lock();
+        apply_in_memory(normalized.clone());
+        self.write_typed_state(
+            &self.profiles_path,
+            "profiles",
+            &normalized,
+            "Profile changes are active but weren't saved, so a restart will lose them",
+        );
+        normalized
+    }
+
+    /// Loads `metered-networks.json`. A file that can't be read or used records the problem and
+    /// goes by what Windows says alone until saved over.
+    pub fn load_metered_networks(&self) -> MeteredNetworks {
+        if !self.metered_networks_path.exists() {
+            return MeteredNetworks::default();
+        }
+        let result = match self.untrusted_refusal(&self.metered_networks_path) {
+            Some(message) => Err(message),
+            None => self
+                .read_all_text_with_sharing_retry(&self.metered_networks_path)
+                .map_err(|e| e.to_string())
+                .and_then(|raw| MeteredNetworks::parse(&raw)),
+        };
+        match result {
+            Ok(networks) => {
+                eprintln!(
+                    "{} networks count as metered because the user said so",
+                    networks.names.len()
+                );
+                networks
+            }
+            Err(message) => {
+                eprintln!(
+                    "Failed to load the networks that count as metered from {}; going by Windows alone: {message}",
+                    self.metered_networks_path.display()
+                );
+                self.record_last_error(
+                    "metered-networks",
+                    &format!(
+                        "Failed to load the networks you set as metered, so only what Windows says counts until they're set again: {message}"
+                    ),
+                );
+                self.mark_unread(&self.metered_networks_path);
+                MeteredNetworks::default()
+            }
+        }
+    }
+
+    pub fn save_metered_networks(
+        &self,
+        networks: MeteredNetworks,
+        apply_in_memory: impl FnOnce(MeteredNetworks),
+    ) -> MeteredNetworks {
+        let normalized = networks.normalized();
+        let _save_guard = self.save_lock.lock();
+        apply_in_memory(normalized.clone());
+        self.write_typed_state(
+            &self.metered_networks_path,
+            "metered-networks",
+            &normalized,
+            "The networks that count as metered changed but weren't saved, so a restart will lose that",
+        );
+        normalized
+    }
+
+    fn write_typed_state<T: Serialize>(
+        &self,
+        path: &Path,
         key: &str,
-        file_name: &str,
-        value: &serde_json::Value,
-    ) -> Result<(), String> {
-        let path = self.data_dir.join(file_name);
-        let temp = with_suffix(&path, ".tmp");
+        value: &T,
+        failure: &str,
+    ) {
+        let temp = with_suffix(path, ".tmp");
         let result = (|| -> io::Result<()> {
             std::fs::create_dir_all(&self.data_dir)?;
             let json = serde_json::to_string_pretty(value)
                 .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
             std::fs::write(&temp, json)?;
-            std::fs::rename(&temp, &path)?;
+            std::fs::rename(&temp, path)?;
             Ok(())
         })();
         match result {
             Ok(()) => {
-                self.mark_read(&path);
+                self.mark_read(path);
                 self.clear_last_error(Some(key));
                 self.control_plane.save_problems().saved(key);
-                Ok(())
             }
             Err(e) => {
-                eprintln!("Failed to save {} to {}: {e}", key, path.display());
+                eprintln!("Failed to save {key} to {}: {e}", path.display());
                 let message = e.to_string();
-                self.record_last_error(
-                    key,
-                    &format!("{key} is in effect but wasn't saved, so a restart will lose it: {message}"),
-                );
+                self.record_last_error(key, &format!("{failure}: {message}"));
                 self.control_plane.save_problems().failed(
                     key,
                     ServiceProblem::of(
@@ -284,7 +427,6 @@ impl StateFileStore {
                         &message,
                     ),
                 );
-                Err(message)
             }
         }
     }
@@ -1391,6 +1533,91 @@ mod tests_131 {
         assert!(fresh.load_ask_mode(Some(&gate)));
         assert!(fresh.saved_ask_mode().ask_when_metered);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_pause_profiles_and_metered_networks_persist_and_refuse_untrusted_files() {
+        let dir = temp_dir("typed_settings");
+        let control = Arc::new(ControlPlaneState::new());
+        let store = StateFileStore::new(&dir, control.clone());
+        assert_eq!(store.auto_pause_path(), dir.join("auto-pause.json"));
+        assert_eq!(store.profiles_path(), dir.join("profiles.json"));
+        assert_eq!(store.metered_networks_path(), dir.join("metered-networks.json"));
+
+        let saved = store.save_auto_pause_config(
+            AutoPauseConfig { enabled: true, processes: vec!["vgc.exe".into(), "VGC".into()] },
+            |_| {},
+        );
+        assert_eq!(saved.processes, vec!["vgc"]);
+        let saved = store.save_metered_networks(
+            MeteredNetworks { names: vec![" My phone ".into(), "my phone".into()] },
+            |_| {},
+        );
+        assert_eq!(saved.names, vec!["My phone"]);
+        let mut state = ProfilesState::default();
+        state.profiles.push("Gaming".into());
+        state.active_profile = "Gaming".into();
+        state.automatic = Some(false);
+        state.triggers.insert(
+            "Gaming".into(),
+            ProfileTriggers { programs: vec!["steam.exe".into()], networks: vec!["Office".into()] },
+        );
+        state.pc_limits.insert(
+            "Gaming".into(),
+            WholePcLimit { download_bytes_per_second: 5000, upload_bytes_per_second: 0, include_lan: false },
+        );
+        let saved = store.save_profiles(state, |_| {});
+        assert_eq!(saved.active_profile, "Gaming");
+        assert_eq!(saved.triggers_of("Gaming").programs, vec!["steam"]);
+        assert!(control.save_problems().newest().is_none());
+
+        let fresh = StateFileStore::new(&dir, Arc::new(ControlPlaneState::new()));
+        assert_eq!(fresh.load_auto_pause_config().processes, vec!["vgc"]);
+        assert_eq!(fresh.load_metered_networks().names, vec!["My phone"]);
+        let loaded = fresh.load_profiles();
+        assert_eq!(loaded.active_profile, "Gaming");
+        assert_eq!(loaded.profiles, vec!["Default", "Gaming"]);
+        assert_eq!(loaded.pc_limit_of("Gaming").unwrap().download_bytes_per_second, 5000);
+
+        // Bad files fall back to defaults and record why.
+        std::fs::write(dir.join("auto-pause.json"), "not json").unwrap();
+        std::fs::write(dir.join("profiles.json"), "not json").unwrap();
+        std::fs::write(dir.join("metered-networks.json"), "not json").unwrap();
+        let broken = StateFileStore::new(&dir, Arc::new(ControlPlaneState::new()));
+        assert!(broken.load_auto_pause_config().enabled);
+        assert!(broken.load_auto_pause_config().processes.is_empty());
+        assert_eq!(broken.load_profiles().active_profile, "Default");
+        assert!(broken.load_metered_networks().names.is_empty());
+        assert!(broken.unread_file().is_some());
+        assert!(broken.last_errors().iter().any(|(source, _)| source == "profiles"));
+        assert!(broken.last_errors().iter().any(|(source, _)| source == "auto-pause"));
+        assert!(broken.last_errors().iter().any(|(source, _)| source == "metered-networks"));
+
+        // Untrusted files written by another account are refused, not loaded.
+        let untrusted_dir = temp_dir("typed_untrusted");
+        std::fs::write(untrusted_dir.join("auto-pause.json"), r#"{"enabled":true,"processes":["vgc"]}"#).unwrap();
+        std::fs::write(untrusted_dir.join("profiles.json"), r#"{"activeProfile":"Gaming","profiles":["Default","Gaming"]}"#).unwrap();
+        std::fs::write(untrusted_dir.join("metered-networks.json"), r#"{"names":["My phone"]}"#).unwrap();
+        let untrusted_control = Arc::new(ControlPlaneState::new());
+        let untrusted = StateFileStore::new(&untrusted_dir, untrusted_control);
+        *untrusted.may_load.write() = Arc::new(|_| false);
+        assert!(untrusted.load_auto_pause_config().processes.is_empty());
+        assert_eq!(untrusted.load_profiles().active_profile, "Default");
+        assert!(untrusted.load_metered_networks().names.is_empty());
+        assert!(untrusted.last_errors().iter().all(|(_, line)| line.contains("Another account")));
+        assert!(untrusted.unread_file().is_some());
+
+        // Saving over a file that couldn't be written still applies in memory and reports notSaved.
+        std::fs::remove_file(dir.join("profiles.json")).unwrap();
+        std::fs::create_dir(dir.join("profiles.json")).unwrap();
+        let mut next = broken.load_profiles();
+        next.profiles.push("Work".into());
+        let applied = broken.save_profiles(next, |_| {});
+        assert_eq!(applied.profiles, vec!["Default", "Work"]);
+        let problem = broken.control_plane.save_problems().newest().unwrap();
+        assert!(problem.file.unwrap().ends_with("profiles.json"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&untrusted_dir);
     }
 }
 

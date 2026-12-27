@@ -57,6 +57,11 @@ impl WholePcLimit {
                 .as_bool()
                 .ok_or_else(|| "invalid JSON: includeLan must be true or false".to_string())?;
         }
+        if let Some(value) = seen.get("followLine") {
+            value
+                .as_bool()
+                .ok_or_else(|| "invalid JSON: followLine must be true or false".to_string())?;
+        }
         if let Some(problem) = limit.problem() {
             return Err(problem.to_string());
         }
@@ -129,6 +134,11 @@ impl WholePcLimitChange {
                     .as_bool()
                     .ok_or_else(|| "invalid JSON: includeLan must be true or false".to_string())?,
             );
+        }
+        if let Some(value) = seen.get("followLine") {
+            value
+                .as_bool()
+                .ok_or_else(|| "invalid JSON: followLine must be true or false".to_string())?;
         }
         if change.download_bytes_per_second.is_some_and(|v| v < 0)
             || change.upload_bytes_per_second.is_some_and(|v| v < 0)
@@ -209,7 +219,12 @@ fn fields_in(
     json: &str,
     context: &str,
 ) -> Result<std::collections::HashMap<String, serde_json::Value>, String> {
-    const FIELDS: [&str; 3] = ["downloadBytesPerSecond", "uploadBytesPerSecond", "includeLan"];
+    const FIELDS: [&str; 4] = [
+        "downloadBytesPerSecond",
+        "uploadBytesPerSecond",
+        "includeLan",
+        "followLine",
+    ];
     let entries = match entries_in(json) {
         Ok(entries) => entries,
         Err(message) if message == "invalid JSON: expected a JSON object" => {
@@ -224,7 +239,7 @@ fn fields_in(
     for (name, value) in entries {
         let Some(known) = FIELDS.iter().find(|f| f.eq_ignore_ascii_case(&name)) else {
             return Err(format!(
-                "{context}: there's no field \"{name}\". It takes downloadBytesPerSecond, uploadBytesPerSecond and includeLan"
+                "{context}: there's no field \"{name}\". It takes downloadBytesPerSecond, uploadBytesPerSecond, includeLan and followLine"
             ));
         };
         if seen.contains_key(*known) {

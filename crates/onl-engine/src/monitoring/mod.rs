@@ -1,3 +1,4 @@
+pub mod auto_pause_watcher;
 pub mod connection_logger;
 pub mod dns_domain_cache;
 pub mod dns_resolver;
@@ -15,6 +16,7 @@ pub mod service_hosts;
 pub mod tls_hello;
 pub mod traffic_monitor;
 
+pub use auto_pause_watcher::{AutoPauseDecision, AutoPauseEvaluation, AutoPauseWatcher};
 pub use connection_logger::{ConnectionLogEntry, ConnectionLogger};
 pub use dns_domain_cache::DnsDomainCache;
 pub use dns_resolver::DnsResolver;

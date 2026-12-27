@@ -51,6 +51,9 @@ pub struct VirusTotalVerifier {
 
 impl VirusTotalVerifier {
     pub fn new(options: VirusTotalOptions) -> Self {
+        if let Some(warning) = options.environment_key_warning() {
+            eprintln!("{warning}");
+        }
         Self::with_transport(options, Arc::new(SimpleHttpClient::new()))
     }
 
@@ -233,12 +236,30 @@ impl VirusTotalVerifier {
 impl IProcessVerifier for VirusTotalVerifier {
     fn verify_file(&self, process_path: &str) -> ProcessVerificationInfo {
         let now = (self.now)();
-        if !self.options.is_configured() {
+        // Read once: `onl virustotal-key clear` can take it away while the file is hashed.
+        let api_key = self.options.current_api_key();
+        if !self.options.enabled {
             return ProcessVerificationInfo {
                 source: "VirusTotal".to_string(),
                 process_path: Some(process_path.to_string()),
                 status: ProcessVerificationStatus::NotConfigured,
-                error: Some("OPENNETLIMIT_VIRUSTOTAL_API_KEY is not configured".to_string()),
+                error: Some(
+                    "VirusTotal lookups are turned off (OPENNETLIMIT_VIRUSTOTAL_DISABLED)"
+                        .to_string(),
+                ),
+                checked_at: now,
+                ..Default::default()
+            };
+        }
+        if api_key.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            return ProcessVerificationInfo {
+                source: "VirusTotal".to_string(),
+                process_path: Some(process_path.to_string()),
+                status: ProcessVerificationStatus::NotConfigured,
+                error: Some(
+                    "no VirusTotal key is set. Save one with `onl virustotal-key set` in an Administrator terminal (OPENNETLIMIT_VIRUSTOTAL_API_KEY is not set)"
+                        .to_string(),
+                ),
                 checked_at: now,
                 ..Default::default()
             };
@@ -351,7 +372,7 @@ impl IProcessVerifier for VirusTotalVerifier {
         }
 
         let url = format!("{}files/{sha256}", self.base_url);
-        let api_key = self.options.api_key.clone().unwrap_or_default();
+        let api_key = api_key.unwrap_or_default();
         let request = HttpRequest::new("GET", url, REQUEST_TIMEOUT).header("x-apikey", api_key);
         match self.transport.send(&request) {
             Ok(response) if response.status == 404 => {

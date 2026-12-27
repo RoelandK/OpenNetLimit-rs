@@ -12,6 +12,9 @@ fn deserialize_names<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<S
 pub struct NetworkState {
     /// Windows counts the connection the PC's traffic goes out on as metered.
     pub metered: bool,
+    /// The connected network the user said counts as metered, or None when it isn't on their list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metered_by_user: Option<String>,
     /// The names of the network profiles the PC is connected to.
     #[serde(deserialize_with = "deserialize_names")]
     pub network_names: Vec<String>,
@@ -33,7 +36,10 @@ impl NetworkState {
 
 impl PartialEq for NetworkState {
     fn eq(&self, other: &Self) -> bool {
-        if self.metered != other.metered || self.network_names.len() != other.network_names.len() {
+        if self.metered != other.metered
+            || self.metered_by_user != other.metered_by_user
+            || self.network_names.len() != other.network_names.len()
+        {
             return false;
         }
         let mut a: Vec<&String> = self.network_names.iter().collect();
@@ -49,6 +55,7 @@ impl Eq for NetworkState {}
 impl Hash for NetworkState {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.metered.hash(state);
+        self.metered_by_user.hash(state);
         let mut names: Vec<&String> = self.network_names.iter().collect();
         names.sort();
         for name in names {
@@ -65,6 +72,7 @@ mod tests {
     fn network_names_match_trimmed_and_case_insensitive() {
         let state = NetworkState {
             metered: true,
+            metered_by_user: None,
             network_names: vec!["Home WiFi".into(), "Network 2".into()],
         };
         assert!(state.is_on(Some("  home wifi ")));
@@ -75,8 +83,8 @@ mod tests {
 
     #[test]
     fn equality_ignores_name_order() {
-        let a = NetworkState { metered: false, network_names: vec!["A".into(), "B".into()] };
-        let b = NetworkState { metered: false, network_names: vec!["B".into(), "A".into()] };
+        let a = NetworkState { metered: false, metered_by_user: None, network_names: vec!["A".into(), "B".into()] };
+        let b = NetworkState { metered: false, metered_by_user: None, network_names: vec!["B".into(), "A".into()] };
         assert_eq!(a, b);
     }
 }

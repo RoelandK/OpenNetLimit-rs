@@ -124,6 +124,7 @@ pub struct RuleEngine {
     inner: RwLock<Inner>,
     snapshot: ArcSwap<Vec<BandwidthRule>>,
     network: ArcSwapOption<NetworkState>,
+    active_profile: ArcSwap<String>,
     utc_now: Box<dyn Fn() -> DateTime<Utc> + Send + Sync>,
     rules_changed: Mutex<Vec<ChangeHandler>>,
     matches: Mutex<HashMap<Uuid, RuleMatches>>,
@@ -154,6 +155,7 @@ impl RuleEngine {
             }),
             snapshot: ArcSwap::from_pointee(Vec::new()),
             network: ArcSwapOption::empty(),
+            active_profile: ArcSwap::from_pointee("Default".to_string()),
             utc_now,
             rules_changed: Mutex::new(Vec::new()),
             matches: Mutex::new(HashMap::new()),
@@ -216,12 +218,13 @@ impl RuleEngine {
     ) {
         let rules = self.snapshot.load();
         let network = self.network_arc();
+        let active_profile = self.active_profile();
         let now = (self.utc_now)();
         let scope = remote_address.map(|address| traffic_scope::scope_of(*address, false, past_a_link));
         let mut unnamed = self.unnamed.lock();
         for rule in rules.iter() {
             if rule.dns_domain_filter.is_some()
-                && rule.is_active_at(now, network.as_deref())
+                && rule.is_active_for(now, network.as_deref(), &active_profile)
                 && rule.matches_process_services(process_name, process_path, services)
                 && rule.matches_connection_in_scope(remote_address, remote_port, protocol, scope)
                 && rule.matches_country(country_code)
@@ -263,6 +266,20 @@ impl RuleEngine {
 
     fn network_arc(&self) -> Option<Arc<NetworkState>> {
         self.network.load_full()
+    }
+
+    /// Name of the active rule profile. Read once per lookup on the hot packet path.
+    pub fn active_profile(&self) -> String {
+        (**self.active_profile.load()).clone()
+    }
+
+    pub fn set_active_profile(&self, value: &str) {
+        let normalized = if value.trim().is_empty() {
+            "Default".to_string()
+        } else {
+            value.trim().to_string()
+        };
+        self.active_profile.store(Arc::new(normalized));
     }
 
     pub fn add_rule(&self, mut rule: BandwidthRule) -> Result<BandwidthRule, RuleError> {
@@ -402,9 +419,10 @@ impl RuleEngine {
     ) -> Option<BandwidthRule> {
         let rules = self.snapshot.load();
         let network = self.network_arc();
+        let active_profile = self.active_profile();
         let now = (self.utc_now)();
         for rule in rules.iter() {
-            if rule.is_active_at(now, network.as_deref())
+            if rule.is_active_for(now, network.as_deref(), &active_profile)
                 && rule.matches_process_services(process_name, process_path, services)
             {
                 return Some(rule.clone());
@@ -423,10 +441,11 @@ impl RuleEngine {
     ) -> Option<BandwidthRule> {
         let rules = self.snapshot.load();
         let network = self.network_arc();
+        let active_profile = self.active_profile();
         let now = (self.utc_now)();
         for rule in rules.iter() {
             if !rule.has_connection_filters()
-                && rule.is_active_at(now, network.as_deref())
+                && rule.is_active_for(now, network.as_deref(), &active_profile)
                 && rule.matches_process_services(process_name, process_path, services)
             {
                 return Some(rule.clone());
@@ -451,8 +470,10 @@ impl RuleEngine {
         head: Option<&FamilyHead>,
     ) -> bool {
         let rules = self.snapshot.load();
+        let active_profile = self.active_profile();
         rules.iter().any(|rule| {
             rule.enabled
+                && rule.applies_in_profile(Some(&active_profile))
                 && (rule.matches_process_services(process_name, process_path, services)
                     || (rule.include_children
                         && rule.covers(process_name, process_path, services, head)))
@@ -470,10 +491,11 @@ impl RuleEngine {
     ) -> Option<BandwidthRule> {
         let rules = self.snapshot.load();
         let network = self.network_arc();
+        let active_profile = self.active_profile();
         let now = (self.utc_now)();
         for rule in rules.iter() {
             if !rule.has_connection_filters()
-                && rule.is_active_at(now, network.as_deref())
+                && rule.is_active_for(now, network.as_deref(), &active_profile)
                 && rule.covers(process_name, process_path, services, head)
             {
                 return Some(rule.clone());
@@ -557,10 +579,11 @@ impl RuleEngine {
     ) -> Option<BandwidthRule> {
         let rules = self.snapshot.load();
         let network = self.network_arc();
+        let active_profile = self.active_profile();
         let now = (self.utc_now)();
         let scope = remote_address.map(|address| traffic_scope::scope_of(*address, loopback, past_a_link));
         for rule in rules.iter() {
-            if rule.is_active_at(now, network.as_deref())
+            if rule.is_active_for(now, network.as_deref(), &active_profile)
                 && rule.covers(process_name, process_path, services, head)
                 && rule.matches_connection_in_scope(remote_address, remote_port, protocol, scope)
                 && rule.matches_country(country_code)
@@ -1313,8 +1336,8 @@ mod tests {
         let mut r = rule("steam");
         r.metered_only = true;
         let saved = engine.add_rule(r).unwrap();
-        let unmetered = NetworkState { metered: false, network_names: vec![] };
-        let metered = NetworkState { metered: true, network_names: vec![] };
+        let unmetered = NetworkState { metered_by_user: None, metered: false, network_names: vec![] };
+        let metered = NetworkState { metered_by_user: None, metered: true, network_names: vec![] };
         engine.set_network(Some(unmetered));
         assert!(engine.find_matching_rule("steam", None, None).is_none());
         assert!(engine.has_rule_for("steam", None, None));

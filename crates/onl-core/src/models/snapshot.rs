@@ -39,6 +39,12 @@ pub struct TrafficUsageDelta {
     pub total_bytes_received: i64,
     #[serde(default)]
     pub total_bytes_sent: i64,
+    /// How fast the internet line ran over the interval, on average. 0 when that says nothing about
+    /// the line: too short an interval, or the whole-PC limit was holding it.
+    #[serde(default)]
+    pub line_download_bytes_per_second: i64,
+    #[serde(default)]
+    pub line_upload_bytes_per_second: i64,
 }
 
 impl Default for TrafficUsageDelta {
@@ -48,6 +54,8 @@ impl Default for TrafficUsageDelta {
             processes: Vec::new(),
             total_bytes_received: 0,
             total_bytes_sent: 0,
+            line_download_bytes_per_second: 0,
+            line_upload_bytes_per_second: 0,
         }
     }
 }

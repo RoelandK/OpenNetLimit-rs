@@ -185,8 +185,8 @@ mod tests {
         let v = version.clone();
         let read: ReadFn = Arc::new(move || {
             Ok(match v.load(Ordering::SeqCst) {
-                0 => NetworkState { metered: false, network_names: vec!["Home WiFi".into()] },
-                _ => NetworkState { metered: true, network_names: vec!["Home WiFi".into()] },
+                0 => NetworkState { metered_by_user: None, metered: false, network_names: vec!["Home WiFi".into()] },
+                _ => NetworkState { metered_by_user: None, metered: true, network_names: vec!["Home WiFi".into()] },
             })
         });
         let watcher = NetworkWatcher::with_reader(read, StdDuration::from_millis(20), false);
@@ -211,7 +211,7 @@ mod tests {
         let c = calls.clone();
         let read: ReadFn = Arc::new(move || {
             if c.fetch_add(1, Ordering::SeqCst) == 0 {
-                Ok(NetworkState { metered: false, network_names: vec!["Office".into()] })
+                Ok(NetworkState { metered_by_user: None, metered: false, network_names: vec!["Office".into()] })
             } else {
                 Err("boom".to_string())
             }
@@ -226,7 +226,7 @@ mod tests {
         let version = Arc::new(AtomicUsize::new(0));
         let v = version.clone();
         let read: ReadFn = Arc::new(move || {
-            Ok(NetworkState { metered: v.load(Ordering::SeqCst) > 0, network_names: vec![] })
+            Ok(NetworkState { metered_by_user: None, metered: v.load(Ordering::SeqCst) > 0, network_names: vec![] })
         });
         let watcher = NetworkWatcher::with_reader(read, StdDuration::from_millis(40), true);
         assert!(!watcher.current().unwrap().metered);
