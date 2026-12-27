@@ -8,6 +8,7 @@
 
 mod actions;
 mod app;
+mod app_info;
 mod demo;
 mod engine_pause;
 mod format;
@@ -20,8 +21,12 @@ mod process_sort;
 mod process_view;
 mod rules_view;
 mod settings;
+mod single_instance;
 mod sink;
+mod speed;
+mod speed_window;
 mod table_columns;
+mod toast;
 mod tray;
 mod ui;
 mod win_ffi;
@@ -29,6 +34,12 @@ mod window_fit;
 mod worker;
 
 fn main() -> eframe::Result {
+    // Crash log next to the settings, written whenever a panic happens.
+    settings::install_panic_hook();
+    // One window per user and elevation level; a second launch brings the first one to the front.
+    let Some(guard) = single_instance::acquire(win_ffi::is_admin()) else {
+        return Ok(());
+    };
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([window_fit::DEFAULT_WIDTH, window_fit::DEFAULT_HEIGHT])
@@ -40,6 +51,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "OpenNetLimit",
         options,
-        Box::new(|cc| Ok(Box::new(app::OnlApp::new(cc)) as Box<dyn eframe::App>)),
+        Box::new(move |cc| Ok(Box::new(app::OnlApp::new(cc, guard)) as Box<dyn eframe::App>)),
     )
 }

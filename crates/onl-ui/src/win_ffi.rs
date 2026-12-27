@@ -57,6 +57,51 @@ mod imp {
         }
     }
 
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegQueryValueExW(
+            key: Handle,
+            value_name: *const u16,
+            reserved: *mut Dword,
+            value_type: *mut Dword,
+            data: *mut u8,
+            data_size: *mut Dword,
+        ) -> i32;
+    }
+
+    /// Windows' Accessibility text size slider (100 to 225), or 100 when it was never moved or
+    /// can't be read.
+    pub fn system_text_scale_percent() -> u32 {
+        const HKEY_CURRENT_USER: Handle = 0x8000_0001u32 as usize as Handle;
+        const KEY_READ: Dword = 0x20019;
+        let sub_key = wide(r"Software\Microsoft\Accessibility");
+        let value_name = wide("TextScaleFactor");
+        let mut key: Handle = std::ptr::null_mut();
+        let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, sub_key.as_ptr(), 0, KEY_READ, &mut key) };
+        if rc != 0 {
+            return 100;
+        }
+        let mut data: u32 = 0;
+        let mut size: Dword = 4;
+        let mut kind: Dword = 0;
+        let ok = unsafe {
+            RegQueryValueExW(
+                key,
+                value_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut kind,
+                &mut data as *mut u32 as *mut u8,
+                &mut size,
+            )
+        };
+        unsafe { RegCloseKey(key) };
+        if ok == 0 && (100..=400).contains(&data) {
+            data
+        } else {
+            100
+        }
+    }
+
     #[link(name = "shell32")]
     extern "system" {
         fn ShellExecuteW(
@@ -194,6 +239,11 @@ mod imp {
     pub fn system_language_tag() -> &'static str {
         "en"
     }
+    pub fn system_text_scale_percent() -> u32 {
+        100
+    }
 }
 
-pub use imp::{is_admin, open_url, relaunch_as_admin, service_installed, system_language_tag};
+pub use imp::{
+    is_admin, open_url, relaunch_as_admin, service_installed, system_language_tag, system_text_scale_percent,
+};

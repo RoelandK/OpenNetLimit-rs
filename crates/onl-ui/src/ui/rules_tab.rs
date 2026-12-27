@@ -3,6 +3,7 @@
 use crate::app::{ImportTextState, OnlApp, RuleEditorState, AlertEditorState, UndoEntry};
 use crate::localization::{format as tr, text};
 use crate::rules_view;
+use crate::speed;
 use crate::ui::{self, cell, compact_button, primary_button, section_title, subtitle, subtitle_wrapped};
 use crate::worker::Job;
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Id, Layout, Margin, RichText, ScrollArea, Sense, Stroke, Ui};
@@ -16,26 +17,30 @@ struct RuleWidths {
     schedule: f32,
     network: f32,
     group: f32,
+    note: f32,
     quota: f32,
     state: f32,
     show_network: bool,
     show_group: bool,
+    show_note: bool,
     show_quota: bool,
 }
 
-fn rule_widths(total: f32) -> RuleWidths {
-    let state = 36.0;
+fn rule_widths(total: f32, any_note: bool) -> RuleWidths {
+    let state = 54.0;
     let action = 54.0;
-    let name = 96.0;
-    let limit = 126.0;
-    let schedule = 112.0;
+    let name = 112.0;
+    let limit = 150.0;
+    let schedule = 118.0;
     let network = 84.0;
     let group = 56.0;
     let quota = 112.0;
-    let show_network = total >= 760.0;
-    let show_group = total >= 700.0;
-    let show_quota = total >= 640.0;
-    let mut fixed = state + action + name + limit + schedule;
+    let show_note = any_note;
+    let note = if show_note { 118.0 } else { 0.0 };
+    let show_network = total >= 780.0;
+    let show_group = total >= 720.0;
+    let show_quota = total >= 660.0;
+    let mut fixed = state + action + name + limit + schedule + note;
     if show_network {
         fixed += network;
     }
@@ -53,10 +58,12 @@ fn rule_widths(total: f32) -> RuleWidths {
         schedule,
         network,
         group,
+        note,
         quota,
         state,
         show_network,
         show_group,
+        show_note,
         show_quota,
     }
 }
@@ -193,7 +200,9 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                 ui.add_space(2.0);
 
                 let total_w = (ui.available_width() - 14.0).max(560.0);
-                let c = rule_widths(total_w);
+                let any_note = app.rules.iter().any(|r| r.note.as_deref().is_some_and(|n| !n.trim().is_empty()));
+                let c = rule_widths(total_w, any_note);
+                let now = chrono::Utc::now();
                 let list_h = ui.available_height().max(80.0);
                 ScrollArea::vertical().id_salt("rules_list_scroll").auto_shrink([false, false]).max_height(list_h).show(ui, |ui| {
                     if app.rules_loaded && app.rules.is_empty() {
@@ -232,6 +241,9 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                                 if c.show_group {
                                     header(ui, c.group, "Column_Group");
                                 }
+                                if c.show_note {
+                                    header(ui, c.note, "Rules_ColumnNote");
+                                }
                                 if c.show_quota {
                                     header(ui, c.quota, "Column_Quota");
                                 }
@@ -244,13 +256,30 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                             let alt = vis_index % 2 == 1;
                             let selected = app.selected_rule == Some(rule.id);
                             let fill = if selected { p.selection } else if alt { p.grid_alt } else { p.grid_bg };
-                            let target = rules_view::target_of(lang, rule);
-                            let limit = rules_view::limit_and_priority_of(lang, rule);
+                            let raw_target = rules_view::target_of(lang, rule);
+                            let missing = rules_view::program_not_found(rule);
+                            let mut target_parts: Vec<String> = vec![raw_target.clone()];
+                            if missing {
+                                target_parts.push(text(lang, "Rules_ProgramNotFound"));
+                            }
+                            target_parts.extend(rules_view::rule_hints(lang, rule));
+                            let target = target_parts.join(" · ");
+                            let target_color = if missing { p.warning } else { p.text };
+                            let limit = rules_view::limit_and_priority_of_unit(lang, rule, app.speed_unit);
                             let schedule = rules_view::schedule_of(lang, rule.schedule.as_ref());
                             let network = rules_view::network_of(lang, rule);
                             let group = rule.group_name.clone().unwrap_or_default();
+                            let note = rule.note.clone().unwrap_or_default();
                             let quota = rules_view::quota_of(lang, rule.quota.as_ref(), app.quotas.get(&rule.id));
-                            let state = rules_view::state_of(lang, rule.enabled);
+                            let expired = rules_view::is_expired(rule, now);
+                            let state = rules_view::state_of_rule(lang, rule, now);
+                            let state_color = if expired {
+                                p.warning
+                            } else if rule.enabled {
+                                p.text
+                            } else {
+                                p.muted
+                            };
                             let row = Frame::new()
                                 .fill(fill)
                                 .inner_margin(Margin::symmetric(4, 4))
@@ -264,7 +293,7 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                                                 ui::ellipsis_label(ui, value, color, 12.0);
                                             });
                                         };
-                                        text_cell(ui, c.target, &target, p.text);
+                                        text_cell(ui, c.target, &target, target_color);
                                         text_cell(ui, c.name, &rule.name, p.text);
                                         text_cell(ui, c.action, &rules_view::action_name(lang, rule.action), p.text);
                                         text_cell(ui, c.limit, &limit, p.muted);
@@ -275,15 +304,13 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                                         if c.show_group {
                                             text_cell(ui, c.group, &group, p.muted);
                                         }
+                                        if c.show_note {
+                                            text_cell(ui, c.note, &note, p.muted);
+                                        }
                                         if c.show_quota {
                                             text_cell(ui, c.quota, &quota, p.muted);
                                         }
-                                        text_cell(
-                                            ui,
-                                            c.state,
-                                            &state,
-                                            if rule.enabled { p.text } else { p.muted },
-                                        );
+                                        text_cell(ui, c.state, &state, state_color);
                                     });
                                 });
                             if selected {
@@ -406,7 +433,7 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                             let name = rules_view::alert_name(lang, alert);
                             let target = rules_view::alert_target(lang, alert);
                             let direction = rules_view::direction_name(lang, alert.direction);
-                            let threshold = onl_core::format_rate(alert.threshold_bytes_per_second);
+                            let threshold = speed::format_rate(alert.threshold_bytes_per_second, app.speed_unit);
                             let cooldown = rules_view::alert_cooldown(lang, alert.cooldown_seconds);
                             let state = rules_view::state_of(lang, alert.enabled);
                             let row = Frame::new()
@@ -461,12 +488,12 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
         app.selected_rule = None;
     }
     if add_rule && can_edit {
-        app.rule_editor = Some(RuleEditorState::new(None));
+        app.rule_editor = Some(RuleEditorState::new(None, app.speed_unit));
     }
     if let Some(rule) = edit_rule {
         let id = rule.id;
         app.selected_rule = Some(id);
-        app.rule_editor = Some(RuleEditorState::new(Some(rule)));
+        app.rule_editor = Some(RuleEditorState::new(Some(rule), app.speed_unit));
     }
     if let Some((rule, enabled)) = toggle_rule {
         let target = rules_view::target_of(lang, &rule);
@@ -484,11 +511,11 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
         app.send(Job::DeleteRule { rule });
     }
     if add_alert && can_edit {
-        app.alert_editor = Some(AlertEditorState::new(None));
+        app.alert_editor = Some(AlertEditorState::new(None, app.speed_unit));
     }
     if let Some(alert) = edit_alert {
         app.selected_alert = Some(alert.id);
-        app.alert_editor = Some(AlertEditorState::new(Some(alert)));
+        app.alert_editor = Some(AlertEditorState::new(Some(alert), app.speed_unit));
     }
     if let Some((alert, name)) = delete_alert {
         let command = format!(

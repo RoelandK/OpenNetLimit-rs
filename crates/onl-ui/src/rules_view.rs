@@ -1,19 +1,22 @@
 //! Pure rule/alert editor drafts and display helpers, ported from `RuleDraft.cs` and
 //! `RulesViewModel.cs` (`RuleRow`, `AlertRow`).
 
-use crate::format::{self, BYTES_PER_KB, BYTES_PER_MB};
+use crate::format::{self, BYTES_PER_KB};
 use crate::localization::{format as tr, format_owned, text, Lang};
+use crate::process_view::is_host_program;
+use crate::speed::{self, RateDisplayUnit};
 use chrono::Timelike;
 use onl_core::models::{
-    BandwidthAlertRule, BandwidthRule, DayOfWeek, PortFilter, QuotaAction, QuotaConfig, QuotaPeriod,
-    RuleAction, RuleDirection, RuleSchedule, TimeOfDay, TrafficPriority,
+    BandwidthAlertRule, BandwidthRule, DayOfWeek, PortFilter, PortFilterProblem, QuotaAction, QuotaConfig,
+    QuotaPeriod, RuleAction, RuleDirection, RuleSchedule, ScheduleHours, TimeOfDay, TrafficPriority,
+    TrafficScope,
 };
 use serde::Deserialize;
 
 pub const DEFAULT_THROTTLE_BYTES_PER_SECOND: i64 = 10 * BYTES_PER_KB;
 pub const DEFAULT_WARNING_PERCENT: i32 = 80;
 
-/// The editor field an error is about, so the dialog can mark it.
+/// The editor field an error is about, so the dialog can mark it and open its section.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DraftField {
     None,
@@ -25,6 +28,61 @@ pub enum DraftField {
     End,
     Quota,
     Throttle,
+    Note,
+    Scope,
+    Port,
+    MoreHours,
+}
+
+/// The collapsible sections of the rule form.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RuleSection {
+    Schedule,
+    Connections,
+    Networks,
+    DataCap,
+    Grouping,
+}
+
+impl RuleSection {
+    pub const ALL: [RuleSection; 5] = [
+        RuleSection::Schedule,
+        RuleSection::Connections,
+        RuleSection::Networks,
+        RuleSection::DataCap,
+        RuleSection::Grouping,
+    ];
+
+    pub fn title_key(self) -> &'static str {
+        match self {
+            RuleSection::Schedule => "RuleEditor_SectionSchedule",
+            RuleSection::Connections => "RuleEditor_SectionConnections",
+            RuleSection::Networks => "RuleEditor_SectionNetworks",
+            RuleSection::DataCap => "RuleEditor_SectionDataCap",
+            RuleSection::Grouping => "RuleEditor_SectionGrouping",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            RuleSection::Schedule => 0,
+            RuleSection::Connections => 1,
+            RuleSection::Networks => 2,
+            RuleSection::DataCap => 3,
+            RuleSection::Grouping => 4,
+        }
+    }
+}
+
+/// Which section holds a field, so saving with a mistake in a closed section opens it.
+pub fn section_of_field(field: DraftField) -> Option<RuleSection> {
+    match field {
+        DraftField::Start | DraftField::End | DraftField::MoreHours => Some(RuleSection::Schedule),
+        DraftField::Scope | DraftField::Port => Some(RuleSection::Connections),
+        DraftField::Quota | DraftField::Throttle => Some(RuleSection::DataCap),
+        DraftField::Note => Some(RuleSection::Grouping),
+        _ => None,
+    }
 }
 
 /// The rule editor's fields as the user typed them.
@@ -39,13 +97,23 @@ pub struct RuleDraft {
     pub traffic_priority: TrafficPriority,
     pub download_kbps: String,
     pub upload_kbps: String,
+    /// The unit the speed boxes and the default throttle use (from Settings).
+    pub rate_unit: RateDisplayUnit,
     pub schedule_start: String,
     pub schedule_end: String,
+    /// Extra stretches of the day beside the main hours ("Add hours").
+    pub more_hours: Vec<(String, String)>,
     /// Checked days, indexed Sunday = 0. None checked means every day.
     pub days: [bool; 7],
     pub metered_only: bool,
     pub network_names: String,
     pub group_name: String,
+    pub note: String,
+    pub traffic_scope: TrafficScope,
+    pub skip_pc_limit: bool,
+    pub limit_each_process: bool,
+    pub include_children: bool,
+    pub port_filter: String,
     pub enabled: bool,
     pub has_quota: bool,
     pub quota_megabytes: String,
@@ -65,12 +133,20 @@ impl Default for RuleDraft {
             traffic_priority: TrafficPriority::Normal,
             download_kbps: "0".into(),
             upload_kbps: "0".into(),
+            rate_unit: RateDisplayUnit::BytesPerSecond,
             schedule_start: String::new(),
             schedule_end: String::new(),
+            more_hours: Vec::new(),
             days: [false; 7],
             metered_only: false,
             network_names: String::new(),
             group_name: String::new(),
+            note: String::new(),
+            traffic_scope: TrafficScope::All,
+            skip_pc_limit: false,
+            limit_each_process: false,
+            include_children: false,
+            port_filter: String::new(),
             enabled: true,
             has_quota: false,
             quota_megabytes: "1024".into(),
@@ -82,7 +158,20 @@ impl Default for RuleDraft {
 }
 
 impl RuleDraft {
+    /// A blank draft for the chosen speed unit (`10 KB/s` or `80 Kbps` default throttle).
+    pub fn new_for_unit(unit: RateDisplayUnit) -> Self {
+        Self {
+            rate_unit: unit,
+            throttle_kbps: if unit.is_bits() { "80".into() } else { "10".into() },
+            ..Default::default()
+        }
+    }
+
     pub fn from_rule(rule: &BandwidthRule) -> Self {
+        Self::from_rule_unit(rule, RateDisplayUnit::BytesPerSecond)
+    }
+
+    pub fn from_rule_unit(rule: &BandwidthRule, unit: RateDisplayUnit) -> Self {
         let mut draft = RuleDraft {
             name: rule.name.clone(),
             process_name: rule.process_name.clone().unwrap_or_default(),
@@ -90,24 +179,43 @@ impl RuleDraft {
             service_name: rule.service_name.clone().unwrap_or_default(),
             action: rule.action,
             traffic_priority: rule.traffic_priority,
+            rate_unit: unit,
             // Show what the engine applies: a direction the rule leaves out isn't limited.
-            download_kbps: format::units(
+            download_kbps: speed::limit_box_text(
                 if rule.direction == RuleDirection::Upload { 0 } else { rule.download_bytes_per_second },
-                BYTES_PER_KB,
-            )
-            .to_string(),
-            upload_kbps: format::units(
+                unit,
+            ),
+            upload_kbps: speed::limit_box_text(
                 if rule.direction == RuleDirection::Download { 0 } else { rule.upload_bytes_per_second },
-                BYTES_PER_KB,
-            )
-            .to_string(),
+                unit,
+            ),
             schedule_start: rule.schedule.as_ref().and_then(|s| s.start_time).map(format_time).unwrap_or_default(),
             schedule_end: rule.schedule.as_ref().and_then(|s| s.end_time).map(format_time).unwrap_or_default(),
+            more_hours: rule
+                .schedule
+                .as_ref()
+                .and_then(|s| s.more_hours.clone())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|h| {
+                    (
+                        h.start_time.map(format_time).unwrap_or_default(),
+                        h.end_time.map(format_time).unwrap_or_default(),
+                    )
+                })
+                .collect(),
             metered_only: rule.metered_only,
             network_names: rule.network_names.clone().unwrap_or_default().join("\n"),
             group_name: rule.group_name.clone().unwrap_or_default(),
+            note: rule.note.clone().unwrap_or_default(),
+            traffic_scope: rule.traffic_scope,
+            skip_pc_limit: rule.skip_pc_limit,
+            limit_each_process: rule.limit_each_process,
+            include_children: rule.include_children,
+            port_filter: rule.remote_port_filter.as_ref().map(|p| p.text().to_string()).unwrap_or_default(),
             enabled: rule.enabled,
             has_quota: rule.quota.is_some(),
+            throttle_kbps: if unit.is_bits() { "80".into() } else { "10".into() },
             ..RuleDraft::default()
         };
         if let Some(schedule) = &rule.schedule {
@@ -116,12 +224,35 @@ impl RuleDraft {
             }
         }
         if let Some(quota) = &rule.quota {
-            draft.quota_megabytes = format::units(quota.limit_bytes, BYTES_PER_MB).to_string();
+            draft.quota_megabytes = speed::format_data_size(quota.limit_bytes);
             draft.quota_period = quota.period;
             draft.quota_action = quota.on_exceeded;
-            draft.throttle_kbps = format::units(quota.throttle_bytes_per_second, BYTES_PER_KB).to_string();
+            if quota.throttle_bytes_per_second > 0 {
+                draft.throttle_kbps = speed::limit_box_text(quota.throttle_bytes_per_second, unit);
+            }
         }
         draft
+    }
+
+    /// The program only runs other apps (Java, Python, Node.js, .NET, PowerShell, WebView2), so
+    /// its processes always get the whole limit: the box is ticked and can't be changed.
+    pub fn forces_each_process(&self) -> bool {
+        let path = self.process_path.trim().trim_matches('"');
+        !self.process_name.trim().is_empty()
+            && self.service_name.trim().is_empty()
+            && is_host_program(&self.process_name, if path.is_empty() { None } else { Some(path) })
+            || (!path.is_empty() && self.service_name.trim().is_empty() && is_host_program("", Some(path)))
+    }
+
+    /// Whether this rule can cover the programs its program starts (not a service, not a shell program).
+    pub fn can_include_children(&self) -> bool {
+        let temp = BandwidthRule {
+            process_name: Some(self.process_name.trim().to_string()),
+            process_path: Some(self.process_path.trim().trim_matches('"').to_string()),
+            service_name: if self.service_name.trim().is_empty() { None } else { Some(self.service_name.trim().to_string()) },
+            ..BandwidthRule::default()
+        };
+        temp.can_include_children()
     }
 
     /// Checks the fields and builds the rule, starting from `original` when editing.
@@ -136,6 +267,9 @@ impl RuleDraft {
         }
         if !service_name.is_empty() && (!process_name.is_empty() || !process_path.is_empty()) {
             return Err(("RuleEditor_ServiceAlone", DraftField::Service));
+        }
+        if self.note.chars().count() > BandwidthRule::MAX_NOTE_LENGTH {
+            return Err(("RuleEditor_NoteTooLong", DraftField::Note));
         }
 
         rule.name = self.name.trim().to_string();
@@ -157,9 +291,34 @@ impl RuleDraft {
         rule.enabled = self.enabled;
         let group = self.group_name.trim();
         rule.group_name = if group.is_empty() { None } else { Some(group.to_string()) };
+        rule.note = Some(self.note.clone());
+        rule.normalize_note();
         rule.metered_only = self.metered_only;
+        rule.traffic_scope = self.traffic_scope;
+        rule.skip_pc_limit = self.skip_pc_limit && self.action != RuleAction::Block;
+        let each_process = self.limit_each_process || self.forces_each_process();
+        rule.limit_each_process = each_process && (self.action == RuleAction::Limit || original.is_some_and(|o| o.action == RuleAction::Limit));
+        rule.include_children = self.include_children && rule.can_include_children();
         let networks = network_lines(&self.network_names);
         rule.network_names = if networks.is_empty() { None } else { Some(networks) };
+
+        // Remote port filter as typed: one port, a range or a list.
+        let port_text = self.port_filter.trim();
+        if port_text.is_empty() {
+            rule.remote_port_filter = None;
+        } else {
+            let parsed = PortFilter::parse(port_text);
+            if parsed.problem() != PortFilterProblem::None {
+                let key = match parsed.problem() {
+                    PortFilterProblem::Missing => "RuleEditor_PortMissing",
+                    PortFilterProblem::OutOfRange => "RuleEditor_PortOutOfRange",
+                    PortFilterProblem::Backwards => "RuleEditor_PortBackwards",
+                    PortFilterProblem::NotAPort | PortFilterProblem::None => "RuleEditor_BadPort",
+                };
+                return Err((key, DraftField::Port));
+            }
+            rule.remote_port_filter = Some(parsed);
+        }
 
         if self.action == RuleAction::Limit {
             let original_down = match original {
@@ -170,9 +329,9 @@ impl RuleDraft {
                 Some(o) if o.direction != RuleDirection::Download => o.upload_bytes_per_second,
                 _ => 0,
             };
-            let down = format::try_bytes(&self.download_kbps, BYTES_PER_KB, original_down)
+            let down = speed::try_bytes(&self.download_kbps, self.rate_unit, original_down)
                 .ok_or(("RuleEditor_BadNumber", DraftField::Download))?;
-            let up = format::try_bytes(&self.upload_kbps, BYTES_PER_KB, original_up)
+            let up = speed::try_bytes(&self.upload_kbps, self.rate_unit, original_up)
                 .ok_or(("RuleEditor_BadNumber", DraftField::Upload))?;
             // With a data cap, no speed limit is fine: the rule only acts once the cap runs out.
             if down == 0 && up == 0 && !self.has_quota {
@@ -190,13 +349,37 @@ impl RuleDraft {
             .ok_or(("RuleEditor_BadTime", DraftField::Start))?;
         let end_time = read_time(&self.schedule_end, old_end)
             .ok_or(("RuleEditor_BadTime", DraftField::End))?;
+        let mut more_hours: Vec<ScheduleHours> = Vec::new();
+        for (idx, (from_text, to_text)) in self.more_hours.iter().enumerate() {
+            if from_text.trim().is_empty() && to_text.trim().is_empty() {
+                continue;
+            }
+            let old_more = old_schedule.and_then(|s| s.more_hours.as_ref()).and_then(|list| list.get(idx));
+            let from = read_time(from_text, old_more.and_then(|h| h.start_time))
+                .ok_or(("RuleEditor_BadTime", DraftField::MoreHours))?;
+            let to = read_time(to_text, old_more.and_then(|h| h.end_time))
+                .ok_or(("RuleEditor_BadTime", DraftField::MoreHours))?;
+            match (from, to) {
+                (Some(from), Some(to)) => more_hours.push(ScheduleHours { start_time: Some(from), end_time: Some(to) }),
+                _ => return Err(("RuleEditor_BadTime", DraftField::MoreHours)),
+            }
+        }
         // A time window needs both ends. A lone time the rule already had is left as it was.
-        if start_time.is_some() != end_time.is_some() && (start_time != old_start || end_time != old_end) {
+        if start_time.is_some() != end_time.is_some()
+            && (start_time != old_start || end_time != old_end || !more_hours.is_empty())
+        {
             return Err((
                 "RuleEditor_BadTime",
                 if start_time.is_none() { DraftField::Start } else { DraftField::End },
             ));
         }
+        // The first hours were emptied, so the next ones take their place.
+        let (start_time, end_time) = if start_time.is_none() && !more_hours.is_empty() {
+            let first = more_hours.remove(0);
+            (first.start_time, first.end_time)
+        } else {
+            (start_time, end_time)
+        };
         let days: Vec<DayOfWeek> = (0..7)
             .filter(|i| self.days[*i])
             .map(|i| day_from_index(i as i32))
@@ -207,7 +390,7 @@ impl RuleDraft {
             Some(RuleSchedule {
                 start_time,
                 end_time,
-                more_hours: None,
+                more_hours: if more_hours.is_empty() { None } else { Some(more_hours) },
                 active_days: if days.is_empty() { None } else { Some(days) },
             })
         };
@@ -218,14 +401,17 @@ impl RuleDraft {
         }
 
         let old_quota = original.and_then(|o| o.quota.as_ref());
-        let quota_bytes = format::try_bytes(&self.quota_megabytes, BYTES_PER_MB, old_quota.map(|q| q.limit_bytes).unwrap_or(0))
+        let quota_bytes = speed::try_data_size(&self.quota_megabytes, old_quota.map(|q| q.limit_bytes).unwrap_or(0))
             .filter(|v| *v != 0)
             .ok_or(("RuleEditor_NeedQuota", DraftField::Quota))?;
         let mut throttle = old_quota.map(|q| q.throttle_bytes_per_second).unwrap_or(DEFAULT_THROTTLE_BYTES_PER_SECOND);
         if self.quota_action == QuotaAction::Throttle {
-            throttle = format::try_bytes(&self.throttle_kbps, BYTES_PER_KB, throttle)
+            throttle = speed::try_bytes(&self.throttle_kbps, self.rate_unit, throttle)
                 .filter(|v| *v != 0)
-                .ok_or(("RuleEditor_NeedThrottle", DraftField::Throttle))?;
+                .ok_or((
+                    if self.rate_unit.is_bits() { "RuleEditor_NeedThrottleBits" } else { "RuleEditor_NeedThrottle" },
+                    DraftField::Throttle,
+                ))?;
         }
         rule.quota = Some(QuotaConfig {
             limit_bytes: quota_bytes,
@@ -339,6 +525,7 @@ pub struct AlertDraft {
     pub process_path: String,
     pub direction: RuleDirection,
     pub threshold_kbps: String,
+    pub rate_unit: RateDisplayUnit,
     pub cooldown_minutes: String,
     pub enabled: bool,
 }
@@ -351,6 +538,7 @@ impl Default for AlertDraft {
             process_path: String::new(),
             direction: RuleDirection::Both,
             threshold_kbps: "1024".into(),
+            rate_unit: RateDisplayUnit::BytesPerSecond,
             cooldown_minutes: "5".into(),
             enabled: true,
         }
@@ -358,13 +546,26 @@ impl Default for AlertDraft {
 }
 
 impl AlertDraft {
+    pub fn new_for_unit(unit: RateDisplayUnit) -> Self {
+        Self {
+            rate_unit: unit,
+            threshold_kbps: if unit.is_bits() { "8000".into() } else { "1024".into() },
+            ..Default::default()
+        }
+    }
+
     pub fn from_alert(alert: &BandwidthAlertRule) -> Self {
+        Self::from_alert_unit(alert, RateDisplayUnit::BytesPerSecond)
+    }
+
+    pub fn from_alert_unit(alert: &BandwidthAlertRule, unit: RateDisplayUnit) -> Self {
         Self {
             name: alert.name.clone(),
             process_name: alert.process_name.clone().unwrap_or_default(),
             process_path: alert.process_path.clone().unwrap_or_default(),
             direction: alert.direction,
-            threshold_kbps: format::units(alert.threshold_bytes_per_second, BYTES_PER_KB).to_string(),
+            threshold_kbps: speed::limit_box_text(alert.threshold_bytes_per_second, unit),
+            rate_unit: unit,
             cooldown_minutes: format::units(alert.cooldown_seconds as i64, 60).to_string(),
             enabled: alert.enabled,
         }
@@ -372,9 +573,9 @@ impl AlertDraft {
 
     /// Builds the alert, or returns the resource key saying what's wrong.
     pub fn build(&self, original: Option<&BandwidthAlertRule>) -> Result<BandwidthAlertRule, &'static str> {
-        let threshold = format::try_bytes(
+        let threshold = speed::try_bytes(
             &self.threshold_kbps,
-            BYTES_PER_KB,
+            self.rate_unit,
             original.map(|a| a.threshold_bytes_per_second).unwrap_or(0),
         )
         .filter(|v| *v != 0)
@@ -435,14 +636,18 @@ pub fn target_of(lang: Lang, rule: &BandwidthRule) -> String {
 
 /// The rates a Limit rule holds the app to, in the directions it limits.
 pub fn limit_of(lang: Lang, rule: &BandwidthRule) -> String {
+    limit_of_unit(lang, rule, RateDisplayUnit::BytesPerSecond)
+}
+
+pub fn limit_of_unit(lang: Lang, rule: &BandwidthRule, unit: RateDisplayUnit) -> String {
     let down = if rule.direction == RuleDirection::Upload { 0 } else { rule.download_bytes_per_second };
     let up = if rule.direction == RuleDirection::Download { 0 } else { rule.upload_bytes_per_second };
     let mut parts: Vec<String> = Vec::new();
     if down > 0 {
-        parts.push(format!("↓ {}", onl_core::format_rate(down)));
+        parts.push(format!("↓ {}", speed::format_rate(down, unit)));
     }
     if up > 0 {
-        parts.push(format!("↑ {}", onl_core::format_rate(up)));
+        parts.push(format!("↑ {}", speed::format_rate(up, unit)));
     }
     if parts.is_empty() {
         text(lang, "Limit_None")
@@ -465,14 +670,78 @@ pub fn priority_name(lang: Lang, priority: TrafficPriority) -> String {
 
 /// The Limit column: a Limit rule's rates, then the priority when it isn't Normal.
 pub fn limit_and_priority_of(lang: Lang, rule: &BandwidthRule) -> String {
+    limit_and_priority_of_unit(lang, rule, RateDisplayUnit::BytesPerSecond)
+}
+
+pub fn limit_and_priority_of_unit(lang: Lang, rule: &BandwidthRule, unit: RateDisplayUnit) -> String {
     let mut parts: Vec<String> = Vec::new();
     if rule.action == RuleAction::Limit {
-        parts.push(limit_of(lang, rule));
+        parts.push(limit_of_unit(lang, rule, unit));
     }
     if rule.action != RuleAction::Block && rule.traffic_priority != TrafficPriority::Normal {
         parts.push(tr(lang, "Rules_PriorityNote", &[&priority_name(lang, rule.traffic_priority)]));
     }
     parts.join(" · ")
+}
+
+/// Whether a rule had an end time that has already passed.
+pub fn is_expired(rule: &BandwidthRule, now: chrono::DateTime<chrono::Utc>) -> bool {
+    rule.active_until.is_some_and(|until| until <= now)
+}
+
+/// The State column: Expired for a rule whose time has run out, else On/Off.
+pub fn state_of_rule(lang: Lang, rule: &BandwidthRule, now: chrono::DateTime<chrono::Utc>) -> String {
+    if is_expired(rule, now) {
+        text(lang, "Rules_Expired")
+    } else {
+        state_of(lang, rule.enabled)
+    }
+}
+
+/// The traffic side a rule covers: empty for all traffic, else Internet only / local network only.
+pub fn scope_of(lang: Lang, rule: &BandwidthRule) -> String {
+    match rule.traffic_scope {
+        TrafficScope::All => String::new(),
+        TrafficScope::Internet => text(lang, "Rules_ScopeInternet"),
+        TrafficScope::Local => text(lang, "Rules_ScopeLocal"),
+    }
+}
+
+/// The remote port filter as shown in the list, empty when there is none.
+pub fn port_of(rule: &BandwidthRule) -> String {
+    rule.remote_port_filter.as_ref().map(|p| p.text().to_string()).unwrap_or_default()
+}
+
+/// Short hints for the Program column (scope, port filter, each-process/skip-PC notes).
+pub fn rule_hints(lang: Lang, rule: &BandwidthRule) -> Vec<String> {
+    let mut hints: Vec<String> = Vec::new();
+    let scope = scope_of(lang, rule);
+    if !scope.is_empty() {
+        hints.push(scope);
+    }
+    let ports = port_of(rule);
+    if !ports.is_empty() {
+        hints.push(tr(lang, "Rules_PortHintShort", &[&ports]));
+    }
+    if rule.skip_pc_limit {
+        hints.push(text(lang, "Rules_SkipPcHintShort"));
+    }
+    if rule.limit_each_process || rule.action == RuleAction::Limit && rule_in_host(rule) {
+        hints.push(text(lang, "Rules_EachProcessHintShort"));
+    }
+    if rule.include_children {
+        hints.push(text(lang, "Rules_IncludeChildrenHintShort"));
+    }
+    hints
+}
+
+fn rule_in_host(rule: &BandwidthRule) -> bool {
+    if rule.service_name.is_some() {
+        return false;
+    }
+    let path = rule.process_path.as_deref();
+    rule.process_name.as_deref().is_some_and(|n| is_host_program(n, path))
+        || path.is_some_and(|p| is_host_program("", Some(p)))
 }
 
 pub fn action_name(lang: Lang, action: RuleAction) -> String {
@@ -538,6 +807,11 @@ pub fn schedule_of(lang: Lang, schedule: Option<&RuleSchedule>) -> String {
     if let (Some(start), Some(end)) = (schedule.start_time, schedule.end_time) {
         parts.push(tr(lang, "Rules_TimeRange", &[&format_time(start), &format_time(end)]));
     }
+    for hours in schedule.more_hours.iter().flatten() {
+        if let (Some(start), Some(end)) = (hours.start_time, hours.end_time) {
+            parts.push(tr(lang, "Rules_TimeRange", &[&format_time(start), &format_time(end)]));
+        }
+    }
     if !days.is_empty() {
         parts.push(days_of(lang, &days));
     }
@@ -579,6 +853,21 @@ pub fn quota_of(lang: Lang, quota: Option<&QuotaConfig>, usage: Option<&QuotaSta
         s.push_str(&text(lang, "Rules_QuotaUsedUp"));
     }
     s
+}
+
+/// Whether a rule names an exact program file that isn't on disk anymore (uninstalled or moved).
+/// Service rules, name-only rules and wildcard paths can't tell, so they're not missing.
+pub fn program_not_found(rule: &BandwidthRule) -> bool {
+    if rule.service_name.is_some() {
+        return false;
+    }
+    let Some(path) = rule.process_path.as_deref().map(str::trim).filter(|p| !p.is_empty()) else {
+        return false;
+    };
+    if path.contains('*') || path.contains('?') {
+        return false;
+    }
+    !std::path::Path::new(path).exists()
 }
 
 pub fn state_of(lang: Lang, enabled: bool) -> String {
@@ -631,6 +920,9 @@ pub fn matches_rule_filter(lang: Lang, rule: &BandwidthRule, needle: &str) -> bo
         rule.service_name.clone().unwrap_or_default(),
         rule.dns_domain_filter.clone().unwrap_or_default(),
         rule.remote_address_filter.clone().unwrap_or_default(),
+        rule.remote_port_filter.as_ref().map(|p| p.text().to_string()).unwrap_or_default(),
+        scope_of(lang, rule),
+        if is_expired(rule, chrono::Utc::now()) { text(lang, "Rules_Expired") } else { String::new() },
     ];
     fields
         .iter()
@@ -681,6 +973,111 @@ pub fn parse_import(text: &str) -> Result<Vec<serde_json::Value>, &'static str> 
         return Err("Rules_ImportNotList");
     }
     Ok(list)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Collapsible section summaries (what's set in a section while it's closed)
+// ---------------------------------------------------------------------------------------------
+
+fn join_summary(parts: &[String], when_empty: &str) -> String {
+    let used: Vec<&str> = parts.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    if used.is_empty() {
+        when_empty.to_string()
+    } else {
+        used.join(" · ")
+    }
+}
+
+fn hours_summary(lang: Lang, start: &str, end: &str) -> String {
+    let start = start.trim();
+    let end = end.trim();
+    if !start.is_empty() && !end.is_empty() {
+        tr(lang, "Rules_TimeRange", &[start, end])
+    } else {
+        format!("{start}{end}")
+    }
+}
+
+pub fn schedule_summary(lang: Lang, draft: &RuleDraft) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let main = hours_summary(lang, &draft.schedule_start, &draft.schedule_end);
+    if !main.is_empty() {
+        parts.push(main);
+    }
+    for (from, to) in &draft.more_hours {
+        let range = hours_summary(lang, from, to);
+        if !range.is_empty() {
+            parts.push(range);
+        }
+    }
+    let days: Vec<DayOfWeek> = (0..7).filter(|i| draft.days[*i]).map(|i| day_from_index(i as i32)).collect();
+    if !days.is_empty() {
+        parts.push(days_of(lang, &days));
+    }
+    join_summary(&parts, &text(lang, "Rules_Always"))
+}
+
+pub fn connections_summary(lang: Lang, draft: &RuleDraft) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    match draft.traffic_scope {
+        TrafficScope::All => {}
+        TrafficScope::Internet => parts.push(text(lang, "RuleEditor_ScopeInternet")),
+        TrafficScope::Local => parts.push(text(lang, "RuleEditor_ScopeLocal")),
+    }
+    let ports = draft.port_filter.trim();
+    if !ports.is_empty() {
+        parts.push(tr(lang, "Rules_PortHintShort", &[ports]));
+    }
+    join_summary(&parts, &text(lang, "RuleEditor_AllConnections"))
+}
+
+pub fn networks_summary(lang: Lang, draft: &RuleDraft) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if draft.metered_only {
+        parts.push(text(lang, "Rules_MeteredOnly"));
+    }
+    for name in network_lines(&draft.network_names) {
+        parts.push(name);
+    }
+    join_summary(&parts, &text(lang, "RuleEditor_AnyNetwork"))
+}
+
+pub fn data_cap_summary(lang: Lang, draft: &RuleDraft) -> String {
+    if !draft.has_quota {
+        return text(lang, "RuleEditor_NoCap");
+    }
+    let period = text(
+        lang,
+        match draft.quota_period {
+            QuotaPeriod::Daily => "RuleEditor_PeriodDaily",
+            QuotaPeriod::Weekly => "RuleEditor_PeriodWeekly",
+            QuotaPeriod::Monthly => "RuleEditor_PeriodMonthly",
+        },
+    );
+    format!("{} {period}", draft.quota_megabytes.trim())
+}
+
+pub fn grouping_summary(lang: Lang, draft: &RuleDraft) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !draft.name.trim().is_empty() {
+        parts.push(draft.name.trim().to_string());
+    }
+    if !draft.group_name.trim().is_empty() {
+        parts.push(draft.group_name.trim().to_string());
+    }
+    let note = draft.note.trim();
+    if !note.is_empty() {
+        let line = note.lines().next().unwrap_or("").trim();
+        let short: String = if line.chars().count() > 32 {
+            let mut s: String = line.chars().take(31).collect();
+            s.push('…');
+            s
+        } else {
+            line.to_string()
+        };
+        parts.push(short);
+    }
+    join_summary(&parts, &text(lang, "RuleEditor_NotSet"))
 }
 
 /// Formats the "The service turned that down: {0}" message.
@@ -800,7 +1197,7 @@ mod tests {
         assert_eq!(draft.schedule_end, "06:30");
         assert!(draft.days[1] && draft.days[5] && !draft.days[0]);
         assert!(draft.has_quota);
-        assert_eq!(draft.quota_megabytes, "2048");
+        assert_eq!(draft.quota_megabytes, "2 GiB");
         assert_eq!(draft.network_names, "Home WiFi\nCafe");
 
         let built = draft.build(Some(&rule)).unwrap();
@@ -1071,5 +1468,216 @@ mod tests {
         // The state matches in the UI language too ("Activada" / "Desactivada" in Spanish).
         assert!(matches_rule_filter(Lang::Es, &disabled, "desactivada"));
         assert!(matches_rule_filter(Lang::Es, &rule, "activada"));
+    }
+
+    #[test]
+    fn draft_round_trips_new_rule_fields() {
+        let mut rule = base_rule();
+        rule.note = Some("Keep downloads after five".into());
+        rule.traffic_scope = TrafficScope::Internet;
+        rule.skip_pc_limit = true;
+        rule.limit_each_process = true;
+        rule.include_children = true;
+        rule.remote_port_filter = Some(PortFilter::parse("80, 443, 8000-8100"));
+        rule.schedule = Some(RuleSchedule {
+            start_time: TimeOfDay::from_hms(8, 0, 0),
+            end_time: TimeOfDay::from_hms(12, 0, 0),
+            more_hours: Some(vec![ScheduleHours {
+                start_time: TimeOfDay::from_hms(13, 0, 0),
+                end_time: TimeOfDay::from_hms(17, 0, 0),
+            }]),
+            active_days: None,
+        });
+        rule.quota = Some(QuotaConfig { limit_bytes: 2_000_000_000, period: QuotaPeriod::Monthly, on_exceeded: QuotaAction::Throttle, throttle_bytes_per_second: 10 * 1024, warning_percent: 80 });
+        let draft = RuleDraft::from_rule(&rule);
+        assert_eq!(draft.note, "Keep downloads after five");
+        assert_eq!(draft.traffic_scope, TrafficScope::Internet);
+        assert!(draft.skip_pc_limit && draft.limit_each_process && draft.include_children);
+        assert_eq!(draft.port_filter, "80, 443, 8000-8100");
+        assert_eq!(draft.more_hours, vec![("13:00".to_string(), "17:00".to_string())]);
+        assert_eq!(draft.quota_megabytes, "2 GB");
+        let built = draft.build(Some(&rule)).unwrap();
+        assert_eq!(built.note.as_deref(), Some("Keep downloads after five"));
+        assert_eq!(built.traffic_scope, TrafficScope::Internet);
+        assert!(built.skip_pc_limit && built.limit_each_process && built.include_children);
+        assert_eq!(built.remote_port_filter.as_ref().unwrap().text(), "80, 443, 8000-8100");
+        let sched = built.schedule.clone().unwrap();
+        assert_eq!(sched.more_hours.as_ref().unwrap().len(), 1);
+        assert_eq!(sched.more_hours.unwrap()[0].end_time, TimeOfDay::from_hms(17, 0, 0));
+        assert_eq!(built.quota.unwrap().limit_bytes, 2_000_000_000);
+        assert_eq!(schedule_of(Lang::En, built.schedule.as_ref()), "08:00 to 12:00, 13:00 to 17:00");
+    }
+
+    #[test]
+    fn draft_validates_note_ports_and_more_hours() {
+        let mut draft = RuleDraft { process_name: "steam".into(), download_kbps: "100".into(), ..RuleDraft::default() };
+        draft.note = "x".repeat(501);
+        assert_eq!(draft.build(None).unwrap_err(), ("RuleEditor_NoteTooLong", DraftField::Note));
+        draft.note = "x".repeat(500);
+        assert!(draft.build(None).is_ok());
+
+        draft.port_filter = "80, 443".into();
+        assert_eq!(draft.build(None).unwrap().remote_port_filter.unwrap().text(), "80, 443");
+        draft.port_filter = "70000".into();
+        assert_eq!(draft.build(None).unwrap_err(), ("RuleEditor_PortOutOfRange", DraftField::Port));
+        draft.port_filter = "100-50".into();
+        assert_eq!(draft.build(None).unwrap_err(), ("RuleEditor_PortBackwards", DraftField::Port));
+        draft.port_filter = "80,".into();
+        assert_eq!(draft.build(None).unwrap_err(), ("RuleEditor_PortMissing", DraftField::Port));
+        draft.port_filter = "http".into();
+        assert_eq!(draft.build(None).unwrap_err(), ("RuleEditor_BadPort", DraftField::Port));
+        draft.port_filter.clear();
+
+        draft.schedule_start = "09:00".into();
+        draft.schedule_end = "11:00".into();
+        draft.more_hours = vec![("13:00".into(), "".into())];
+        assert_eq!(draft.build(None).unwrap_err(), ("RuleEditor_BadTime", DraftField::MoreHours));
+        draft.more_hours = vec![("13:00".into(), "15:00".into()), ("  ".into(), "".into())];
+        let built = draft.build(None).unwrap();
+        assert_eq!(built.schedule.as_ref().unwrap().more_hours.as_ref().unwrap().len(), 1);
+
+        // Only more hours with the main hours empty promotes the first stretch.
+        draft.schedule_start.clear();
+        draft.schedule_end.clear();
+        let built = draft.build(None).unwrap();
+        let sched = built.schedule.unwrap();
+        assert_eq!(sched.start_time, TimeOfDay::from_hms(13, 0, 0));
+        assert!(sched.more_hours.is_none());
+
+        // Section mapping opens the right section on save.
+        assert_eq!(section_of_field(DraftField::End), Some(RuleSection::Schedule));
+        assert_eq!(section_of_field(DraftField::Port), Some(RuleSection::Connections));
+        assert_eq!(section_of_field(DraftField::Quota), Some(RuleSection::DataCap));
+        assert_eq!(section_of_field(DraftField::Note), Some(RuleSection::Grouping));
+        assert_eq!(section_of_field(DraftField::Target), None);
+    }
+
+    #[test]
+    fn host_programs_force_each_process_and_block_rules_drop_skip_pc() {
+        let mut draft = RuleDraft { process_name: "python".into(), download_kbps: "1 MB/s".into(), ..RuleDraft::default() };
+        assert!(draft.forces_each_process());
+        let rule = draft.build(None).unwrap();
+        assert!(rule.limit_each_process);
+        assert_eq!(rule.download_bytes_per_second, 1024 * 1024);
+        assert_eq!(draft.build(None).unwrap().include_children, false);
+
+        let mut child = RuleDraft { process_name: "steam".into(), download_kbps: "64".into(), include_children: true, skip_pc_limit: true, ..RuleDraft::default() };
+        assert!(child.can_include_children());
+        assert!(child.build(None).unwrap().include_children);
+        let blocked = RuleDraft { action: RuleAction::Block, ..child.clone() };
+        assert!(!blocked.build(None).unwrap().skip_pc_limit);
+        // A service or shell program never includes the programs it starts.
+        child.service_name = "BITS".into();
+        child.process_name.clear();
+        child.download_kbps = "64".into();
+        assert!(!child.can_include_children());
+    }
+
+    #[test]
+    fn bits_unit_drafts_use_kbps_and_show_in_bits() {
+        let rule = BandwidthRule { process_name: Some("steam".into()), download_bytes_per_second: 2_500_000, ..BandwidthRule::default() };
+        let draft = RuleDraft::from_rule_unit(&rule, RateDisplayUnit::BitsPerSecond);
+        assert_eq!(draft.download_kbps, "20000");
+        assert_eq!(draft.throttle_kbps, "80", "a draft in bits defaults the throttle to 80 Kbps");
+        let fresh = RuleDraft::new_for_unit(RateDisplayUnit::BitsPerSecond);
+        assert_eq!(fresh.throttle_kbps, "80");
+        let mut typed = RuleDraft::new_for_unit(RateDisplayUnit::BitsPerSecond);
+        typed.process_name = "steam".into();
+        typed.download_kbps = "20 Mbps".into();
+        typed.has_quota = true;
+        typed.quota_megabytes = "2 GiB".into();
+        typed.throttle_kbps = "1 Mbps".into();
+        let built = typed.build(None).unwrap();
+        assert_eq!(built.download_bytes_per_second, 2_500_000);
+        assert_eq!(built.quota.as_ref().unwrap().limit_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(built.quota.as_ref().unwrap().throttle_bytes_per_second, 125_000);
+        assert_eq!(limit_of_unit(Lang::En, &rule, RateDisplayUnit::BitsPerSecond), "↓ 20.0 Mbps");
+        let alert = AlertDraft::new_for_unit(RateDisplayUnit::BitsPerSecond);
+        assert_eq!(alert.threshold_kbps, "8000");
+        let mut draft = AlertDraft::new_for_unit(RateDisplayUnit::BitsPerSecond);
+        draft.threshold_kbps = "10 Mbps".into();
+        assert_eq!(draft.build(None).unwrap().threshold_bytes_per_second, 1_250_000);
+    }
+
+    #[test]
+    fn closed_sections_summarize_what_is_set() {
+        let mut draft = RuleDraft::default();
+        assert_eq!(schedule_summary(Lang::En, &draft), "Always");
+        assert_eq!(connections_summary(Lang::En, &draft), "All connections");
+        assert_eq!(networks_summary(Lang::En, &draft), "Any network");
+        assert_eq!(data_cap_summary(Lang::En, &draft), "No data cap");
+        assert_eq!(grouping_summary(Lang::En, &draft), "Not set");
+
+        draft.schedule_start = "09:00".into();
+        draft.schedule_end = "17:00".into();
+        draft.days[1] = true;
+        draft.days[2] = true;
+        draft.days[3] = true;
+        assert_eq!(schedule_summary(Lang::En, &draft), "09:00 to 17:00 · Mon to Wed");
+        draft.more_hours = vec![("20:00".into(), "22:00".into())];
+        assert_eq!(schedule_summary(Lang::En, &draft), "09:00 to 17:00 · 20:00 to 22:00 · Mon to Wed");
+
+        draft.traffic_scope = TrafficScope::Internet;
+        draft.port_filter = "443".into();
+        assert_eq!(connections_summary(Lang::En, &draft), "Internet only · Ports 443");
+
+        draft.metered_only = true;
+        draft.network_names = "Home WiFi\nCafe".into();
+        assert_eq!(networks_summary(Lang::En, &draft), "Metered only · Home WiFi · Cafe");
+
+        draft.has_quota = true;
+        draft.quota_megabytes = "2 GiB".into();
+        draft.quota_period = QuotaPeriod::Monthly;
+        assert_eq!(data_cap_summary(Lang::En, &draft), "2 GiB per month");
+
+        draft.name = "Work".into();
+        draft.group_name = "Games".into();
+        draft.note = "Keep downloads after five\nsecond line".into();
+        assert_eq!(grouping_summary(Lang::En, &draft), "Work · Games · Keep downloads after five");
+        draft.note = "x".repeat(50);
+        assert!(grouping_summary(Lang::En, &draft).contains('…'));
+    }
+
+    #[test]
+    fn missing_programs_are_detected_only_for_exact_paths() {
+        let missing = BandwidthRule { process_path: Some(r"C:\definitely\not\here\moved.exe".into()), ..BandwidthRule::default() };
+        assert!(program_not_found(&missing));
+        // A name-only rule or a wildcard can't say the program is gone.
+        assert!(!program_not_found(&BandwidthRule { process_name: Some("steam".into()), ..BandwidthRule::default() }));
+        assert!(!program_not_found(&BandwidthRule { process_path: Some(r"C:\Games\*\game.exe".into()), ..BandwidthRule::default() }));
+        // A service rule is never a missing program.
+        assert!(!program_not_found(&BandwidthRule { service_name: Some("BITS".into()), process_path: Some(r"C:\nope.exe".into()), ..BandwidthRule::default() }));
+        // A file that is really there is found.
+        let existing = std::env::current_exe().unwrap().to_string_lossy().to_string();
+        assert!(!program_not_found(&BandwidthRule { process_path: Some(existing), ..BandwidthRule::default() }));
+    }
+
+    #[test]
+    fn expired_scope_port_and_hint_texts() {
+        let now = chrono::Utc::now();
+        let mut rule = BandwidthRule {
+            process_name: Some("steam".into()),
+            action: RuleAction::Limit,
+            enabled: true,
+            traffic_scope: TrafficScope::Local,
+            skip_pc_limit: true,
+            remote_port_filter: Some(PortFilter::from(443)),
+            ..BandwidthRule::default()
+        };
+        assert_eq!(state_of_rule(Lang::En, &rule, now), "On");
+        rule.active_until = Some(now - chrono::Duration::hours(1));
+        assert!(is_expired(&rule, now));
+        assert_eq!(state_of_rule(Lang::En, &rule, now), "Expired");
+        assert!(matches_rule_filter(Lang::En, &rule, "expired"));
+        assert_eq!(scope_of(Lang::En, &rule), "Local network only");
+        assert_eq!(port_of(&rule), "443");
+        let hints = rule_hints(Lang::En, &rule);
+        assert!(hints.iter().any(|h| h.contains("443")));
+        assert!(hints.iter().any(|h| h.contains("whole-PC")));
+        let internet = BandwidthRule { traffic_scope: TrafficScope::Internet, ..BandwidthRule::default() };
+        assert_eq!(scope_of(Lang::En, &internet), "Internet only");
+        let plain = BandwidthRule::default();
+        assert_eq!(scope_of(Lang::En, &plain), "");
+        assert!(rule_hints(Lang::En, &plain).is_empty());
     }
 }

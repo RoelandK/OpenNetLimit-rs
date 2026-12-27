@@ -104,8 +104,14 @@ pub fn palette(theme: Theme) -> Palette {
     }
 }
 
-/// Applies the egui visuals for the chosen theme.
+/// Applies the egui visuals for the chosen theme at 100% text size.
 pub fn apply_theme(ctx: &egui::Context, theme: Theme) {
+    apply_theme_scaled(ctx, theme, 1.0);
+}
+
+/// Applies the egui visuals for the chosen theme and text size (100% = 1.0, 115% = 1.15, ...).
+pub fn apply_theme_scaled(ctx: &egui::Context, theme: Theme, scale: f32) {
+    let scale = if scale.is_finite() { scale.clamp(0.8, 2.0) } else { 1.0 };
     let p = palette(theme);
     let mut visuals = match theme {
         Theme::Dark => egui::Visuals::dark(),
@@ -156,15 +162,15 @@ pub fn apply_theme(ctx: &egui::Context, theme: Theme) {
     ctx.set_visuals(visuals);
 
     ctx.all_styles_mut(|style| {
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(10.0, 4.0);
-        style.spacing.interact_size.y = 24.0;
+        style.spacing.item_spacing = egui::vec2(8.0 * scale, 6.0 * scale);
+        style.spacing.button_padding = egui::vec2(10.0 * scale, 4.0 * scale);
+        style.spacing.interact_size.y = 24.0 * scale;
         style.spacing.scroll.bar_width = 8.0;
-        style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(13.5));
-        style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(13.0));
-        style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(11.5));
-        style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(18.0));
-        style.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(12.5));
+        style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(13.5 * scale));
+        style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(13.0 * scale));
+        style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(11.5 * scale));
+        style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(18.0 * scale));
+        style.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(12.5 * scale));
     });
 }
 
@@ -467,6 +473,7 @@ pub fn draw_header(app: &mut crate::app::OnlApp, root: &mut Ui) {
     use crate::app::Tab;
     use crate::process_view::StatusLevel;
     use eframe::egui::{Align, Layout};
+    use std::time::Instant;
     let p = palette(app.theme);
     let lang = app.lang;
     let mut switch: Option<Tab> = None;
@@ -540,6 +547,47 @@ pub fn draw_header(app: &mut crate::app::OnlApp, root: &mut Ui) {
                         switch = Some(tab);
                     }
                 }
+                // Toast line beside the tabs: latest outcome, with Undo when one is available.
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let current = app.toast.current().cloned();
+                    let mut undo_clicked = false;
+                    let mut dismiss_clicked = false;
+                    if let Some(toast) = &current {
+                        let shows_undo = app.toast.shows_undo(app.undo.is_some()) && app.can_edit();
+                        if ui.add(compact_button("×")).on_hover_text(text(lang, "Notice_Dismiss")).clicked() {
+                            dismiss_clicked = true;
+                        }
+                        if shows_undo && ui.add(compact_button(text(lang, "Rules_Undo"))).on_hover_text(text(lang, "Notice_UndoHint")).clicked() {
+                            undo_clicked = true;
+                        }
+                        let color = if toast.is_error { p.danger } else { p.text };
+                        let label = ui.add(
+                            egui::Label::new(RichText::new(&toast.text).size(12.0).color(color))
+                                .truncate()
+                                .sense(egui::Sense::click()),
+                        );
+                        let label = match &toast.detail {
+                            Some(detail) => label.on_hover_text(detail),
+                            None if toast.is_error => label.on_hover_text(&toast.text),
+                            None => label,
+                        };
+                        if label.clicked() && toast.is_error {
+                            dismiss_clicked = true;
+                        }
+                    }
+                    if undo_clicked {
+                        if let Some(entry) = app.undo.take() {
+                            app.send(crate::worker::Job::Undo {
+                                command: entry.command,
+                                target: entry.target,
+                                is_alert: entry.is_alert,
+                            });
+                            app.toast.clear(Instant::now(), false);
+                        }
+                    } else if dismiss_clicked {
+                        app.toast.dismiss(Instant::now(), app.undo.is_some());
+                    }
+                });
             });
         });
     if let Some(tab) = switch {
@@ -550,13 +598,10 @@ pub fn draw_header(app: &mut crate::app::OnlApp, root: &mut Ui) {
 /// Draws the bottom status bar: live counters, mode, diagnostics message and quick toggles.
 pub fn draw_status_bar(app: &mut crate::app::OnlApp, root: &mut Ui) {
     use crate::localization::format as tr;
-    use crate::settings::Theme;
     use crate::worker::Job;
     use eframe::egui::{Align, Layout};
     let p = palette(app.theme);
     let lang = app.lang;
-    let mut toggle_theme = false;
-    let mut toggle_lang = false;
     let mut toggle_updates = false;
     let mut diagnose = false;
     let mut open_release = false;
@@ -589,13 +634,7 @@ pub fn draw_status_bar(app: &mut crate::app::OnlApp, root: &mut Ui) {
                     });
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(compact_button(tr(lang, "LanguageDisplay", &[&lang.code().to_uppercase()]))).clicked() {
-                        toggle_lang = true;
-                    }
-                    let theme_name = text(lang, if app.theme == Theme::Dark { "Theme_Dark" } else { "Theme_Light" });
-                    if ui.add(compact_button(tr(lang, "ThemeDisplay", &[&theme_name]))).clicked() {
-                        toggle_theme = true;
-                    }
+                    // Theme, language and update preferences live in Settings (Display / Updates).
                     if !app.updates_policy_disabled {
                         let on = text(lang, if app.updates_enabled { "Updates_On" } else { "Updates_Off" });
                         if ui
@@ -630,12 +669,6 @@ pub fn draw_status_bar(app: &mut crate::app::OnlApp, root: &mut Ui) {
                 });
             });
         });
-    if toggle_theme {
-        app.toggle_theme();
-    }
-    if toggle_lang {
-        app.toggle_language();
-    }
     if toggle_updates {
         app.toggle_updates();
     }

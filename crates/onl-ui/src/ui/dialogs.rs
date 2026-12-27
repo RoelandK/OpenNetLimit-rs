@@ -2,11 +2,11 @@
 //! wizard, rule/alert editors, JSON text import/export, and transient notices.
 
 use crate::app::{OnlApp, SetLimitKind, WIZARD_STEPS};
-use crate::format;
 use crate::localization::{format as tr, text};
 use crate::process_view;
-use crate::rules_view::{self, day_name};
+use crate::rules_view::{self, day_name, RuleSection};
 use crate::settings;
+use crate::speed::{self, RateDisplayUnit};
 use crate::ui::{self, compact_button, eyebrow, primary_button, section_title, subtitle};
 use crate::worker::{Job, Mode};
 use eframe::egui::{self, Align, Align2, Color32, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Stroke, Ui};
@@ -27,10 +27,28 @@ pub fn show(app: &mut OnlApp, ctx: &egui::Context) {
 // Set Bandwidth Limit / Whole-PC Limit dialog
 // ---------------------------------------------------------------------------------------------
 
+/// One speed box. Returns whether the text changed and the live hint in the other unit, if any.
+fn speed_box(ui: &mut Ui, id_salt: &str, value: &mut String, unit: RateDisplayUnit, width: f32) -> (bool, String) {
+    let changed = ui
+        .add(egui::TextEdit::singleline(value).id_salt(id_salt).desired_width(width).horizontal_align(Align::RIGHT))
+        .changed();
+    (changed, speed::speed_hint(value, unit))
+}
+
+/// The unit label that goes beside a speed box: only while the text doesn't say its own unit.
+fn speed_unit_label(value: &str, unit: RateDisplayUnit, lang: crate::localization::Lang) -> String {
+    if speed::says_its_unit(value, unit) {
+        String::new()
+    } else {
+        text(lang, unit.label_key())
+    }
+}
+
 fn draw_set_limit(app: &mut OnlApp, ctx: &egui::Context) {
     let Some(mut state) = app.set_limit.take() else { return };
     let p = app.palette();
     let lang = app.lang;
+    let unit = state.rate_unit;
     let mut open = true;
     let mut ok = false;
     let mut cancel = false;
@@ -41,10 +59,10 @@ fn draw_set_limit(app: &mut OnlApp, ctx: &egui::Context) {
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_width(480.0)
+        .default_width(500.0)
         .frame(ui::card(&p).inner_margin(Margin::same(16)))
         .show(ctx, |ui| {
-            ui.set_max_width(480.0);
+            ui.set_max_width(500.0);
             subtitle(ui, &p, &text(lang, if is_pc { "PcLimit_Subtitle" } else { "SetLimit_Subtitle" }));
             ui.add_space(6.0);
             ui.add(egui::Label::new(RichText::new(&state.process_label).size(13.5).strong().color(p.text)).wrap());
@@ -73,20 +91,36 @@ fn draw_set_limit(app: &mut OnlApp, ctx: &egui::Context) {
             ui.add_space(8.0);
             let mut download_changed = false;
             let mut upload_changed = false;
+            let mut down_hint = String::new();
+            let mut up_hint = String::new();
             egui::Grid::new("set_limit_grid").num_columns(3).spacing([10.0, 10.0]).show(ui, |ui| {
                 ui.label(RichText::new(text(lang, "SetLimit_DownloadLabel")).color(p.muted));
-                download_changed = ui
-                    .add(egui::TextEdit::singleline(&mut state.download).desired_width(140.0).horizontal_align(Align::RIGHT))
-                    .changed();
-                ui.label(RichText::new(text(lang, "RateUnit_Kbps")).color(p.muted));
+                let (changed, hint) = speed_box(ui, "set_limit_down", &mut state.download, unit, 160.0);
+                download_changed = changed;
+                down_hint = hint;
+                ui.label(RichText::new(speed_unit_label(&state.download, unit, lang)).color(p.muted));
                 ui.end_row();
                 ui.label(RichText::new(text(lang, "SetLimit_UploadLabel")).color(p.muted));
-                upload_changed = ui
-                    .add(egui::TextEdit::singleline(&mut state.upload).desired_width(140.0).horizontal_align(Align::RIGHT))
-                    .changed();
-                ui.label(RichText::new(text(lang, "RateUnit_Kbps")).color(p.muted));
+                let (changed, hint) = speed_box(ui, "set_limit_up", &mut state.upload, unit, 160.0);
+                upload_changed = changed;
+                up_hint = hint;
+                ui.label(RichText::new(speed_unit_label(&state.upload, unit, lang)).color(p.muted));
                 ui.end_row();
             });
+            // Live hints in the other unit, so megabits aren't mistaken for megabytes.
+            let mut live_parts: Vec<String> = Vec::new();
+            if !down_hint.is_empty() {
+                live_parts.push(format!("↓ {down_hint}"));
+            }
+            if !up_hint.is_empty() {
+                live_parts.push(format!("↑ {up_hint}"));
+            }
+            let live = live_parts.join("    ");
+            if !live.trim().is_empty() {
+                ui.add(egui::Label::new(RichText::new(live).size(11.5).color(p.accent)).wrap());
+            } else {
+                ui.add(egui::Label::new(RichText::new(text(lang, "SetLimit_SpeedHint")).size(11.0).color(p.muted)).wrap());
+            }
             if state.track_edits {
                 if download_changed {
                     state.download_edited = true;
@@ -109,17 +143,14 @@ fn draw_set_limit(app: &mut OnlApp, ctx: &egui::Context) {
             ui::hline(ui, &p);
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                let down_ok = format::parse_kbps(&state.download).is_some();
-                let up_ok = format::parse_kbps(&state.upload).is_some();
-                ui.label(
-                    RichText::new(format!(
-                        "↓ {}  ↑ {}",
-                        if down_ok { format!("{} KB/s", format::parse_kbps(&state.download).unwrap_or(0)) } else { "?".into() },
-                        if up_ok { format!("{} KB/s", format::parse_kbps(&state.upload).unwrap_or(0)) } else { "?".into() }
-                    ))
-                    .size(11.5)
-                    .color(p.muted),
+                let down = speed::try_bytes(&state.download, unit, state.original_down);
+                let up = speed::try_bytes(&state.upload, unit, state.original_up);
+                let summary = format!(
+                    "↓ {}  ↑ {}",
+                    down.map(|v| speed::format_rate(v, unit)).unwrap_or_else(|| "?".into()),
+                    up.map(|v| speed::format_rate(v, unit)).unwrap_or_else(|| "?".into()),
                 );
+                ui.label(RichText::new(summary).size(11.5).color(p.muted));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add(primary_button(&p, text(lang, "Action_Ok"))).clicked() {
                         ok = true;
@@ -132,27 +163,30 @@ fn draw_set_limit(app: &mut OnlApp, ctx: &egui::Context) {
         });
 
     if ok {
-        match (format::parse_kbps(&state.download), format::parse_kbps(&state.upload)) {
+        match (
+            speed::try_bytes(&state.download, unit, state.original_down),
+            speed::try_bytes(&state.upload, unit, state.original_up),
+        ) {
             (Some(down), Some(up)) => match state.kind {
                 SetLimitKind::Process => {
                     let pid = state.pid.unwrap_or(0);
                     if let Some(row) = app.rows.iter_mut().find(|r| r.pid == pid) {
-                        row.revert_limit_text();
+                        row.revert_limit_text_unit(unit);
                     }
                     app.send(Job::AppSetLimit {
                         pid,
                         process_name: state.process_name.clone(),
                         process_path: state.process_path.clone(),
                         service_name: state.service_name(),
-                        down: down * format::BYTES_PER_KB,
-                        up: up * format::BYTES_PER_KB,
+                        down,
+                        up,
                     });
                     return;
                 }
                 SetLimitKind::WholePc => {
                     let change = WholePcLimitChange {
-                        download_bytes_per_second: (state.track_edits && state.download_edited).then_some(down * format::BYTES_PER_KB),
-                        upload_bytes_per_second: (state.track_edits && state.upload_edited).then_some(up * format::BYTES_PER_KB),
+                        download_bytes_per_second: (state.track_edits && state.download_edited).then_some(down),
+                        upload_bytes_per_second: (state.track_edits && state.upload_edited).then_some(up),
                         include_lan: (state.track_edits && state.include_lan != state.shown_include_lan).then_some(state.include_lan),
                     };
                     if !change.is_empty() {
@@ -261,16 +295,34 @@ fn draw_ask_panel(app: &mut OnlApp, ctx: &egui::Context) {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(RichText::new(text(lang, "Ask_LimitLabel")).size(11.5).color(p.muted));
+                    let unit = app.speed_unit;
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("↓").color(p.download));
-                        ui.add(egui::TextEdit::singleline(&mut app.ask_download).desired_width(66.0));
+                        ui.add(egui::TextEdit::singleline(&mut app.ask_download).desired_width(78.0));
                         ui.label(RichText::new("↑").color(p.upload));
-                        ui.add(egui::TextEdit::singleline(&mut app.ask_upload).desired_width(66.0));
-                        ui.label(RichText::new(text(lang, "RateUnit_Kbps")).size(11.5).color(p.muted));
+                        ui.add(egui::TextEdit::singleline(&mut app.ask_upload).desired_width(78.0));
+                        let label = if speed::says_its_unit(&app.ask_download, unit) && speed::says_its_unit(&app.ask_upload, unit) {
+                            String::new()
+                        } else {
+                            text(lang, unit.label_key())
+                        };
+                        ui.label(RichText::new(label).size(11.5).color(p.muted));
                         if ui.add_enabled(can_answer, compact_button(text(lang, "Ask_AllowWithLimit"))).clicked() {
                             allow_with_limit = true;
                         }
                     });
+                    let mut hints: Vec<String> = Vec::new();
+                    let dh = speed::speed_hint(&app.ask_download, unit);
+                    let uh = speed::speed_hint(&app.ask_upload, unit);
+                    if !dh.is_empty() {
+                        hints.push(format!("↓ {dh}"));
+                    }
+                    if !uh.is_empty() {
+                        hints.push(format!("↑ {uh}"));
+                    }
+                    if !hints.is_empty() {
+                        ui.label(RichText::new(hints.join("    ")).size(11.0).color(p.accent));
+                    }
                 });
             if let Some(err) = &app.ask_error {
                 ui.add(egui::Label::new(RichText::new(err).size(12.0).color(p.danger)).wrap());
@@ -327,7 +379,7 @@ fn draw_ask_panel(app: &mut OnlApp, ctx: &egui::Context) {
         app.ask_error = None;
     }
     if allow_with_limit {
-        match process_view::ask_limit_answer(prompt.id, &app.ask_download, &app.ask_upload) {
+        match process_view::ask_limit_answer_unit(prompt.id, &app.ask_download, &app.ask_upload, app.speed_unit) {
             Ok(a) => answer = Some(a),
             Err(key) => app.ask_error = Some(text(lang, key)),
         }
@@ -343,10 +395,60 @@ fn draw_ask_panel(app: &mut OnlApp, ctx: &egui::Context) {
 // Rule editor
 // ---------------------------------------------------------------------------------------------
 
+/// Collapsible rule-form section: a header that toggles, with a summary shown while closed.
+fn collapsible_section(
+    ui: &mut Ui,
+    p: &ui::Palette,
+    open: bool,
+    title: &str,
+    summary: &str,
+    add_contents: impl FnOnce(&mut Ui),
+) -> bool {
+    let mut toggle = false;
+    Frame::new()
+        .fill(p.raised)
+        .stroke(Stroke::new(1.0, if open { p.accent } else { p.border }))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let arrow = ui::expand_toggle(ui, open, p.muted, p.control_hover, p.accent);
+                let title_resp = ui
+                    .add(
+                        egui::Label::new(RichText::new(title).size(12.5).strong().color(p.text))
+                            .sense(egui::Sense::click()),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if arrow.clicked() || title_resp.clicked() {
+                    toggle = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let resp = ui.add(
+                        egui::Label::new(RichText::new(summary).size(11.5).color(p.muted))
+                            .truncate()
+                            .sense(egui::Sense::click()),
+                    );
+                    if resp.clicked() {
+                        toggle = true;
+                    }
+                });
+            });
+            if open {
+                ui.add_space(4.0);
+                ui::hline(ui, p);
+                ui.add_space(4.0);
+                add_contents(ui);
+            }
+        });
+    toggle
+}
+
 fn draw_rule_editor(app: &mut OnlApp, ctx: &egui::Context) {
     let Some(mut state) = app.rule_editor.take() else { return };
     let p = app.palette();
     let lang = app.lang;
+    let unit = state.draft.rate_unit;
     let current_networks: Vec<String> = app
         .last_status
         .as_ref()
@@ -363,13 +465,13 @@ fn draw_rule_editor(app: &mut OnlApp, ctx: &egui::Context) {
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_width(680.0)
+        .default_width(700.0)
         .frame(ui::card(&p).inner_margin(Margin::same(16)))
         .show(ctx, |ui| {
-            ui.set_max_width(680.0);
+            ui.set_max_width(700.0);
             subtitle(ui, &p, &text(lang, "RuleEditor_Subtitle"));
             ui.add_space(2.0);
-            ScrollArea::vertical().id_salt("rule_editor_scroll").max_height(470.0).auto_shrink([false, true]).show(ui, |ui| {
+            ScrollArea::vertical().id_salt("rule_editor_scroll").max_height(500.0).auto_shrink([false, true]).show(ui, |ui| {
                 let mut browse = false;
                 egui::Grid::new("rule_editor_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                     let lbl = |ui: &mut Ui, key: &str| {
@@ -380,12 +482,12 @@ fn draw_rule_editor(app: &mut OnlApp, ctx: &egui::Context) {
                     };
 
                     lbl(ui, "RuleEditor_ProgramLabel");
-                    ui.add(egui::TextEdit::singleline(&mut state.draft.process_name).desired_width(420.0));
+                    ui.add(egui::TextEdit::singleline(&mut state.draft.process_name).desired_width(460.0));
                     ui.end_row();
 
                     lbl(ui, "RuleEditor_PathLabel");
                     ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut state.draft.process_path).desired_width(330.0));
+                        ui.add(egui::TextEdit::singleline(&mut state.draft.process_path).desired_width(360.0));
                         if ui.add(compact_button(text(lang, "RuleEditor_Browse"))).clicked() {
                             browse = true;
                         }
@@ -397,7 +499,7 @@ fn draw_rule_editor(app: &mut OnlApp, ctx: &egui::Context) {
                     ui.end_row();
 
                     lbl(ui, "RuleEditor_ServiceLabel");
-                    ui.add(egui::TextEdit::singleline(&mut state.draft.service_name).desired_width(420.0));
+                    ui.add(egui::TextEdit::singleline(&mut state.draft.service_name).desired_width(460.0));
                     ui.end_row();
 
                     ui.label("");
@@ -405,7 +507,11 @@ fn draw_rule_editor(app: &mut OnlApp, ctx: &egui::Context) {
                     ui.end_row();
 
                     lbl(ui, "RuleEditor_NameLabel");
-                    ui.add(egui::TextEdit::singleline(&mut state.draft.name).desired_width(420.0));
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut state.draft.name).desired_width(240.0));
+                        ui.add_space(8.0);
+                        ui.checkbox(&mut state.draft.enabled, text(lang, "RuleEditor_Enabled"));
+                    });
                     ui.end_row();
 
                     lbl(ui, "RuleEditor_ActionLabel");
@@ -437,129 +543,327 @@ fn draw_rule_editor(app: &mut OnlApp, ctx: &egui::Context) {
                     lbl(ui, "RuleEditor_SpeedLabel");
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(text(lang, "RuleEditor_DownloadLabel")).size(12.0).color(p.muted));
-                        ui.add(egui::TextEdit::singleline(&mut state.draft.download_kbps).desired_width(76.0));
-                        ui.label(RichText::new(text(lang, "RateUnit_Kbps")).size(12.0).color(p.muted));
+                        ui.add(egui::TextEdit::singleline(&mut state.draft.download_kbps).desired_width(84.0));
+                        if !speed::says_its_unit(&state.draft.download_kbps, unit) {
+                            ui.label(RichText::new(text(lang, unit.label_key())).size(12.0).color(p.muted));
+                        }
                         ui.add_space(8.0);
                         ui.label(RichText::new(text(lang, "RuleEditor_UploadLabel")).size(12.0).color(p.muted));
-                        ui.add(egui::TextEdit::singleline(&mut state.draft.upload_kbps).desired_width(76.0));
-                        ui.label(RichText::new(text(lang, "RateUnit_Kbps")).size(12.0).color(p.muted));
-                    });
-                    ui.end_row();
-
-                    ui.label("");
-                    hint(ui, "RuleEditor_ZeroHint");
-                    ui.end_row();
-
-                    lbl(ui, "RuleEditor_HoursLabel");
-                    ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut state.draft.schedule_start).desired_width(72.0).hint_text("09:00"));
-                        ui.label(RichText::new(text(lang, "RuleEditor_To")).size(12.0).color(p.muted));
-                        ui.add(egui::TextEdit::singleline(&mut state.draft.schedule_end).desired_width(72.0).hint_text("17:00"));
-                    });
-                    ui.end_row();
-
-                    lbl(ui, "RuleEditor_DaysLabel");
-                    ui.horizontal_wrapped(|ui| {
-                        for i in 0..7 {
-                            ui.checkbox(&mut state.draft.days[i], day_name(lang, i));
+                        ui.add(egui::TextEdit::singleline(&mut state.draft.upload_kbps).desired_width(84.0));
+                        if !speed::says_its_unit(&state.draft.upload_kbps, unit) {
+                            ui.label(RichText::new(text(lang, unit.label_key())).size(12.0).color(p.muted));
                         }
                     });
                     ui.end_row();
 
                     ui.label("");
-                    hint(ui, "RuleEditor_ScheduleHint");
+                    ui.vertical(|ui| {
+                        let dh = speed::speed_hint(&state.draft.download_kbps, unit);
+                        let uh = speed::speed_hint(&state.draft.upload_kbps, unit);
+                        let mut parts: Vec<String> = Vec::new();
+                        if !dh.is_empty() {
+                            parts.push(format!("↓ {dh}"));
+                        }
+                        if !uh.is_empty() {
+                            parts.push(format!("↑ {uh}"));
+                        }
+                        if !parts.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(parts.join("    ")).size(11.0).color(p.accent)).wrap());
+                        }
+                        hint(ui, "RuleEditor_SpeedExampleHint");
+                        hint(ui, "RuleEditor_ZeroHint");
+                    });
                     ui.end_row();
 
-                    lbl(ui, "RuleEditor_NetworkLabel");
-                    ui.checkbox(&mut state.draft.metered_only, text(lang, "RuleEditor_MeteredOnly"))
-                        .on_hover_text(text(lang, "RuleEditor_MeteredHint"));
-                    ui.end_row();
-
-                    lbl(ui, "RuleEditor_NetworksLabel");
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut state.draft.network_names)
-                                .desired_width(330.0)
-                                .desired_rows(3),
+                    lbl(ui, "RuleEditor_LimitEachProcess");
+                    ui.vertical(|ui| {
+                        let forced = state.draft.forces_each_process();
+                        let mut each = state.draft.limit_each_process || forced;
+                        let resp = ui.add_enabled(
+                            !forced && state.draft.action == RuleAction::Limit,
+                            egui::Checkbox::new(&mut each, text(lang, "RuleEditor_LimitEachProcess")),
                         );
-                        if ui
-                            .add_enabled(!current_networks.is_empty(), compact_button(text(lang, "RuleEditor_AddNetwork")))
-                            .clicked()
-                        {
-                            state.draft.network_names = rules_view::add_networks(&state.draft.network_names, &current_networks);
+                        if resp.changed() {
+                            state.draft.limit_each_process = each;
+                        }
+                        if forced {
+                            hint(ui, "RuleEditor_EachProcessLocked");
                         }
                     });
                     ui.end_row();
 
-                    ui.label("");
-                    hint(ui, "RuleEditor_NetworkHint");
+                    lbl(ui, "RuleEditor_SkipPcLimit");
+                    ui.checkbox(&mut state.draft.skip_pc_limit, text(lang, "RuleEditor_SkipPcLimit"));
                     ui.end_row();
 
-                    lbl(ui, "RuleEditor_GroupLabel");
-                    ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut state.draft.group_name).desired_width(180.0));
-                        ui.add_space(10.0);
-                        ui.checkbox(&mut state.draft.enabled, text(lang, "RuleEditor_Enabled"));
+                    lbl(ui, "RuleEditor_IncludeChildren");
+                    ui.vertical(|ui| {
+                        let can = state.draft.can_include_children();
+                        let mut include = state.draft.include_children && can;
+                        let resp = ui.add_enabled(can, egui::Checkbox::new(&mut include, text(lang, "RuleEditor_IncludeChildren")));
+                        if resp.changed() {
+                            state.draft.include_children = include;
+                        }
+                        hint(ui, "RuleEditor_IncludeChildrenHint");
                     });
                     ui.end_row();
+                });
 
-                    ui.label("");
-                    ui.add(egui::Label::new(RichText::new("—").color(p.border)));
-                    ui.end_row();
+                ui.add_space(8.0);
+                // ----- Collapsible sections -------------------------------------------------
+                let section_titles: Vec<(RuleSection, String, String)> = vec![
+                    (
+                        RuleSection::Schedule,
+                        text(lang, "RuleEditor_SectionSchedule"),
+                        rules_view::schedule_summary(lang, &state.draft),
+                    ),
+                    (
+                        RuleSection::Connections,
+                        text(lang, "RuleEditor_SectionConnections"),
+                        rules_view::connections_summary(lang, &state.draft),
+                    ),
+                    (
+                        RuleSection::Networks,
+                        text(lang, "RuleEditor_SectionNetworks"),
+                        rules_view::networks_summary(lang, &state.draft),
+                    ),
+                    (
+                        RuleSection::DataCap,
+                        text(lang, "RuleEditor_SectionDataCap"),
+                        rules_view::data_cap_summary(lang, &state.draft),
+                    ),
+                    (
+                        RuleSection::Grouping,
+                        text(lang, "RuleEditor_SectionGrouping"),
+                        rules_view::grouping_summary(lang, &state.draft),
+                    ),
+                ];
 
-                    lbl(ui, "RuleEditor_QuotaCheck");
-                    ui.checkbox(&mut state.draft.has_quota, RichText::new(text(lang, "RuleEditor_QuotaCheck")).strong());
-                    ui.end_row();
-
-                    if state.draft.has_quota {
-                        lbl(ui, "RuleEditor_QuotaLabel");
+                // Schedule
+                let (title_s, summary_s) = (&section_titles[0].1, &section_titles[0].2);
+                let idx = RuleSection::Schedule.index();
+                let toggle = collapsible_section(ui, &p, state.open_sections[idx], title_s, summary_s, |ui| {
+                    egui::Grid::new("rule_editor_schedule_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                        ui.label(RichText::new(text(lang, "RuleEditor_HoursLabel")).size(12.0).color(p.muted));
                         ui.horizontal(|ui| {
-                            ui.add(egui::TextEdit::singleline(&mut state.draft.quota_megabytes).desired_width(88.0));
-                            ui.label(RichText::new(text(lang, "RateUnit_MB")).size(12.0).color(p.muted));
-                            egui::ComboBox::from_id_salt("rule_editor_quota_period")
-                                .selected_text(text(
-                                    lang,
-                                    match state.draft.quota_period {
-                                        QuotaPeriod::Daily => "RuleEditor_PeriodDaily",
-                                        QuotaPeriod::Weekly => "RuleEditor_PeriodWeekly",
-                                        QuotaPeriod::Monthly => "RuleEditor_PeriodMonthly",
-                                    },
-                                ))
-                                .width(120.0)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut state.draft.quota_period, QuotaPeriod::Daily, text(lang, "RuleEditor_PeriodDaily"));
-                                    ui.selectable_value(&mut state.draft.quota_period, QuotaPeriod::Weekly, text(lang, "RuleEditor_PeriodWeekly"));
-                                    ui.selectable_value(&mut state.draft.quota_period, QuotaPeriod::Monthly, text(lang, "RuleEditor_PeriodMonthly"));
-                                });
+                            ui.add(egui::TextEdit::singleline(&mut state.draft.schedule_start).desired_width(72.0).hint_text("09:00"));
+                            ui.label(RichText::new(text(lang, "RuleEditor_To")).size(12.0).color(p.muted));
+                            ui.add(egui::TextEdit::singleline(&mut state.draft.schedule_end).desired_width(72.0).hint_text("17:00"));
                         });
                         ui.end_row();
-
-                        lbl(ui, "RuleEditor_WhenUsedUp");
+                        // Extra hour stretches ("Add hours").
+                        let mut remove: Option<usize> = None;
+                        for (i, (from, to)) in state.draft.more_hours.iter_mut().enumerate() {
+                            ui.label(RichText::new(format!("+{}", i + 1)).size(11.5).color(p.muted));
+                            ui.horizontal(|ui| {
+                                ui.add(egui::TextEdit::singleline(from).id_salt(("more_from", i)).desired_width(72.0).hint_text("13:00"));
+                                ui.label(RichText::new(text(lang, "RuleEditor_To")).size(12.0).color(p.muted));
+                                ui.add(egui::TextEdit::singleline(to).id_salt(("more_to", i)).desired_width(72.0).hint_text("17:00"));
+                                if ui.add(compact_button(text(lang, "RuleEditor_RemoveHours"))).clicked() {
+                                    remove = Some(i);
+                                }
+                            });
+                            ui.end_row();
+                        }
+                        ui.label("");
                         ui.horizontal(|ui| {
-                            egui::ComboBox::from_id_salt("rule_editor_quota_action")
-                                .selected_text(text(
-                                    lang,
-                                    match state.draft.quota_action {
-                                        QuotaAction::Throttle => "RuleEditor_QuotaThrottle",
-                                        QuotaAction::Block => "RuleEditor_QuotaBlock",
-                                        QuotaAction::WarnOnly => "RuleEditor_QuotaWarn",
-                                    },
-                                ))
-                                .width(160.0)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut state.draft.quota_action, QuotaAction::Throttle, text(lang, "RuleEditor_QuotaThrottle"));
-                                    ui.selectable_value(&mut state.draft.quota_action, QuotaAction::Block, text(lang, "RuleEditor_QuotaBlock"));
-                                    ui.selectable_value(&mut state.draft.quota_action, QuotaAction::WarnOnly, text(lang, "RuleEditor_QuotaWarn"));
-                                });
-                            if state.draft.quota_action == QuotaAction::Throttle {
-                                ui.label(RichText::new(text(lang, "RuleEditor_SlowTo")).size(12.0).color(p.muted));
-                                ui.add(egui::TextEdit::singleline(&mut state.draft.throttle_kbps).desired_width(72.0));
-                                ui.label(RichText::new(text(lang, "RateUnit_Kbps")).size(12.0).color(p.muted));
+                            if ui.add(compact_button(text(lang, "RuleEditor_MoreHours"))).clicked() {
+                                state.draft.more_hours.push((String::new(), String::new()));
                             }
                         });
                         ui.end_row();
+                        ui.label(RichText::new(text(lang, "RuleEditor_DaysLabel")).size(12.0).color(p.muted));
+                        ui.horizontal_wrapped(|ui| {
+                            for i in 0..7 {
+                                ui.checkbox(&mut state.draft.days[i], day_name(lang, i));
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("");
+                        ui.add(egui::Label::new(RichText::new(text(lang, "RuleEditor_ScheduleHint")).size(10.8).color(p.muted)).wrap());
+                        ui.end_row();
+                        if let Some(i) = remove {
+                            state.draft.more_hours.remove(i);
+                        }
+                    });
+                });
+                if toggle {
+                    state.open_sections[idx] = !state.open_sections[idx];
+                }
+                ui.add_space(6.0);
+
+                // Connection filters
+                let (title_c, summary_c) = (&section_titles[1].1, &section_titles[1].2);
+                let idx = RuleSection::Connections.index();
+                let toggle = collapsible_section(ui, &p, state.open_sections[idx], title_c, summary_c, |ui| {
+                    egui::Grid::new("rule_editor_conn_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                        ui.label(RichText::new(text(lang, "RuleEditor_ScopeLabel")).size(12.0).color(p.muted));
+                        ui.horizontal(|ui| {
+                            for (scope, key) in [
+                                (TrafficScope::All, "RuleEditor_ScopeAll"),
+                                (TrafficScope::Internet, "RuleEditor_ScopeInternet"),
+                                (TrafficScope::Local, "RuleEditor_ScopeLocal"),
+                            ] {
+                                if ui
+                                    .selectable_label(state.draft.traffic_scope == scope, text(lang, key))
+                                    .clicked()
+                                {
+                                    state.draft.traffic_scope = scope;
+                                }
+                            }
+                        });
+                        ui.end_row();
+                        ui.label(RichText::new(text(lang, "RuleEditor_PortLabel")).size(12.0).color(p.muted));
+                        ui.add(egui::TextEdit::singleline(&mut state.draft.port_filter).desired_width(240.0).hint_text("80, 443, 8000-8100"));
+                        ui.end_row();
+                        ui.label("");
+                        ui.add(egui::Label::new(RichText::new(text(lang, "RuleEditor_PortHint")).size(10.8).color(p.muted)).wrap());
+                        ui.end_row();
+                    });
+                });
+                if toggle {
+                    state.open_sections[idx] = !state.open_sections[idx];
+                }
+                ui.add_space(6.0);
+
+                // Networks
+                let (title_n, summary_n) = (&section_titles[2].1, &section_titles[2].2);
+                let idx = RuleSection::Networks.index();
+                let toggle = collapsible_section(ui, &p, state.open_sections[idx], title_n, summary_n, |ui| {
+                    egui::Grid::new("rule_editor_network_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                        ui.label(RichText::new(text(lang, "RuleEditor_NetworkLabel")).size(12.0).color(p.muted));
+                        ui.checkbox(&mut state.draft.metered_only, text(lang, "RuleEditor_MeteredOnly"))
+                            .on_hover_text(text(lang, "RuleEditor_MeteredHint"));
+                        ui.end_row();
+                        ui.label(RichText::new(text(lang, "RuleEditor_NetworksLabel")).size(12.0).color(p.muted));
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut state.draft.network_names)
+                                    .desired_width(330.0)
+                                    .desired_rows(3),
+                            );
+                            if ui
+                                .add_enabled(!current_networks.is_empty(), compact_button(text(lang, "RuleEditor_AddNetwork")))
+                                .clicked()
+                            {
+                                state.draft.network_names = rules_view::add_networks(&state.draft.network_names, &current_networks);
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("");
+                        ui.add(egui::Label::new(RichText::new(text(lang, "RuleEditor_NetworkHint")).size(10.8).color(p.muted)).wrap());
+                        ui.end_row();
+                    });
+                });
+                if toggle {
+                    state.open_sections[idx] = !state.open_sections[idx];
+                }
+                ui.add_space(6.0);
+
+                // Data cap
+                let (title_d, summary_d) = (&section_titles[3].1, &section_titles[3].2);
+                let idx = RuleSection::DataCap.index();
+                let toggle = collapsible_section(ui, &p, state.open_sections[idx], title_d, summary_d, |ui| {
+                    ui.checkbox(&mut state.draft.has_quota, RichText::new(text(lang, "RuleEditor_QuotaCheck")).strong());
+                    if state.draft.has_quota {
+                        egui::Grid::new("rule_editor_quota_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                            ui.label(RichText::new(text(lang, "RuleEditor_QuotaLabel")).size(12.0).color(p.muted));
+                            ui.horizontal(|ui| {
+                                ui.add(egui::TextEdit::singleline(&mut state.draft.quota_megabytes).desired_width(96.0));
+                                egui::ComboBox::from_id_salt("rule_editor_quota_period")
+                                    .selected_text(text(
+                                        lang,
+                                        match state.draft.quota_period {
+                                            QuotaPeriod::Daily => "RuleEditor_PeriodDaily",
+                                            QuotaPeriod::Weekly => "RuleEditor_PeriodWeekly",
+                                            QuotaPeriod::Monthly => "RuleEditor_PeriodMonthly",
+                                        },
+                                    ))
+                                    .width(120.0)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut state.draft.quota_period, QuotaPeriod::Daily, text(lang, "RuleEditor_PeriodDaily"));
+                                        ui.selectable_value(&mut state.draft.quota_period, QuotaPeriod::Weekly, text(lang, "RuleEditor_PeriodWeekly"));
+                                        ui.selectable_value(&mut state.draft.quota_period, QuotaPeriod::Monthly, text(lang, "RuleEditor_PeriodMonthly"));
+                                    });
+                            });
+                            ui.end_row();
+                            ui.label("");
+                            ui.add(egui::Label::new(RichText::new(text(lang, "RuleEditor_QuotaHint")).size(10.8).color(p.muted)).wrap());
+                            ui.end_row();
+                            ui.label(RichText::new(text(lang, "RuleEditor_WhenUsedUp")).size(12.0).color(p.muted));
+                            ui.horizontal(|ui| {
+                                egui::ComboBox::from_id_salt("rule_editor_quota_action")
+                                    .selected_text(text(
+                                        lang,
+                                        match state.draft.quota_action {
+                                            QuotaAction::Throttle => "RuleEditor_QuotaThrottle",
+                                            QuotaAction::Block => "RuleEditor_QuotaBlock",
+                                            QuotaAction::WarnOnly => "RuleEditor_QuotaWarn",
+                                        },
+                                    ))
+                                    .width(160.0)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(&mut state.draft.quota_action, QuotaAction::Throttle, text(lang, "RuleEditor_QuotaThrottle"));
+                                        ui.selectable_value(&mut state.draft.quota_action, QuotaAction::Block, text(lang, "RuleEditor_QuotaBlock"));
+                                        ui.selectable_value(&mut state.draft.quota_action, QuotaAction::WarnOnly, text(lang, "RuleEditor_QuotaWarn"));
+                                    });
+                                if state.draft.quota_action == QuotaAction::Throttle {
+                                    ui.label(RichText::new(text(lang, "RuleEditor_SlowTo")).size(12.0).color(p.muted));
+                                    ui.add(egui::TextEdit::singleline(&mut state.draft.throttle_kbps).desired_width(80.0));
+                                    if !speed::says_its_unit(&state.draft.throttle_kbps, unit) {
+                                        ui.label(RichText::new(text(lang, unit.label_key())).size(12.0).color(p.muted));
+                                    }
+                                }
+                            });
+                            ui.end_row();
+                            if state.draft.quota_action == QuotaAction::Throttle {
+                                let th = speed::speed_hint(&state.draft.throttle_kbps, unit);
+                                if !th.is_empty() {
+                                    ui.label("");
+                                    ui.label(RichText::new(th).size(11.0).color(p.accent));
+                                    ui.end_row();
+                                }
+                            }
+                        });
                     }
                 });
+                if toggle {
+                    state.open_sections[idx] = !state.open_sections[idx];
+                }
+                ui.add_space(6.0);
+
+                // Grouping: group, note
+                let (title_g, summary_g) = (&section_titles[4].1, &section_titles[4].2);
+                let idx = RuleSection::Grouping.index();
+                let toggle = collapsible_section(ui, &p, state.open_sections[idx], title_g, summary_g, |ui| {
+                    egui::Grid::new("rule_editor_grouping_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                        ui.label(RichText::new(text(lang, "RuleEditor_GroupLabel")).size(12.0).color(p.muted));
+                        ui.add(egui::TextEdit::singleline(&mut state.draft.group_name).desired_width(220.0));
+                        ui.end_row();
+                        ui.label(RichText::new(text(lang, "RuleEditor_NoteLabel")).size(12.0).color(p.muted));
+                        ui.vertical(|ui| {
+                            // Notes hold at most 500 characters; the counter shows how close it is.
+                            let count = state.draft.note.chars().count();
+                            let over = count > BandwidthRule::MAX_NOTE_LENGTH;
+                            ui.add(
+                                egui::TextEdit::multiline(&mut state.draft.note)
+                                    .desired_width(440.0)
+                                    .desired_rows(3),
+                            );
+                            ui.label(
+                                RichText::new(tr(lang, "RuleEditor_NoteCount", &[&count.to_string()]))
+                                    .size(10.8)
+                                    .color(if over { p.danger } else { p.muted }),
+                            );
+                            ui.add(egui::Label::new(RichText::new(text(lang, "RuleEditor_NoteHint")).size(10.8).color(p.muted)).wrap());
+                        });
+                        ui.end_row();
+                    });
+                });
+                if toggle {
+                    state.open_sections[idx] = !state.open_sections[idx];
+                }
+
                 if browse {
                     if let Some(path) = rfd::FileDialog::new()
                         .set_title(text(lang, "RuleEditor_Browse"))
@@ -605,6 +909,7 @@ fn draw_rule_editor(app: &mut OnlApp, ctx: &egui::Context) {
             }
             Err((key, field)) => {
                 state.error = Some((key, field));
+                state.open_section_for(field);
             }
         }
     }
@@ -675,9 +980,19 @@ fn draw_alert_editor(app: &mut OnlApp, ctx: &egui::Context) {
                 ui.end_row();
 
                 lbl(ui, "AlertEditor_ThresholdLabel");
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut state.draft.threshold_kbps).desired_width(120.0));
-                    ui.label(RichText::new(text(lang, "RateUnit_Kbps")).size(12.0).color(p.muted));
+                ui.vertical(|ui| {
+                    let unit = state.draft.rate_unit;
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut state.draft.threshold_kbps).desired_width(140.0));
+                        ui.label(RichText::new(speed_unit_label(&state.draft.threshold_kbps, unit, lang)).size(12.0).color(p.muted));
+                    });
+                    let hint = speed::speed_hint(&state.draft.threshold_kbps, unit);
+                    let (msg, color) = if hint.is_empty() {
+                        (text(lang, "RuleEditor_SpeedExampleHint"), p.muted)
+                    } else {
+                        (hint, p.accent)
+                    };
+                    ui.add(egui::Label::new(RichText::new(msg).size(10.8).color(color)).wrap());
                 });
                 ui.end_row();
 
