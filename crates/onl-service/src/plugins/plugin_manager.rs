@@ -42,8 +42,38 @@ impl PluginManager {
         &self.options
     }
 
+    /// The loaded plugins as the pipe and REST API show them, without the webhooks' full
+    /// addresses: only the scheme and host, since a webhook's address works like a password.
     pub fn get_plugins(&self) -> Vec<PluginManifest> {
+        self.loaded().iter().map(Self::describe).collect()
+    }
+
+    fn loaded(&self) -> Vec<PluginManifest> {
         self.plugins.lock().clone()
+    }
+
+    /// A plugin as the pipe and REST API show it to any program on the PC.
+    pub fn describe(plugin: &PluginManifest) -> PluginManifest {
+        let mut shown = plugin.clone();
+        let (url, hidden) = match plugin.webhook_url.as_deref() {
+            Some(url) => match ParsedUrl::parse(url) {
+                Ok(parsed) => {
+                    let host = if parsed.host.contains(':') && !parsed.host.starts_with('[') {
+                        format!("[{}]", parsed.host)
+                    } else {
+                        parsed.host.clone()
+                    };
+                    let base = format!("{}://{}", parsed.scheme, host);
+                    let hidden = url.trim_end_matches('/') != base;
+                    (base, hidden)
+                }
+                Err(_) => (String::new(), false),
+            },
+            None => (String::new(), false),
+        };
+        shown.webhook_url = Some(url);
+        shown.webhook_path_hidden = hidden;
+        shown
     }
 
     /// Reloads all `*.json` manifests in the plugin directory. Invalid manifests are skipped.
@@ -53,6 +83,12 @@ impl PluginManager {
             return Vec::new();
         }
         let _ = std::fs::create_dir_all(&self.options.plugin_directory);
+        if crate::storage::others_can_read_in(&self.options.plugin_directory, None) {
+            eprintln!(
+                "Other accounts on this PC can read {} or a manifest in it, and a webhook's address works like a password. Let only administrators and SYSTEM read it",
+                self.options.plugin_directory.display()
+            );
+        }
         let mut loaded = Vec::new();
         let mut paths: Vec<std::path::PathBuf> = match std::fs::read_dir(&self.options.plugin_directory) {
             Ok(entries) => entries
@@ -103,7 +139,7 @@ impl PluginManager {
         if !self.options.enabled {
             return;
         }
-        let plugins = self.get_plugins();
+        let plugins = self.loaded();
         for plugin in plugins {
             if !plugin.enabled || !Self::is_subscribed(&plugin, event_type) {
                 continue;
@@ -153,29 +189,40 @@ impl PluginManager {
     }
 
     /// Validates a manifest the way `PluginManager.IsValid` does.
-    pub fn validate_manifest(manifest: &PluginManifest) -> Result<(), &'static str> {
+    pub fn validate_manifest(manifest: &PluginManifest) -> Result<(), String> {
         if manifest.id.trim().is_empty() {
-            return Err("id is required");
+            return Err("id is required".to_string());
         }
         if manifest
             .id
             .chars()
             .any(|ch| !ch.is_alphanumeric() && ch != '-' && ch != '_' && ch != '.')
         {
-            return Err("id contains unsupported characters");
+            return Err("id contains unsupported characters".to_string());
         }
         if manifest.event_subscriptions.is_empty() {
-            return Err("eventSubscriptions must not be empty");
+            return Err("eventSubscriptions must not be empty".to_string());
         }
         let Some(url) = manifest.webhook_url.as_deref() else {
-            return Err("webhookUrl must be absolute http/https");
+            return Err("webhookUrl must be an https:// address".to_string());
         };
-        let parsed = ParsedUrl::parse(url).map_err(|_| "webhookUrl must be absolute http/https")?;
+        let parsed = ParsedUrl::parse(url).map_err(|_| "webhookUrl must be an https:// address".to_string())?;
         if parsed.scheme != "http" && parsed.scheme != "https" {
-            return Err("webhookUrl must be absolute http/https");
+            return Err("webhookUrl must be an https:// address".to_string());
         }
         if Self::is_private_or_loopback(&parsed.host) {
-            return Err("webhookUrl must not target loopback, private, or link-local addresses");
+            return Err("webhookUrl must not target loopback, private, or link-local addresses".to_string());
+        }
+        if parsed.scheme != "https" {
+            let host = if parsed.host.contains(':') && !parsed.host.starts_with('[') {
+                format!("[{}]", parsed.host)
+            } else {
+                parsed.host.clone()
+            };
+            return Err(format!(
+                "{}://{} isn't encrypted, so anyone on the way there could read the webhook's address, which works like a password. Use an https:// address",
+                parsed.scheme, host
+            ));
         }
         Ok(())
     }

@@ -119,7 +119,9 @@ fn plugin_reload_loads_and_normalizes_valid_manifest() {
     assert_eq!(plugins[0].name, "Alert Hook");
     assert!(plugins[0].enabled);
     assert_eq!(plugins[0].event_subscriptions, vec!["alert.triggered".to_string()]);
-    assert_eq!(plugins[0].webhook_url.as_deref(), Some("https://203.0.113.1/hook"));
+    // The API and pipe show only the scheme and host; a webhook's address works like a password.
+    assert_eq!(plugins[0].webhook_url.as_deref(), Some("https://203.0.113.1"));
+    assert!(plugins[0].webhook_path_hidden);
     assert_eq!(manager.get_plugins().len(), 1);
 
     // Manifest with missing optional fields gets defaults.
@@ -138,6 +140,7 @@ fn plugin_reload_loads_and_normalizes_valid_manifest() {
         enabled: true,
         event_subscriptions: vec![" Alert.Triggered ".into(), "alert.triggered".into(), " ".into(), "*".into()],
         webhook_url: Some("  https://hooks.example.com/x  ".into()),
+        webhook_path_hidden: false,
     });
     assert_eq!(normalized.id, "hook");
     assert_eq!(normalized.name, "hook");

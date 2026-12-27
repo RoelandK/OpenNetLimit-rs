@@ -10,8 +10,11 @@ use crate::storage::TrafficStatEntry;
 use crate::util::{
     constant_time_eq, enrich_json_message, parse_query, percent_decode, query_bool, query_int,
 };
-use onl_core::ipc::RULE_NOT_FOUND;
-use onl_core::models::{BandwidthAlertRule, BandwidthRule, WholePcLimit, WholePcLimitChange};
+use onl_core::ipc::{CONNECTION_NOT_OPEN, RULE_NOT_FOUND};
+use onl_core::models::{
+    BandwidthAlertRule, BandwidthRule, HistoryRetentionChange, OpenConnection, WholePcLimit,
+    WholePcLimitChange,
+};
 use onl_core::normalize_process_name;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -106,10 +109,16 @@ impl RestApiRouter {
         if let Some(refusal) = self.authorize_parts(&request, &method, &path) {
             return refusal;
         }
-        if path == "/mcp" {
-            return self.handle_mcp(&request);
+        let track = self.backend.save_problems().map(|problems| problems.track());
+        let mut response = if path == "/mcp" {
+            self.handle_mcp(&request)
+        } else {
+            self.dispatch_authorized(&request)
+        };
+        if let Some(track) = &track {
+            response.body = track.add_to(&response.body);
         }
-        self.dispatch_authorized(&request)
+        response
     }
 
     /// Serves the MCP Streamable HTTP endpoint (`POST /mcp`). Authorization already ran in
@@ -169,6 +178,11 @@ impl RestApiRouter {
                 if path.starts_with("/api/v1/rules")
                     || path.starts_with("/api/v1/alerts/rules")
                     || path == "/api/v1/pc-limit"
+                    || path == "/api/v1/history"
+                    || path == "/api/v1/auto-pause"
+                    || path == "/api/v1/metered-networks"
+                    || path == "/api/v1/restore"
+                    || path.starts_with("/api/v1/profiles")
                 {
                     return RestApiResponse::error(503, refused);
                 }
@@ -189,6 +203,7 @@ impl RestApiRouter {
                 return RestApiResponse::json(200, &self.backend.rules());
             }
             ("POST", "/api/v1/rules") => return self.add_rule(&request.body),
+            ("GET", "/api/v1/rules/explain") => return self.explain_rules(&query),
             ("POST", "/api/v1/rules/import") => {
                 return self.import_rules(&request.body, query_bool(&query, "replace"));
             }
@@ -202,6 +217,15 @@ impl RestApiRouter {
                 return RestApiResponse::json(200, &self.backend.connection_log());
             }
             ("GET", "/api/v1/connections/open") => return self.get_open_connections(&query),
+            ("POST", "/api/v1/connections/close") => return self.close_connection(&request.body),
+            ("GET", "/api/v1/history") => {
+                return RestApiResponse::json(200, &self.backend.history_retention());
+            }
+            ("PUT", "/api/v1/history") => return self.set_history_retention(&request.body),
+            ("GET", "/api/v1/backup") => return self.get_backup(),
+            ("POST", "/api/v1/restore") => {
+                return self.restore(&request.body, query_bool(&query, "preview"));
+            }
             ("GET", "/api/v1/ask") => {
                 return RestApiResponse::json(200, &self.backend.ask_status());
             }
@@ -282,6 +306,73 @@ impl RestApiRouter {
     fn import_rules(&self, body: &str, replace: bool) -> RestApiResponse {
         match self.backend.import_rules(body, replace) {
             Ok(()) => RestApiResponse::json_value(200, serde_json::json!({ "ok": true, "replace": replace })),
+            Err(e) => error_response(e),
+        }
+    }
+
+    fn explain_rules(&self, query: &HashMap<String, String>) -> RestApiResponse {
+        let Some(program) = query.get("process") else {
+            return RestApiResponse::error(400, "process is required");
+        };
+        if program.trim().is_empty() {
+            return RestApiResponse::error(400, "process is required");
+        }
+        if crate::control::program_rules::is_too_long(program) {
+            return RestApiResponse::error(400, crate::control::program_rules::NAME_TOO_LONG);
+        }
+        RestApiResponse::json(200, &self.backend.explain_rules(program))
+    }
+
+    fn close_connection(&self, body: &str) -> RestApiResponse {
+        let connection = match serde_json::from_str::<Option<OpenConnection>>(body) {
+            Ok(Some(connection)) => connection,
+            Ok(None) => {
+                return RestApiResponse::error(
+                    400,
+                    "only a TCP connection can be closed: send one as connections/open lists it",
+                )
+            }
+            Err(e) => {
+                return RestApiResponse::error(
+                    400,
+                    format!("invalid JSON: {}", enrich_json_message(&e.to_string())),
+                )
+            }
+        };
+        if !connection.protocol.eq_ignore_ascii_case("Tcp") {
+            return RestApiResponse::error(
+                400,
+                "only a TCP connection can be closed: send one as connections/open lists it",
+            );
+        }
+        match self.backend.close_connection(&connection) {
+            Ok(true) => RestApiResponse::json_value(200, serde_json::json!({ "ok": true })),
+            Ok(false) => RestApiResponse::error(404, CONNECTION_NOT_OPEN),
+            Err(e) => error_response(e),
+        }
+    }
+
+    fn set_history_retention(&self, body: &str) -> RestApiResponse {
+        let change = match HistoryRetentionChange::parse(body) {
+            Ok(change) => change,
+            Err(problem) => return RestApiResponse::error(400, problem),
+        };
+        match self.backend.change_history_retention(change) {
+            Ok(status) => RestApiResponse::json(200, &status),
+            Err(e) => error_response(e),
+        }
+    }
+
+    fn get_backup(&self) -> RestApiResponse {
+        match self.backend.backup() {
+            Ok(backup) => RestApiResponse::json_value(200, backup),
+            Err(e) => error_response(e),
+        }
+    }
+
+    fn restore(&self, body: &str, preview: bool) -> RestApiResponse {
+        match self.backend.restore(body, preview) {
+            Ok(result) => RestApiResponse::json(200, &result),
             Err(e) => error_response(e),
         }
     }

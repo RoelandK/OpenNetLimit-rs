@@ -18,12 +18,21 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const MAX_REQUEST_LINE_LENGTH: usize = 65_536;
+/// The longest request from a client whose process is elevated, as much as the REST API takes:
+/// a backup being restored holds every rule in one line.
+pub const MAX_ELEVATED_REQUEST_LINE_LENGTH: usize = 1024 * 1024;
 const MAX_REFUSING: usize = 16;
 const MAX_CLIENTS_DEFAULT: usize = 64;
 const MAX_NON_ADMIN_CLIENTS_DEFAULT: usize = 48;
 const FIRST_LINE_DEADLINE_DEFAULT: Duration = Duration::from_secs(10);
+const NAME_TAKEN_RETRY_DEFAULT: Duration = Duration::from_secs(5);
+const IDLE_TIMEOUT_DEFAULT: Duration = Duration::from_secs(300);
 const REFUSAL_DEADLINE: Duration = Duration::from_secs(2);
 const WRITE_DEADLINE: Duration = Duration::from_secs(10);
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_PIPE_BUSY: u32 = 231;
+
+pub type PipeNameTakenFn = Arc<dyn Fn(Option<&str>) + Send + Sync>;
 
 pub type PipeHandle = isize;
 pub type PipeClientIsElevatedFn = Arc<dyn Fn(PipeHandle) -> bool + Send + Sync>;
@@ -290,6 +299,9 @@ pub struct PipeServer {
     max_clients: usize,
     max_non_admin_clients: usize,
     first_line_deadline: Duration,
+    idle_timeout: Duration,
+    name_taken_retry: Duration,
+    name_taken_changed: Mutex<Option<PipeNameTakenFn>>,
     client_is_elevated: PipeClientIsElevatedFn,
     identify_client: PipeIdentifyClientFn,
     clients: AtomicUsize,
@@ -305,6 +317,9 @@ impl PipeServer {
             max_clients: MAX_CLIENTS_DEFAULT,
             max_non_admin_clients: MAX_NON_ADMIN_CLIENTS_DEFAULT,
             first_line_deadline: FIRST_LINE_DEADLINE_DEFAULT,
+            idle_timeout: IDLE_TIMEOUT_DEFAULT,
+            name_taken_retry: NAME_TAKEN_RETRY_DEFAULT,
+            name_taken_changed: Mutex::new(None),
             client_is_elevated: Arc::new(Self::is_client_elevated),
             identify_client: Arc::new(Self::identify_by_token),
             clients: AtomicUsize::new(0),
@@ -338,6 +353,32 @@ impl PipeServer {
         self
     }
 
+    /// How long a connected client may stay quiet between requests before it's closed.
+    pub fn with_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.idle_timeout = timeout;
+        self
+    }
+
+    /// How long to wait between tries for the pipe's name while another program holds it.
+    pub fn with_name_taken_retry(mut self, retry: Duration) -> Self {
+        self.name_taken_retry = retry;
+        self
+    }
+
+    /// Told why nothing can connect when another program holds the pipe's name, and `None` once
+    /// the name is this service's.
+    pub fn with_name_taken_changed(self, hook: PipeNameTakenFn) -> Self {
+        *self.name_taken_changed.lock() = Some(hook);
+        self
+    }
+
+    fn notify_name_taken(&self, reason: Option<&str>) {
+        let hook = self.name_taken_changed.lock().clone();
+        if let Some(hook) = hook {
+            hook(reason);
+        }
+    }
+
     pub fn with_client_is_elevated(mut self, hook: PipeClientIsElevatedFn) -> Self {
         self.client_is_elevated = hook;
         self
@@ -362,9 +403,14 @@ impl PipeServer {
                 return Self::error_response(&refused);
             }
         }
-        match self.backend.execute_command(&upper, payload, is_admin) {
+        let track = self.backend.save_problems().map(|problems| problems.track());
+        let response = match self.backend.execute_command(&upper, payload, is_admin) {
             Ok(response) => response,
             Err(error) => Self::error_response(&error.message),
+        };
+        match track {
+            Some(track) => track.add_to(&response),
+            None => response,
         }
     }
 
@@ -379,27 +425,70 @@ impl PipeServer {
             .unwrap_or_else(|_| "{\"error\":\"internal error\"}".to_string())
     }
 
-    /// Binds the first pipe instance and starts serving clients in the background.
+    /// Claims the pipe name and starts serving clients in the background. Another program that
+    /// holds the name keeps every client away, so it's said once and tried again until the name
+    /// is free.
     pub fn start(self: &Arc<Self>) -> Result<PipeServerHandle, PipeError> {
         let stop = Arc::new(PipeStop::new().map_err(PipeError::CreateFailed)?);
-        let first_handle = self
-            .create_pipe(true)
-            .map_err(PipeError::CreateFailed)?;
         let server = self.clone();
         let thread_stop = stop.clone();
         let thread = std::thread::Builder::new()
             .name("OpenNetLimit.PipeServer".to_string())
-            .spawn(move || server.accept_loop(first_handle, thread_stop))
-            .map_err(|e| {
-                unsafe {
-                    CloseHandle(first_handle);
-                }
-                PipeError::ThreadFailed(e.to_string())
-            })?;
+            .spawn(move || server.claim_and_accept(thread_stop))
+            .map_err(|e| PipeError::ThreadFailed(e.to_string()))?;
         Ok(PipeServerHandle {
             stop,
             thread: Mutex::new(Some(thread)),
         })
+    }
+
+    fn claim_and_accept(self: Arc<Self>, stop: Arc<PipeStop>) {
+        let mut taken = false;
+        let first_handle = loop {
+            if stop.is_signaled() {
+                return;
+            }
+            match self.create_pipe(true) {
+                Ok(handle) => {
+                    if taken {
+                        eprintln!(
+                            "The pipe name {} is free again, so the app and onl can connect",
+                            self.pipe_name
+                        );
+                        self.notify_name_taken(None);
+                    }
+                    break handle;
+                }
+                Err(code) => {
+                    if is_name_taken(code) {
+                        if !taken {
+                            taken = true;
+                            let reason = format!(
+                                "Another program, or another copy of this service, already uses the pipe name {}, so the app and onl can't connect to this one. Close it. This service tries again every {} seconds.",
+                                self.pipe_name,
+                                self.name_taken_retry.as_secs_f64()
+                            );
+                            eprintln!("{reason}");
+                            self.notify_name_taken(Some(&reason));
+                        }
+                    } else {
+                        eprintln!(
+                            "Couldn't open the IPC pipe {} (Windows error {code}); trying again",
+                            self.pipe_name
+                        );
+                    }
+                    let wait_ms = if is_name_taken(code) {
+                        self.name_taken_retry.as_millis().clamp(1, u32::MAX as u128) as u32
+                    } else {
+                        1000
+                    };
+                    if unsafe { WaitForSingleObject(stop.event, wait_ms) } == WAIT_OBJECT_0 {
+                        return;
+                    }
+                }
+            }
+        };
+        self.accept_loop(first_handle, stop);
     }
 
     fn create_pipe(&self, first_instance: bool) -> Result<PipeHandle, u32> {
@@ -578,13 +667,18 @@ impl PipeServer {
                 if stop.is_signaled() {
                     break;
                 }
+                let max_line = if counted_non_admin {
+                    MAX_REQUEST_LINE_LENGTH
+                } else {
+                    MAX_ELEVATED_REQUEST_LINE_LENGTH
+                };
                 let line_result = if is_admin.is_none() {
                     connection.read_line(
-                        MAX_REQUEST_LINE_LENGTH,
+                        max_line,
                         Some(Instant::now() + self.first_line_deadline),
                     )
                 } else {
-                    connection.read_line(MAX_REQUEST_LINE_LENGTH, None)
+                    connection.read_line(max_line, Some(Instant::now() + self.idle_timeout))
                 };
                 let line = match line_result {
                     LineResult::Line(line) => line,
@@ -729,7 +823,21 @@ fn is_rule_change(action: &str) -> bool {
             | "REMOVE_ALERT_RULE"
             | "SET_PC_LIMIT"
             | "CHANGE_PC_LIMIT"
+            | "SET_AUTO_PAUSE"
+            | "ADD_PROFILE"
+            | "USE_PROFILE"
+            | "DELETE_PROFILE"
+            | "SET_PROFILE_TRIGGERS"
+            | "SET_HISTORY"
+            | "SET_METERED_NETWORKS"
+            | "SET_PROFILE_PC_LIMIT"
+            | "RESTORE"
+            | "PREVIEW_RESTORE"
     )
+}
+
+fn is_name_taken(code: u32) -> bool {
+    code == ERROR_ACCESS_DENIED || code == ERROR_PIPE_BUSY
 }
 
 fn check_token_is_admin(token: PipeHandle) -> bool {

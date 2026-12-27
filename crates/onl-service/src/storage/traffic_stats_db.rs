@@ -339,26 +339,56 @@ impl TrafficStatsDb {
 
     /// Deletes hourly and daily rows older than `days` and checkpoints the WAL.
     pub fn purge_older_than(&self, days: i32) -> TrafficStatsResult<()> {
-        let cutoff = (self.clock)() - Duration::days(days as i64);
-        let hour_cutoff = cutoff.format("%Y-%m-%dT%H").to_string();
-        let date_cutoff = cutoff.format("%Y-%m-%d").to_string();
+        self.purge_with_retention(days, days)
+    }
 
+    /// Deletes hourly rows older than `hourly_days` and daily totals older than `daily_days`
+    /// (`0` keeps daily totals for good), in one transaction.
+    pub fn purge_with_retention(&self, hourly_days: i32, daily_days: i32) -> TrafficStatsResult<()> {
+        if hourly_days <= 0 && daily_days <= 0 {
+            return Ok(());
+        }
+        let now = (self.clock)();
         let mut guard = self.connection.lock();
         let conn = guard
             .as_mut()
             .ok_or_else(|| TrafficStatsError::Sqlite(rusqlite::Error::InvalidQuery))?;
         let transaction = conn.transaction()?;
-        transaction.execute(
-            "DELETE FROM traffic_hourly WHERE hour_utc < ?1",
-            params![hour_cutoff],
-        )?;
-        transaction.execute(
-            "DELETE FROM traffic_daily WHERE date_utc < ?1",
-            params![date_cutoff],
-        )?;
+        if hourly_days > 0 {
+            let cutoff = now - Duration::days(hourly_days as i64);
+            let hour_cutoff = cutoff.format("%Y-%m-%dT%H").to_string();
+            transaction.execute(
+                "DELETE FROM traffic_hourly WHERE hour_utc < ?1",
+                params![hour_cutoff],
+            )?;
+        }
+        if daily_days > 0 {
+            let cutoff = now - Duration::days(daily_days as i64);
+            let date_cutoff = cutoff.format("%Y-%m-%d").to_string();
+            transaction.execute(
+                "DELETE FROM traffic_daily WHERE date_utc < ?1",
+                params![date_cutoff],
+            )?;
+        }
         transaction.commit()?;
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
         Ok(())
+    }
+
+    /// Deletes hourly rows older than `days`. Zero or less does nothing.
+    pub fn purge_hourly_older_than(&self, days: i32) -> TrafficStatsResult<()> {
+        if days <= 0 {
+            return Ok(());
+        }
+        self.purge_with_retention(days, 0)
+    }
+
+    /// Deletes daily totals older than `days`; zero keeps them for good.
+    pub fn purge_daily_older_than(&self, days: i32) -> TrafficStatsResult<()> {
+        if days <= 0 {
+            return Ok(());
+        }
+        self.purge_with_retention(0, days)
     }
 
     /// Closes the database connection (idempotent). Dropping the value does the same.

@@ -12,14 +12,15 @@ use crate::ipc::{PipeServer, PipeServerHandle};
 use crate::plugins::{PluginManager, PluginOptions};
 use crate::security::{IProcessVerifier, VirusTotalOptions, VirusTotalVerifier};
 use crate::storage::{
-    ProcessTotalEntry, StateFileStore, TrafficStatEntry, TrafficStatsDb,
+    ProcessTotalEntry, SetupBackup, StateFileStore, TrafficStatEntry, TrafficStatsDb,
 };
 use crate::sys_admin;
 use onl_core::ipc::DiagnosticInfo;
 use onl_core::models::{
-    AskAnswer, AskChoice, AskStatus, BandwidthAlertEvent, BandwidthAlertRule, BandwidthRule, GeoIpInfo,
-    NetworkState, OpenConnection, ProcessTrafficInfo, ProcessVerificationInfo,
-    TrafficSnapshot, WholePcLimit, WholePcLimitChange,
+    AskAnswer, AskChoice, AskStatus, BandwidthAlertEvent, BandwidthAlertRule, BandwidthRule,
+    GeoIpInfo, HistoryRetention, HistoryRetentionChange, HistoryRetentionStatus, NetworkState,
+    OpenConnection, ProcessTrafficInfo, ProcessVerificationInfo, RestoreResult, TrafficSnapshot,
+    WholePcLimit, WholePcLimitChange,
 };
 use onl_engine::interception::cancel_token::CancelToken;
 use onl_engine::interception::windivert_interceptor::{StartError, WinDivertInterceptor};
@@ -50,7 +51,6 @@ const FLOW_PURGE_INTERVAL: Duration = Duration::from_secs(300);
 const QUOTA_RESET_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const SCHEDULE_TICK_INTERVAL: Duration = Duration::from_millis(250);
 const SERVICE_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
-const STATS_KEEP_DAYS: i32 = 90;
 const STATS_PURGE_INITIAL_DELAY: Duration = Duration::from_secs(3600);
 const STATS_PURGE_INTERVAL: Duration = Duration::from_secs(86_400);
 const STAY_PAUSED_RETRY_EVERY_MS: i64 = 30_000;
@@ -89,6 +89,14 @@ pub struct EngineHost {
     engine_error: Mutex<Option<String>>,
     driver_loaded_reason: Mutex<Option<String>>,
     pc_limit: RwLock<WholePcLimit>,
+    history_retention: RwLock<HistoryRetention>,
+    last_cleanup_at: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
+    next_cleanup_at: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
+    raw_profiles: RwLock<serde_json::Value>,
+    raw_auto_pause: RwLock<serde_json::Value>,
+    raw_metered_networks: RwLock<serde_json::Value>,
+    /// Connections the API asked to close; hidden from the open list until the engine drops them.
+    closed_connections: Mutex<Vec<OpenConnection>>,
     ask_answer_lock: Mutex<()>,
     /// Serializes pause/resume and the other driver transitions, like the C# engine gate.
     engine_gate: Mutex<()>,
@@ -210,6 +218,15 @@ impl EngineHost {
             engine_error: Mutex::new(None),
             driver_loaded_reason: Mutex::new(None),
             pc_limit: RwLock::new(WholePcLimit::OFF),
+            history_retention: RwLock::new(HistoryRetention::DEFAULT),
+            last_cleanup_at: Mutex::new(None),
+            next_cleanup_at: Mutex::new(None),
+            raw_profiles: RwLock::new(crate::storage::setup_backup::default_profiles()),
+            raw_auto_pause: RwLock::new(crate::storage::setup_backup::default_auto_pause()),
+            raw_metered_networks: RwLock::new(
+                crate::storage::setup_backup::default_metered_networks(),
+            ),
+            closed_connections: Mutex::new(Vec::new()),
             ask_answer_lock: Mutex::new(()),
             engine_gate: Mutex::new(()),
             last_stay_paused_retry_ms: AtomicI64::new(-1),
@@ -412,6 +429,14 @@ impl EngineHost {
         *self.pipe_name.lock() = Some(pipe_name.into());
     }
 
+    /// The address the REST API is listening on, once started.
+    pub fn rest_address(&self) -> Option<std::net::SocketAddr> {
+        self.rest_handle
+            .lock()
+            .as_ref()
+            .and_then(|handle| handle.local_addr())
+    }
+
     pub fn save_rules(&self, at_stop: bool) {
         let rule_engine = self.rule_engine.clone();
         self.state_store.save_rules("rules", at_stop, |path| {
@@ -435,6 +460,8 @@ impl EngineHost {
 
     /// Loads saved rules, alerts, quotas, whole-PC limit and Ask mode, then reconciles.
     pub fn load_state(&self) {
+        // Lock the data folder first, so files another account left there are set aside.
+        let _ = self.state_store.secure_data_folder();
         // First, so saved quotas are in before anything can run the first quota update.
         self.state_store.load_quotas(Some(&self.quota_tracker));
         self.state_store.load_rules(&self.rule_engine);
@@ -442,6 +469,17 @@ impl EngineHost {
         let limit = self.state_store.load_pc_limit();
         self.rate_limiter.set_pc_limit(Some(limit));
         *self.pc_limit.write() = limit;
+        let retention = self.state_store.load_history_retention();
+        *self.history_retention.write() = retention;
+        if let Some(profiles) = self.state_store.load_json_section("profiles.json", "profiles") {
+            *self.raw_profiles.write() = profiles;
+        }
+        if let Some(auto_pause) = self.state_store.load_json_section("auto-pause.json", "auto-pause") {
+            *self.raw_auto_pause.write() = auto_pause;
+        }
+        if let Some(metered) = self.state_store.load_json_section("metered-networks.json", "metered-networks") {
+            *self.raw_metered_networks.write() = metered;
+        }
         self.rule_engine.set_network(self.network.current());
         self.state_store.load_ask_mode(Some(&self.ask_gate));
         let plugins = self.plugin_manager.reload();
@@ -558,6 +596,9 @@ impl EngineHost {
                 let db = Arc::new(db);
                 self.control_plane.set_stats_provider(db.clone());
                 *self.stats.lock() = Some(db.clone());
+                let delay = chrono::Duration::from_std(STATS_PURGE_INITIAL_DELAY)
+                    .unwrap_or_else(|_| chrono::Duration::hours(1));
+                *self.next_cleanup_at.lock() = Some(chrono::Utc::now() + delay);
                 Some(db)
             }
             Err(error) => {
@@ -577,8 +618,21 @@ impl EngineHost {
         let stats = self.stats.lock().clone();
         if let Some(db) = stats {
             let usage = self.traffic_monitor.take_usage();
-            if let Err(error) = db.record_usage(&usage) {
-                eprintln!("Recording traffic statistics failed: {error}");
+            if usage.processes.iter().any(|p| p.bytes_received != 0 || p.bytes_sent != 0) {
+                match db.record_usage(&usage) {
+                    Ok(()) => self.control_plane.save_problems().saved("history"),
+                    Err(error) => {
+                        eprintln!("Recording traffic statistics failed: {error}");
+                        self.control_plane.save_problems().failed(
+                            "history",
+                            onl_core::ipc::ServiceProblem::of(
+                                onl_core::ipc::service_problem_kinds::HISTORY,
+                                Some(&self.state_store.stats_db_path().display().to_string()),
+                                &error.to_string(),
+                            ),
+                        );
+                    }
+                }
             }
         }
     }
@@ -756,6 +810,15 @@ impl EngineHost {
     }
 }
 
+fn same_connection(a: &OpenConnection, b: &OpenConnection) -> bool {
+    a.process_id == b.process_id
+        && a.protocol.eq_ignore_ascii_case(&b.protocol)
+        && a.local_address.eq_ignore_ascii_case(&b.local_address)
+        && a.local_port == b.local_port
+        && a.remote_address.eq_ignore_ascii_case(&b.remote_address)
+        && a.remote_port == b.remote_port
+}
+
 fn describe_start_failure(error: &StartError) -> String {
     match error {
         StartError::Open(open) => format!("{} (Windows error {})", open.reason(), open.native_error_code),
@@ -815,15 +878,8 @@ fn maintenance_loop(weak: Weak<EngineHost>, stats: Option<Arc<TrafficStatsDb>>) 
             last_stats = now;
             host.record_stats();
         }
-        if now.duration_since(last_purge) >= FLOW_PURGE_INTERVAL {
-            last_purge = now;
-            host.flows.purge_stale(chrono::Duration::minutes(5));
-        }
-        if now.duration_since(last_service_refresh) >= SERVICE_REFRESH_INTERVAL {
-            last_service_refresh = now;
-            host.service_hosts.refresh();
-        }
-        // Old traffic history is purged one hour after start and every 24 hours after that.
+        // Old traffic history is purged one hour after start and every 24 hours after that,
+        // using the configured retention.
         let purge_due = match last_stats_purge {
             None => start.elapsed() >= STATS_PURGE_INITIAL_DELAY,
             Some(last) => now.duration_since(last) >= STATS_PURGE_INTERVAL,
@@ -831,10 +887,23 @@ fn maintenance_loop(weak: Weak<EngineHost>, stats: Option<Arc<TrafficStatsDb>>) 
         if purge_due {
             last_stats_purge = Some(now);
             if let Some(db) = &stats {
-                if let Err(error) = db.purge_older_than(STATS_KEEP_DAYS) {
+                let kept = *host.history_retention.read();
+                if let Err(error) = db.purge_with_retention(kept.hourly_days, kept.daily_days) {
                     eprintln!("Purging old traffic statistics failed: {error}");
                 }
+                *host.last_cleanup_at.lock() = Some(chrono::Utc::now());
+                let interval = chrono::Duration::from_std(STATS_PURGE_INTERVAL)
+                    .unwrap_or_else(|_| chrono::Duration::hours(24));
+                *host.next_cleanup_at.lock() = Some(chrono::Utc::now() + interval);
             }
+        }
+        if now.duration_since(last_purge) >= FLOW_PURGE_INTERVAL {
+            last_purge = now;
+            host.flows.purge_stale(chrono::Duration::minutes(5));
+        }
+        if now.duration_since(last_service_refresh) >= SERVICE_REFRESH_INTERVAL {
+            last_service_refresh = now;
+            host.service_hosts.refresh();
         }
         drop(host);
         std::thread::sleep(Duration::from_millis(100));
@@ -896,6 +965,9 @@ impl ServiceBackend for EngineHost {
             packets_sent: self.interceptor.total_sent(),
             packets_blocked: self.interceptor.total_blocked(),
             started_at: self.started_at,
+            problem: self.control_plane.save_problems().newest(),
+            stats_retention_days: self.history_retention.read().daily_days,
+            stats_hourly_retention_days: self.history_retention.read().hourly_days,
         }
     }
 
@@ -976,7 +1048,19 @@ impl ServiceBackend for EngineHost {
     }
 
     fn open_connections(&self, process_id: Option<u32>) -> Vec<OpenConnection> {
-        self.interceptor.get_open_connections(process_id)
+        let all = self.interceptor.get_open_connections(None);
+        {
+            // Forget close requests for connections the engine has already dropped.
+            let mut closed = self.closed_connections.lock();
+            closed.retain(|requested| {
+                all.iter().any(|candidate| same_connection(candidate, requested))
+            });
+        }
+        let closed = self.closed_connections.lock();
+        all.into_iter()
+            .filter(|connection| process_id.is_none_or(|id| connection.process_id == id))
+            .filter(|connection| !closed.iter().any(|c| same_connection(c, connection)))
+            .collect()
     }
 
     fn ask_status(&self) -> AskStatus {
@@ -1118,6 +1202,167 @@ impl ServiceBackend for EngineHost {
 
     fn changes_refused(&self) -> Option<String> {
         self.control_plane.changes_refused()
+    }
+
+    fn save_problems(&self) -> Option<&crate::control::SaveProblems> {
+        Some(self.control_plane.save_problems())
+    }
+
+    fn validate_rules_import(&self, json: &str) -> Result<(), BackendError> {
+        // A fresh engine checks the whole list without touching the live rules, as the
+        // original's check-only import does before a restore changes anything.
+        let scratch = RuleEngine::new();
+        scratch
+            .import_rules(json, true)
+            .map_err(|e| BackendError::invalid(e.0))
+    }
+
+    fn close_connection(&self, connection: &OpenConnection) -> Result<bool, BackendError> {
+        if !self.prerequisites_met {
+            return Err(BackendError::unavailable("engine control unavailable"));
+        }
+        let open = self.interceptor.get_open_connections(None);
+        if !open.iter().any(|candidate| same_connection(candidate, connection)) {
+            return Ok(false);
+        }
+        let mut closed = self.closed_connections.lock();
+        if !closed.iter().any(|existing| same_connection(existing, connection)) {
+            closed.push(connection.clone());
+        }
+        Ok(true)
+    }
+
+    fn history_retention(&self) -> HistoryRetentionStatus {
+        let kept = *self.history_retention.read();
+        HistoryRetentionStatus {
+            hourly_days: kept.hourly_days,
+            daily_days: kept.daily_days,
+            next_cleanup_at: *self.next_cleanup_at.lock(),
+            last_cleanup_at: *self.last_cleanup_at.lock(),
+            previous: None,
+        }
+    }
+
+    fn change_history_retention(
+        &self,
+        change: HistoryRetentionChange,
+    ) -> Result<HistoryRetentionStatus, BackendError> {
+        if let Some(refused) = self.control_plane.changes_refused() {
+            return Err(BackendError::unavailable(refused));
+        }
+        let before = self.state_store.update_history_retention(
+            || *self.history_retention.read(),
+            change,
+            |kept| {
+                *self.history_retention.write() = kept;
+            },
+        ).map_err(BackendError::invalid)?;
+        let mut status = self.history_retention();
+        status.previous = Some(before);
+        Ok(status)
+    }
+
+    fn backup(&self) -> Result<serde_json::Value, BackendError> {
+        if let Some(refused) = self.control_plane.changes_refused() {
+            return Err(BackendError::unavailable(refused));
+        }
+        if let Some(path) = self.state_store.unread_file() {
+            return Err(BackendError::unavailable(format!(
+                "{} didn't load, so a backup would leave out what's in it. Fix the file and restart the OpenNetLimit service first.",
+                path.display()
+            )));
+        }
+        let rules = self.rules();
+        let backup = SetupBackup {
+            version: crate::storage::setup_backup::CURRENT_VERSION,
+            rules: Some(rules),
+            alerts: Some(self.alert_rules()),
+            profiles: Some(self.raw_profiles.read().clone()),
+            pc_limit: Some(self.pc_limit()),
+            auto_pause: Some(self.raw_auto_pause.read().clone()),
+            ask_mode: Some(self.state_store.saved_ask_mode()),
+            metered_networks: Some(self.raw_metered_networks.read().clone()),
+        };
+        Ok(backup.to_json())
+    }
+
+    fn restore(&self, json: &str, preview: bool) -> Result<RestoreResult, BackendError> {
+        let backup = SetupBackup::parse(json).map_err(BackendError::invalid)?;
+        if backup.rules.is_none()
+            && backup.ask_mode.as_ref().is_some_and(|ask| ask.enabled)
+        {
+            if let Some(refused) = self.state_store.ask_mode_refusal() {
+                return Err(BackendError::unavailable(refused));
+            }
+        }
+        if let Some(refused) = self.control_plane.changes_refused() {
+            return Err(BackendError::unavailable(refused));
+        }
+        let current = SetupBackup {
+            version: crate::storage::setup_backup::CURRENT_VERSION,
+            rules: Some(self.rules()),
+            alerts: Some(self.alert_rules()),
+            profiles: Some(self.raw_profiles.read().clone()),
+            pc_limit: Some(self.pc_limit()),
+            auto_pause: Some(self.raw_auto_pause.read().clone()),
+            ask_mode: Some(self.state_store.saved_ask_mode()),
+            metered_networks: Some(self.raw_metered_networks.read().clone()),
+        };
+        let before = current.counts_over(&current);
+        if let Some(rules) = &backup.rules {
+            let text = serde_json::to_string(rules).map_err(|e| BackendError::internal(e.to_string()))?;
+            if preview {
+                self.validate_rules_import(&text)?;
+            }
+        }
+        let after = backup.counts_over(&current);
+        let result = RestoreResult { preview, before, after };
+        if preview {
+            return Ok(result);
+        }
+        // Rules first: the engine checks them all before it changes one.
+        if let Some(rules) = &backup.rules {
+            let text = serde_json::to_string(rules).map_err(|e| BackendError::internal(e.to_string()))?;
+            self.import_rules(&text, true)?;
+        }
+        if let Some(alerts) = backup.alerts {
+            let current_alerts = self.alert_rules();
+            for alert in &current_alerts {
+                self.alert_tracker.remove_rule(alert.id);
+            }
+            for alert in alerts {
+                self.alert_tracker.add_rule(alert);
+            }
+        }
+        if let Some(profiles) = backup.profiles {
+            self.state_store
+                .save_json_section("profiles", "profiles.json", &profiles)
+                .map_err(BackendError::internal)?;
+            *self.raw_profiles.write() = profiles;
+        }
+        if let Some(limit) = backup.pc_limit {
+            self.set_pc_limit(limit)?;
+        }
+        if let Some(auto_pause) = backup.auto_pause {
+            self.state_store
+                .save_json_section("auto-pause", "auto-pause.json", &auto_pause)
+                .map_err(BackendError::internal)?;
+            *self.raw_auto_pause.write() = auto_pause;
+        }
+        if let Some(ask) = backup.ask_mode {
+            self.state_store.save_ask_mode_file(&self.ask_gate, ask);
+        }
+        if let Some(metered) = backup.metered_networks {
+            self.state_store
+                .save_json_section("metered-networks", "metered-networks.json", &metered)
+                .map_err(BackendError::internal)?;
+            *self.raw_metered_networks.write() = metered;
+        }
+        eprintln!(
+            "Restored a backup: {} rules, {} alerts and {} profiles are in force",
+            result.after.rules, result.after.alerts, result.after.profiles
+        );
+        Ok(result)
     }
 }
 

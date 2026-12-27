@@ -3,6 +3,8 @@
 pub const PIPE_NAME: &str = "OpenNetLimit";
 pub const PROTOCOL_VERSION: i32 = 1;
 pub const RULE_NOT_FOUND: &str = "rule not found";
+pub const ALERT_RULE_NOT_FOUND: &str = "alert rule not found";
+pub const CONNECTION_NOT_OPEN: &str = "that connection isn't open any more";
 
 pub const READ_COMMANDS: &[&str] = &[
     "SNAPSHOT",
@@ -23,6 +25,13 @@ pub const READ_COMMANDS: &[&str] = &[
     "PC_LIMIT",
     "CONNECTIONS",
     "ASK",
+    "AUTO_PAUSE",
+    "PROFILES",
+    "EXPLAIN_RULES",
+    "HISTORY",
+    "PC_LIMIT_SUGGESTION",
+    "METERED_NETWORKS",
+    "BACKUP",
 ];
 
 pub const WRITE_COMMANDS: &[&str] = &[
@@ -45,6 +54,19 @@ pub const WRITE_COMMANDS: &[&str] = &[
     // The REST API key lets a caller make every change above, so only administrators set it.
     "SET_API_KEY",
     "CLEAR_API_KEY",
+    "SET_HISTORY",
+    "RESTORE",
+    "PREVIEW_RESTORE",
+    "CLOSE_CONNECTION",
+    "SET_AUTO_PAUSE",
+    "ADD_PROFILE",
+    "USE_PROFILE",
+    "DELETE_PROFILE",
+    "SET_PROFILE_TRIGGERS",
+    "SET_METERED_NETWORKS",
+    "SET_PROFILE_PC_LIMIT",
+    "SET_VIRUSTOTAL_KEY",
+    "CLEAR_VIRUSTOTAL_KEY",
 ];
 
 pub fn is_valid_command(command: &str) -> bool {
@@ -56,8 +78,87 @@ pub fn requires_admin(command: &str) -> bool {
     WRITE_COMMANDS.iter().any(|c| c.eq_ignore_ascii_case(command))
 }
 
+/// What a [`ServiceProblem`] is about. A later service can have more of them.
+pub mod service_problem_kinds {
+    /// A change is in force, but its file couldn't be written, so a restart loses it.
+    pub const CHANGE: &str = "change";
+    /// How much of the data caps is used couldn't be written.
+    pub const QUOTA_USE: &str = "quotaUse";
+    /// What apps used couldn't be written to the traffic history.
+    pub const HISTORY: &str = "history";
+    /// Traffic the PC routes for others can't be read, so the whole-PC limit leaves it out.
+    pub const ROUTED_TRAFFIC: &str = "routedTraffic";
+}
+
+/// Something that went wrong beside what the service was asked: a change that's in force but
+/// couldn't be saved, or work it does on its own that failed. Mirrors `Core/IPC/ServiceProblem.cs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ServiceProblem {
+    /// One of [`service_problem_kinds`].
+    pub kind: String,
+    /// The file that couldn't be written, with its folder. Null when it isn't about a file.
+    pub file: Option<String>,
+    /// Why, in the words Windows or the service gave.
+    pub reason: String,
+    /// The whole of it as a sentence, for `onl` and scripts.
+    pub message: String,
+}
+
+impl ServiceProblem {
+    /// The field the reply to a change has when the change couldn't be saved.
+    pub const NOT_SAVED_FIELD: &'static str = "notSaved";
+
+    pub fn of(kind: &str, file: Option<&str>, reason: &str) -> Self {
+        let file_text = file.unwrap_or("");
+        let message = match kind {
+            service_problem_kinds::QUOTA_USE => format!(
+                "How much of each data cap is used couldn't be saved to {file_text}, so a restart would bring back an older count: {reason}"
+            ),
+            service_problem_kinds::HISTORY => format!(
+                "What apps used couldn't be written to {file_text}, so the history leaves it out: {reason}"
+            ),
+            service_problem_kinds::ROUTED_TRAFFIC => format!(
+                "Traffic this PC passes on for other devices doesn't count toward the whole-PC limit, because it couldn't be watched: {reason}"
+            ),
+            _ => format!(
+                "What you changed is in force but couldn't be saved to {file_text}, so a restart will lose it: {reason}"
+            ),
+        };
+        Self {
+            kind: kind.to_string(),
+            file: file.map(str::to_string),
+            reason: reason.to_string(),
+            message,
+        }
+    }
+
+    /// Why the change a reply answers couldn't be saved, or `None` when it was.
+    pub fn not_saved_in(reply: Option<&str>) -> Option<ServiceProblem> {
+        let reply = reply?;
+        let value: serde_json::Value = serde_json::from_str(reply).ok()?;
+        let problem = value.as_object()?.get(Self::NOT_SAVED_FIELD)?;
+        if !problem.is_object() {
+            return None;
+        }
+        serde_json::from_value::<ServiceProblem>(problem.clone()).ok()
+    }
+
+    /// The reply with nothing in it but what the service sends when the change was saved.
+    pub fn without_not_saved(reply: &str) -> String {
+        if Self::not_saved_in(Some(reply)).is_none() {
+            return reply.to_string();
+        }
+        let Ok(serde_json::Value::Object(mut body)) = serde_json::from_str::<serde_json::Value>(reply) else {
+            return reply.to_string();
+        };
+        body.remove(Self::NOT_SAVED_FIELD);
+        serde_json::to_string(&serde_json::Value::Object(body)).unwrap_or_else(|_| reply.to_string())
+    }
+}
+
 /// Service diagnostics reported over the pipe and REST API.
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct DiagnosticInfo {
     pub protocol_version: i32,
@@ -67,6 +168,8 @@ pub struct DiagnosticInfo {
     pub stay_paused: bool,
     pub driver_loaded_reason: Option<String>,
     pub changes_refused: Option<String>,
+    /// The newest thing that went wrong beside the engine, such as a change that couldn't be saved.
+    pub problem: Option<ServiceProblem>,
     pub active_flows: i32,
     pub active_rules: i32,
     pub network: Option<crate::models::NetworkState>,
@@ -75,14 +178,40 @@ pub struct DiagnosticInfo {
     pub packets_sent: i64,
     pub packets_blocked: i64,
     pub started_at: chrono::DateTime<chrono::Utc>,
+    /// Days the history keeps an app's daily totals, or 0 when they're kept for good.
+    pub stats_retention_days: i32,
+    /// Days the history keeps an app's traffic hour by hour.
+    pub stats_hourly_retention_days: i32,
+}
+
+impl Default for DiagnosticInfo {
+    fn default() -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            running: false,
+            engine_error: None,
+            paused: false,
+            stay_paused: false,
+            driver_loaded_reason: None,
+            changes_refused: None,
+            problem: None,
+            active_flows: 0,
+            active_rules: 0,
+            network: None,
+            packets_delayed: 0,
+            packets_dropped: 0,
+            packets_sent: 0,
+            packets_blocked: 0,
+            started_at: chrono::DateTime::default(),
+            stats_retention_days: crate::models::HistoryRetention::DEFAULT.daily_days,
+            stats_hourly_retention_days: crate::models::HistoryRetention::DEFAULT.hourly_days,
+        }
+    }
 }
 
 impl DiagnosticInfo {
     pub fn new() -> Self {
-        Self {
-            protocol_version: PROTOCOL_VERSION,
-            ..Default::default()
-        }
+        Self::default()
     }
 }
 

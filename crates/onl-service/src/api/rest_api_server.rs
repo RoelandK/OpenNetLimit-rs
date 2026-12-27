@@ -425,6 +425,107 @@ impl RestApiServer {
         }
     }
 
+    /// The answer to a request for another host: 421 Misdirected Request, with no body.
+    pub fn misdirected() -> RestApiResponse {
+        RestApiResponse::new(421, "", "")
+    }
+
+    const LOOPBACK_NAMES: [&'static str; 3] = ["127.0.0.1", "localhost", "[::1]"];
+
+    /// Whether a request names this API in its Host, and in its Origin when it sends one.
+    /// Windows hands the API every request that reaches its address whatever the Host says, and
+    /// loopback reads need no key, so a web page whose name was pointed at 127.0.0.1 could read
+    /// them all. The names are the loopback ones and the host of each prefix, with that prefix's
+    /// port. Through a wildcard prefix (`+` or `*`) a request from another PC may name the PC any
+    /// way, since every such request needs the key.
+    pub fn names_this_api(
+        urls: &[String],
+        host: Option<&str>,
+        origin: Option<&str>,
+        is_loopback: bool,
+    ) -> bool {
+        let Some(host) = host.map(str::trim).filter(|h| !h.is_empty()) else {
+            return false;
+        };
+        let mut hosts: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut origins: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut zero_port_bases: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for url in urls {
+            let named = url
+                .replace("://+:", "://localhost:")
+                .replace("://*:", "://localhost:");
+            let wildcard = named != *url;
+            let Ok(uri) = ParsedUrl::parse(&named) else {
+                continue;
+            };
+            let default_port = if uri.scheme == "https" { 443 } else { 80 };
+            let is_default = uri.port == default_port;
+            let uri_host = if uri.host.contains(':') && !uri.host.starts_with('[') {
+                format!("[{}]", uri.host)
+            } else {
+                uri.host.clone()
+            };
+            let mut names: Vec<String> = Self::LOOPBACK_NAMES.iter().map(|s| s.to_string()).collect();
+            if !wildcard {
+                names.push(uri_host);
+            }
+            let mut authorities: Vec<String> = Vec::new();
+            for name in &names {
+                if uri.port == 0 {
+                    zero_port_bases.insert(name.to_ascii_lowercase());
+                    authorities.push(name.clone());
+                    origins.insert(format!("{}://{}", uri.scheme, name));
+                }
+                authorities.push(format!("{name}:{}", uri.port));
+                if is_default {
+                    authorities.push(name.clone());
+                }
+            }
+            if wildcard && !is_loopback {
+                authorities.push(host.to_string());
+                if uri.port == 0 {
+                    zero_port_bases.insert(host.to_ascii_lowercase());
+                }
+            }
+            for authority in authorities {
+                hosts.insert(authority.clone());
+                origins.insert(format!("{}://{authority}", uri.scheme));
+            }
+        }
+        let host_matches = hosts.contains(host)
+            || host
+                .rsplit_once(':')
+                .filter(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+                .is_some_and(|(base, _)| zero_port_bases.contains(&base.to_ascii_lowercase()));
+        let origin_ok = match origin {
+            None => true,
+            Some(origin) => {
+                origins.contains(origin)
+                    || origin
+                        .split_once("://")
+                        .is_some_and(|(scheme, authority)| {
+                            let scheme_ok = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+                            if !scheme_ok {
+                                return false;
+                            }
+                            if origins.contains(&format!("{scheme}://{authority}")) {
+                                return true;
+                            }
+                            authority
+                                .rsplit_once(':')
+                                .filter(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+                                .is_some_and(|(base, _)| {
+                                    zero_port_bases.contains(&base.to_ascii_lowercase())
+                                        && origins.iter().any(|o| {
+                                            o.eq_ignore_ascii_case(&format!("{scheme}://{base}"))
+                                        })
+                                })
+                        })
+            }
+        };
+        host_matches && origin_ok
+    }
+
     /// Plain HTTP listeners beyond loopback send the key and replies in clear text.
     pub fn plain_http_warning(urls: &[String]) -> Option<String> {
         let plain: Vec<&String> = urls
@@ -616,9 +717,18 @@ fn handle_connection(
         }
     };
 
+    let is_loopback = RestApiServer::is_loopback(peer.map(|p| p.ip()));
+    if !RestApiServer::names_this_api(
+        inner.options.urls(),
+        header_value(&head.headers, "host"),
+        header_value(&head.headers, "origin"),
+        is_loopback,
+    ) {
+        write_response(reader.get_mut(), &RestApiServer::misdirected());
+        return;
+    }
     let body_kind = body_kind_from_headers(&head.headers);
     let api_key = api_key_from_headers(&head.headers);
-    let is_loopback = RestApiServer::is_loopback(peer.map(|p| p.ip()));
     let client = RestApiServer::client_key(peer.map(|p| p.ip()));
     let request = RestApiRequest::new(
         head.method,
@@ -889,6 +999,7 @@ fn reason_phrase(status: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
+        421 => "Misdirected Request",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
