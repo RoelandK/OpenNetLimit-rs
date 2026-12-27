@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      verify_arm64:
+        description: "Verify the workspace compiles for aarch64-pc-windows-msvc (no ARM64 package)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -28,9 +33,53 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --workspace
 
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          function Find-Iscc {
+            $candidates = @()
+            $command = Get-Command 'ISCC.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($command) { $candidates += $command.Source }
+            $bases = @()
+            $programFilesX86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+            if ($programFilesX86) { $bases += $programFilesX86 }
+            if ($env:ProgramFiles) { $bases += $env:ProgramFiles }
+            if ($env:LOCALAPPDATA) { $bases += (Join-Path $env:LOCALAPPDATA 'Programs') }
+            foreach ($base in $bases) {
+              foreach ($product in 'Inno Setup 7', 'Inno Setup 6') {
+                $candidates += (Join-Path (Join-Path $base $product) 'ISCC.exe')
+              }
+            }
+            return $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          }
+
+          $iscc = Find-Iscc
+          if (-not $iscc) {
+            Write-Host 'Inno Setup not found; installing with Chocolatey...'
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw 'Chocolatey failed to install Inno Setup.' }
+            $iscc = Find-Iscc
+          }
+          if (-not $iscc) {
+            $roots = @()
+            $programFilesX86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+            if ($programFilesX86) { $roots += (Join-Path $programFilesX86 'Inno Setup*') }
+            if ($env:ProgramFiles) { $roots += (Join-Path $env:ProgramFiles 'Inno Setup*') }
+            $found = Get-ChildItem -Path $roots -Filter 'ISCC.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { $iscc = $found.FullName }
+          }
+          if (-not $iscc) { throw 'ISCC.exe was not found after installing Inno Setup.' }
+          "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Split-Path -Parent $iscc | Out-File -FilePath $env:GITHUB_PATH -Append
+          Write-Host "Using $iscc"
+
       - name: Package dist (downloads WinDivert 2.2.2 x64 and adds docs/licenses)
         shell: pwsh
-        run: ./scripts/build-release.ps1 -SkipBuild
+        run: ./scripts/build-release.ps1 -SkipBuild -SkipInstaller
+
+      - name: Build Inno Setup installer (x64)
+        shell: pwsh
+        run: ./scripts/build-installer.ps1 -SourceDir dist -OutputDir artifacts -IsccPath "$env:ISCC"
 
       - name: Zip the package
         shell: pwsh
@@ -50,7 +99,10 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: OpenNetLimit-rs ${{ github.ref_name }}
-          files: OpenNetLimit-rs-*-win-x64.zip
+          files: |
+            OpenNetLimit-rs-*-win-x64.zip
+            artifacts/OpenNetLimit-rs-*-setup.exe
+          fail_on_unmatched_files: true
           generate_release_notes: true
 
       - name: Upload package as workflow artifact
@@ -58,4 +110,28 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: opennetlimit-rs-win-x64
-          path: OpenNetLimit-rs-*-win-x64.zip
+          path: |
+            OpenNetLimit-rs-*-win-x64.zip
+            artifacts/OpenNetLimit-rs-*-setup.exe
+
+  arm64-readiness:
+    name: Verify ARM64 compile readiness (no ARM64 package)
+    if: github.event_name == 'workflow_dispatch' && inputs.verify_arm64 == true
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      # WinDivert 2.2.2-A ships no ARM64 WinDivert.dll or driver, so an ARM64 release package
+      # cannot work yet. This job only checks that the Rust workspace compiles for the target.
+      - name: Check workspace for aarch64-pc-windows-msvc
+        run: cargo check --workspace --target aarch64-pc-windows-msvc
