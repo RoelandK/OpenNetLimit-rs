@@ -1,0 +1,66 @@
+OpenNetLimit-rs - third-party notices
+=====================================
+
+OpenNetLimit-rs is a Rust rewrite of OpenNetLimit. It uses and is derived from
+the following third-party work.
+
+
+OpenNetLimit (original project)
+-------------------------------
+
+Copyright (c) 2026 OpenNetLimit Contributors
+Author: SysAdminDoc
+https://github.com/SysAdminDoc/OpenNetLimit
+
+Licensed under the MIT License.
+
+OpenNetLimit-rs is based on OpenNetLimit v1.1.0: the behaviour, rule engine
+semantics, JSON and pipe wire formats, desktop layout and the application icon
+(OpenNetLimit.ico) come from that project, written in C# / .NET. The MIT
+license text and copyright notice are reproduced in LICENSE at the root of
+this repository. This project is not affiliated with or endorsed by the
+original author.
+
+
+WinDivert
+---------
+
+Copyright (c) Basil (basil00)
+https://github.com/basil00/WinDivert
+https://reqrypt.org/windivert.html
+
+Licensed under your choice of:
+  - GNU Lesser General Public License v3.0 (LGPL-3.0)
+  - GNU General Public License v2.0 (GPL-2.0)
+
+WinDivert is a user-mode packet capture/injection library and kernel driver for
+Windows. OpenNetLimit-rs intercepts network packets with it to enforce
+per-process bandwidth limits. The release package (and dist\service\) ships
+WinDivert 2.2.2 x64 unmodified as WinDivert.dll and WinDivert64.sys; the driver
+is signed and must be loaded with administrator privileges. WinDivert is not
+part of this repository's source code and is downloaded by
+scripts/build-release.ps1 from https://reqrypt.org/download/WinDivert-2.2.2-A.zip.
+
+Note: WinDivert's signed driver may be flagged by enterprise security tools
+(EDR/AV) or blocked under Hypervisor-Protected Code Integrity (HVCI).
+See: https://www.loldrivers.io/drivers/45a31a17-f78d-48ec-beba-74f6bfc5f96e/
+
+
+Rust crates
+-----------
+
+OpenNetLimit-rs is built from the crates listed in Cargo.lock. The main ones:
+
+  eframe, egui, egui_plot, image   MIT OR Apache-2.0   (emilk and contributors)
+  rfd                              MIT                (PolyMeilex and contributors)
+  rusqlite                         MIT                (rusqlite contributors)
+  SQLite (bundled via rusqlite)    Public domain       (sqlite.org)
+  serde, serde_json                MIT OR Apache-2.0   (serde contributors)
+  chrono                           MIT OR Apache-2.0   (chrono contributors)
+  uuid                             Apache-2.0 OR MIT   (uuid contributors)
+  parking_lot, arc-swap            MIT OR Apache-2.0
+  sha2                             MIT OR Apache-2.0   (RustCrypto)
+  native-tls                       MIT OR Apache-2.0
+
+Each crate is distributed under its own license; see the crate sources and
+Cargo.lock for the complete list and copyright notices.

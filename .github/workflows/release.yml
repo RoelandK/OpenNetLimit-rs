@@ -1,0 +1,61 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish Windows x64 package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        run: cargo build --release --workspace
+
+      - name: Package dist (downloads WinDivert 2.2.2 x64 and adds docs/licenses)
+        shell: pwsh
+        run: ./scripts/build-release.ps1 -SkipBuild
+
+      - name: Zip the package
+        shell: pwsh
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          $tag = if ($env:REF_TYPE -eq 'tag') { $env:REF_NAME } else { "dev-$($env:RUN_NUMBER)" }
+          $name = "OpenNetLimit-rs-$tag-win-x64"
+          Copy-Item -LiteralPath dist -Destination $name -Recurse
+          Compress-Archive -Path $name -DestinationPath "$name.zip"
+          "ZIP=$name.zip" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: OpenNetLimit-rs ${{ github.ref_name }}
+          files: OpenNetLimit-rs-*-win-x64.zip
+          generate_release_notes: true
+
+      - name: Upload package as workflow artifact
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: opennetlimit-rs-win-x64
+          path: OpenNetLimit-rs-*-win-x64.zip

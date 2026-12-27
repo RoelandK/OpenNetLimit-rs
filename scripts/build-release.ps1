@@ -33,7 +33,7 @@ Copy-Item (Join-Path $release 'onl.exe') (Join-Path $dist 'onl.exe')
 Copy-Item (Join-Path $release 'onl-ui.exe') (Join-Path $dist 'OpenNetLimit.UI.exe')
 Copy-Item (Join-Path $PSScriptRoot 'Install-Service.ps1') $dist
 Copy-Item (Join-Path $PSScriptRoot 'Uninstall-Service.ps1') $dist
-foreach ($doc in 'README.md', 'PORTING.md', 'LICENSE') {
+foreach ($doc in 'README.md', 'PORTING.md', 'LICENSE', 'THIRD-PARTY-NOTICES.txt') {
     $path = Join-Path $root $doc
     if (Test-Path -LiteralPath $path) { Copy-Item $path $dist }
 }

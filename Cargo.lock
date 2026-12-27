@@ -1838,6 +1838,7 @@ dependencies = [
  "chrono",
  "eframe",
  "egui_plot",
+ "image",
  "onl-core",
  "rfd",
  "serde",

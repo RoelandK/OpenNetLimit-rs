@@ -1,105 +1,154 @@
-# OpenNetLimit — Rust port
+# OpenNetLimit-rs
 
-A Rust rewrite of [OpenNetLimit](https://github.com/SysAdminDoc/OpenNetLimit) v1.1.0 (MIT): Windows
-per-application bandwidth control, live per-process traffic monitoring, rules, quotas, schedules,
-Ask mode, history, a CLI, a loopback REST API and an MCP server for AI agents - enforced through
-the signed WinDivert driver.
+A Rust rewrite of [OpenNetLimit](https://github.com/SysAdminDoc/OpenNetLimit) 1.1.0: per-application
+bandwidth control for Windows. A service enforces download and upload limits through the signed
+WinDivert driver; a desktop app, a command-line tool, a loopback REST API and an MCP server talk to
+it.
 
-The original C# source is kept read-only at `OpenNetLimit-main`
-as the reference. Wire formats (named-pipe protocol, REST JSON, `rules.json`, `alerts.json`,
-`quotas.json`, `traffic.db`, …) follow the original so existing tools and data stay compatible.
+![OpenNetLimit desktop app on the Real-time tab, with Steam pinned to the top and inline limits in the per-app table](docs/assets/realtime.png)
 
-## Workspace
+*Real-time tab on built-in sample data. The pushpin keeps Steam at the top; limits, priority and
+Block are edited directly in the row.*
 
-| Crate | Binary / lib | Original project |
-|---|---|---|
-| `crates/onl-core` | lib `onl_core` | `OpenNetLimit.Core` — models, JSON enums, rule matching, helpers, IPC protocol |
-| `crates/onl-engine` | lib `onl_engine` | `OpenNetLimit.Engine` — rate limiting, rules/quotas/alerts/Ask mode, monitoring, WinDivert packet loop, DNS, tunnels, driver lifecycle |
-| `crates/onl-service` | lib + `onl-service.exe` | `OpenNetLimit.Service` — Windows service host, state files, SQLite history, named-pipe server, REST API, plugins, GeoIP/VirusTotal |
-| `crates/onl-cli` | `onl.exe` | `OpenNetLimit.CLI` - full scriptable CLI, plus `onl mcp` (MCP stdio server) |
-| `crates/onl-ui` | `onl-ui.exe` | `OpenNetLimit.UI` - eframe/egui desktop dashboard (English / Spanish / Simplified Chinese) |
-| `crates/onl-mcp` | lib `onl_mcp` | (new, not in the C# original) Model Context Protocol server: 26 tools, resources and prompts; legacy handshake revisions and the stateless `2026-07-28` revision, shared by `onl mcp` and the service's `POST /mcp` endpoint |
+Project page: [`docs/index.html`](docs/index.html) (ready for GitHub Pages, served from `docs/`).
 
-## Build and test
+## Download
 
-Requirements: Windows 10/11 x64, Rust (stable), a C compiler for the bundled SQLite (MSVC or
-MinGW-w64 gcc; this machine uses the `x86_64-pc-windows-gnu` toolchain with MinGW at
-`the MinGW-w64 bin folder` in `PATH`).
+New builds are published as **GitHub Releases**:
+<https://github.com/RoelandK/OpenNetLimit-rs/releases/latest>
+
+Each release attaches `OpenNetLimit-rs-<tag>-win-x64.zip`, built by the
+[release workflow](.github/workflows/release.yml) from the tagged commit. It contains:
+
+```
+OpenNetLimit-rs-<tag>-win-x64\
+  Install-Service.ps1          run from an Administrator PowerShell
+  Uninstall-Service.ps1
+  onl.exe                      CLI + `onl mcp`
+  OpenNetLimit.UI.exe          desktop dashboard
+  mcp.md, README.md, PORTING.md, LICENSE, THIRD-PARTY-NOTICES.txt
+  service\
+    OpenNetLimit.Service.exe   Windows service (registered as "OpenNetLimit")
+    WinDivert.dll              WinDivert 2.2.2 x64 (LGPL-3.0 / GPL-2.0)
+    WinDivert64.sys
+```
+
+Install: unpack the zip, run `.\Install-Service.ps1` from an Administrator PowerShell, then start
+`OpenNetLimit.UI.exe`. Builds are not code-signed, so SmartScreen may warn on first run.
+
+## What it does
+
+- **Live per-app traffic**: download and upload rates, totals and open connections per process,
+  a 60-second chart and expandable connection rows.
+- **Inline limits and Block**: type a KB/s limit in the row, pick Low / Normal / High priority,
+  or block the app. Rules support wildcard paths, Windows service names (`BITS`, `DoSvc`),
+  schedules and active days, protocol / port / IP / CIDR / domain / country filters,
+  metered-only mode, named networks and groups.
+- **Whole-PC limit**: one download and upload cap shared by all apps by priority; LAN traffic
+  excluded unless opted in.
+- **Quotas and alerts**: daily, weekly or monthly data caps with Throttle / Block / Warn only,
+  and speed-threshold alerts with cooldowns.
+- **Ask mode**: unknown programs wait until you allow, allow once, block or limit them.
+- **History**: hourly and daily totals in local SQLite, charts and CSV export.
+- **Pause for games**: unloads WinDivert; `--stay-paused` keeps it paused across restarts.
+- **Pinned rows**: pin an app to the top of the table, or use *Pin list* to freeze the whole
+  table's order so rows stop moving as speeds change. Saved per user in
+  `%LOCALAPPDATA%\OpenNetLimit\process-pins.txt` and `process-list-pin.txt`.
+- **Local automation**: loopback REST API on `127.0.0.1:47719` (keyed mutations, remote access
+  opt-in) and an MCP server for AI agents.
+
+## MCP and the CLI
+
+```powershell
+onl rules add --process steam --download 2048 --upload 256
+onl pc-limit set --download 10240 --upload 1024
+onl pause --stay-paused
+onl snapshot
+```
+
+`onl.exe mcp` runs an MCP server on stdin/stdout (newline-delimited JSON-RPC) for desktop agent
+hosts. The service also serves `POST http://127.0.0.1:47719/mcp` (Streamable HTTP, plain JSON
+responses). Loopback requests from `127.0.0.1` / `::1` need no token; every other client must
+send the API key as `Authorization: Bearer <key>` or `X-OpenNetLimit-Key: <key>` even for
+read-only calls (`401` + `WWW-Authenticate` when missing or wrong, `403` when no key is
+configured). Create a key with `onl api-key set --generate` in an Administrator terminal.
+
+The 26 tools cover status, live snapshots, rules, quotas, alert rules and events, the whole-PC
+limit, statistics, connections, Ask mode and pause/resume, plus resources and prompts. The
+server speaks the handshake-based MCP revisions (2024-11-05 through 2025-11-25) and the
+stateless 2026-07-28 revision. Setup, curl examples and protocol details are in
+[`docs/mcp.md`](docs/mcp.md).
+
+REST API and CLI notes: read-only commands work from any local account; changes go over the
+named pipe (needs an elevated prompt) or the REST API with an API key. The REST listener is
+disabled unless `OPENNETLIMIT_API_URLS` / options enable it; remote listening needs a saved API
+key and `OPENNETLIMIT_ENABLE_REMOTE_API=1`. API keys are protected with DPAPI.
+
+## Build from source
+
+Requirements: Windows 10/11 x64, stable Rust and a C compiler for the bundled SQLite (MSVC or
+MinGW-w64 gcc; the original port was developed with `x86_64-pc-windows-gnu` and MinGW in `PATH`).
 
 ```powershell
 cargo test --workspace          # 683 tests
 cargo build --release --workspace
-./scripts/build-release.ps1     # assembles .\dist with WinDivert 2.2.2 x64 DLL/driver + install scripts
+./scripts/build-release.ps1     # assembles .\dist and downloads WinDivert 2.2.2 x64
 ```
 
-`dist\` layout:
+`scripts/build-release.ps1` also copies `docs/mcp.md`, `LICENSE` and `THIRD-PARTY-NOTICES.txt`
+into `dist\`. For development, `onl-service.exe --console` runs the service host in a console
+window. Data lives in `%ProgramData%\OpenNetLimit` (`rules.json`, `alerts.json`, `quotas.json`,
+`pc-limit.json`, `ask-mode.json`, `traffic.db`, ...).
 
-```
-dist\
-  Install-Service.ps1          (run from an Administrator PowerShell)
-  Uninstall-Service.ps1
-  onl.exe                      CLI
-  OpenNetLimit.UI.exe          desktop dashboard
-  service\
-    OpenNetLimit.Service.exe   Windows service (registered as "OpenNetLimit")
-    WinDivert.dll
-    WinDivert64.sys
-```
+The screenshots in `docs/assets/` come from the UI's documentation mode: point
+`OPENNETLIMIT_UI_SETTINGS_DIR` at a scratch folder containing `setup-complete`, `demo-mode` and
+`process-pins.txt` (with `steam`), then run `onl-ui.exe` with `OPENNETLIMIT_UI_SCREENSHOT=<out dir>`.
+It walks the tabs, saves `realtime.png`, `rules.png`, `history.png` and `settings.png`, and exits.
 
-## Running
+## Workspace
 
-- **Service**: installed with `Install-Service.ps1` (registers the `OpenNetLimit` service,
-  automatic start, failure restarts). For development, `onl-service.exe --console` runs the same
-  host in a console window. It loads rules/alerts/quotas/Ask mode/whole-PC limit from
-  `%ProgramData%\OpenNetLimit`, starts the WinDivert engine, the named pipe `\\.\pipe\OpenNetLimit`
-  and (when enabled) the REST API on loopback port 47719. Without administrator rights the
-  service refuses changes and reports why, but the pipe stays up.
-- **CLI**: `onl.exe --help`. Read-only commands work for any local user; changes over the pipe
-  need an elevated prompt or an API key (`onl api-key set --generate`). Commands include
-  `status`, `snapshot`, `processes`, `rules add/update/remove/list/import/export`, `stats
-  top/hourly/daily`, `pc-limit`, `connections`, `ask`, `alerts`, `groups`, `quotas`, `plugins`,
-  `pause`/`resume`, `selftest`, `diagnose`, `api-key`.
-- **UI**: run `OpenNetLimit.UI.exe`; it talks to the service over the named pipe and falls back to
-  a built-in demo mode when the service isn't reachable. Minimizing hides the window to the
-  notification-area icon (Show / Pause for games / Resume / Stay paused / Exit); double-clicking
-  the icon brings the window back. Real-time table with inline limits and
-  Block, whole-PC limit card, Ask prompts, rules editor, history charts + CSV export, pause for
-  games, diagnostics, themes, three languages. The pushpin icon on a process (or right-click
-  "Pin to top") keeps that app at the top of the list in pin order; the "Pin list" toggle freezes
-  the order of the whole overview (new apps appear at the bottom, pinned apps stay on top).
-  Pins are saved per user in `%LOCALAPPDATA%\OpenNetLimit\process-pins.txt` and
-  `process-list-pin.txt`.
-- **REST API**: disabled unless `OPENNETLIMIT_API_URLS` / options enable it; see the original
-  `docs/automation-api.md` for endpoints and authentication. Mutations from non-loopback clients
-  always require the configured API key; API keys are stored with DPAPI.
-- **MCP / AI agents**: two ways to connect an agent host - `onl.exe mcp` (stdio, newline-delimited
-  JSON-RPC) or `POST http://127.0.0.1:47719/mcp` (Streamable HTTP, plain JSON responses).
-  **Loopback requests from `127.0.0.1` / `::1` need no token; every other client must send the API
-  key as `Authorization: Bearer <key>` or `X-OpenNetLimit-Key: <key>`** (`401` + `WWW-Authenticate`
-  when missing or wrong, `403` when no key is configured). Create the key with
-  `onl api-key set --generate` in an Administrator terminal. Tools cover status, live snapshot,
-  rules CRUD/import, quotas, alert rules/events, whole-PC limit, stats, connections, Ask mode,
-  pause/resume, plus resources (`opennetlimit://status`, `rules`, `snapshot`, `pc-limit`,
-  `docs/mcp`) and prompts. See [`docs/mcp.md`](docs/mcp.md) (also shipped as `dist\mcp.md`) for
-  agent-host configuration, curl examples and the protocol details.
+| Crate | Output | Contents |
+|---|---|---|
+| `crates/onl-core` | lib `onl_core` | Models, JSON enums, rule matching, whole-PC limit, helpers, IPC command names (no unsafe code) |
+| `crates/onl-engine` | lib `onl_engine` | Token buckets, fair share, per-process limiter, rule engine, quotas, alerts, Ask mode, flow tracking, DNS, socket owners, tunnels, WinDivert FFI and packet loop, driver lifecycle |
+| `crates/onl-service` | lib + `onl-service.exe` | Windows service host and console mode, state files, SQLite history, named-pipe server, REST API and API keys, plugins, GeoIP, VirusTotal |
+| `crates/onl-cli` | `onl.exe` | Full CLI (`status`, `snapshot`, `rules`, `stats`, `pc-limit`, `connections`, `ask`, `alerts`, `groups`, `quotas`, `plugins`, `pause`/`resume`, `selftest`, `diagnose`, `api-key`) and the MCP stdio bridge |
+| `crates/onl-mcp` | lib `onl_mcp` | MCP server: 26 tools, 5 resources, 4 prompts, legacy and 2026-07-28 protocol revisions, shared by `onl mcp` and `POST /mcp` |
+| `crates/onl-ui` | `onl-ui.exe` | eframe/egui desktop dashboard in English, Spanish and Simplified Chinese: real-time table, rules and alerts, history charts, settings, first-run wizard, demo mode, notification-area icon |
 
 ## Tests
 
-683 tests across the workspace (`cargo test --workspace`), covering rule matching and validation,
-token buckets / fair share / whole-PC limits, quota periods and persistence, Ask mode, flow
-tracking with clock-rollback-safe forget cutoffs, packet parsing/classification and the
-interceptor's pure logic, DNS parsing/caching, tunnel helpers, driver preflight/unloader logic,
-traffic monitor, socket owners, SCM service enumeration, Network List Manager reading, packet
-scheduler pacing, state files, SQLite history, REST router/server, named-pipe server, plugins,
-API-key protection, CLI parsing/formatting/transport, the MCP server (protocol eras, tools,
-resources, prompts, token policy, HTTP headers, stdio bridge), and the UI's view-model logic.
+683 tests pass with `cargo test --workspace`: rule matching and validation, token buckets / fair
+share / whole-PC limits, quota periods and persistence, Ask mode, flow tracking with
+clock-rollback-safe forget cutoffs, packet parsing and classification, the interceptor's pure
+logic, DNS parsing and caching, tunnel helpers, driver preflight and unloader logic, traffic
+monitor, socket owners, SCM service enumeration, Network List Manager reading, packet scheduler
+pacing, state files, SQLite history, REST and MCP routers/servers, named-pipe server, plugins,
+API-key protection, CLI parsing/formatting/transport, the MCP stdio bridge, and the UI's
+view-model, sorting and pin logic.
 
-Not covered by automated tests on this machine: live WinDivert interception and driver unload
-(needs an elevated service install), SCM control of the installed service, and interactive UI
-inspection. The Rust CLI was verified live against the original installed service's pipe
-(`status`, `snapshot`, `pc-limit`, `stats top`, `rules`, error exits).
+Not covered by automated tests: live WinDivert interception and driver unload (needs an elevated
+service install), Service Control Manager control of the installed service, and interactive UI
+inspection. The Rust CLI was also verified by hand against the original installed service's pipe.
 
-## Known gaps vs. the C# original
+## Project status and known gaps
 
-See `PORTING.md` for the full list (HTTPS REST listener prefixes, tray icon/notifications,
-single-instance guard, driver signature-expiry check, Inno Setup installer).
+The port tracks OpenNetLimit 1.1.0; rules, alerts, quotas, the pipe protocol and REST routes
+follow the original so existing data files keep working. Known gaps are listed in
+[`PORTING.md`](PORTING.md): HTTPS listener prefixes for the REST API, tray balloon notifications,
+a single-instance guard, the driver signature-expiry check and an installer executable (the
+PowerShell script installs the service instead).
+
+## Credits and license
+
+OpenNetLimit-rs is based on [OpenNetLimit](https://github.com/SysAdminDoc/OpenNetLimit) by
+SysAdminDoc, released under the MIT License (Copyright (c) 2026 OpenNetLimit Contributors). The
+original is the base for the behaviour, rule engine semantics, JSON and pipe formats, desktop
+layout and the application icon. This port keeps the original copyright notice and adds its own in
+[`LICENSE`](LICENSE); both are covered by the MIT License.
+
+WinDivert (Copyright (c) Basil "basil00", <https://github.com/basil00/WinDivert>) is dual-licensed
+under LGPL-3.0 or GPL-2.0 and is shipped unmodified in release packages. Rust crates used are
+listed in `Cargo.lock` under their own licenses. See [`THIRD-PARTY-NOTICES.txt`](THIRD-PARTY-NOTICES.txt).
+
+This project is not affiliated with or endorsed by the original author.

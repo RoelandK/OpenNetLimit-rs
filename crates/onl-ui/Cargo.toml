@@ -19,3 +19,5 @@ eframe = { version = "0.38.1", default-features = false, features = ["glow", "de
 egui_plot = "0.39.0"
 # Native file dialogs for rule/history import and export (comdlg32 via windows-sys on Windows).
 rfd = "0.18"
+# PNG encoding for the docs screenshot mode (OPENNETLIMIT_UI_SCREENSHOT); already in the tree via eframe.
+image = { version = "0.25", default-features = false, features = ["png"] }

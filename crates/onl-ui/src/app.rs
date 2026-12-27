@@ -301,6 +301,29 @@ pub struct OnlApp {
 
     last_poll: Instant,
     last_update_check: Instant,
+    /// Docs screenshot mode (env `OPENNETLIMIT_UI_SCREENSHOT=<dir>`): walks the tabs, saves a
+    /// PNG of each and closes the window. `None` during normal use.
+    screenshot: Option<ScreenshotRun>,
+}
+
+struct ScreenshotStep {
+    tab: Tab,
+    file: &'static str,
+}
+
+/// The tabs captured by screenshot mode, in order.
+const SCREENSHOT_STEPS: &[ScreenshotStep] = &[
+    ScreenshotStep { tab: Tab::Realtime, file: "realtime.png" },
+    ScreenshotStep { tab: Tab::Rules, file: "rules.png" },
+    ScreenshotStep { tab: Tab::History, file: "history.png" },
+    ScreenshotStep { tab: Tab::Settings, file: "settings.png" },
+];
+
+struct ScreenshotRun {
+    dir: std::path::PathBuf,
+    index: usize,
+    step_started: Instant,
+    requested: bool,
 }
 
 impl OnlApp {
@@ -409,10 +432,21 @@ impl OnlApp {
             notice: None,
             last_poll: now - Duration::from_secs(5),
             last_update_check: now,
+            screenshot: std::env::var("OPENNETLIMIT_UI_SCREENSHOT")
+                .ok()
+                .map(|dir| dir.trim().to_string())
+                .filter(|dir| !dir.is_empty())
+                .map(|dir| ScreenshotRun {
+                    dir: std::path::PathBuf::from(dir),
+                    index: 0,
+                    step_started: now,
+                    requested: false,
+                }),
         };
         app.send(Job::SetLang(lang));
         app.send(Job::Connect);
-        if app.updates_enabled {
+        // Screenshot mode should not print an "update available" banner into the saved frames.
+        if app.updates_enabled && app.screenshot.is_none() {
             app.send(Job::UpdateCheck);
             app.updates_working = true;
         }
@@ -1052,6 +1086,79 @@ impl eframe::App for OnlApp {
             });
         ui::dialogs::show(self, &ctx);
 
+        self.drive_screenshots(&ctx);
+
         ctx.request_repaint_after(Duration::from_millis(200));
+    }
+}
+
+impl OnlApp {
+    /// Advances `OPENNETLIMIT_UI_SCREENSHOT`: each tab gets time to fill from a poll (2.5 s),
+    /// then its frame is saved as PNG; after the last tab the window closes.
+    fn drive_screenshots(&mut self, ctx: &egui::Context) {
+        enum Step {
+            Wait,
+            Shot(std::path::PathBuf),
+            Next,
+            Done,
+        }
+        if self.screenshot.is_none() {
+            return;
+        }
+        // Docs screenshots show the tabs, not an Ask mode overlay or startup notice.
+        self.ask_panel_open = false;
+        self.notice = None;
+        let step = {
+            let Some(run) = self.screenshot.as_mut() else {
+                return;
+            };
+            let elapsed = run.step_started.elapsed();
+            if !run.requested && elapsed >= Duration::from_millis(2500) {
+                run.requested = true;
+                Step::Shot(run.dir.join(SCREENSHOT_STEPS[run.index].file))
+            } else if run.requested && elapsed >= Duration::from_millis(3100) {
+                run.index += 1;
+                if run.index >= SCREENSHOT_STEPS.len() {
+                    Step::Done
+                } else {
+                    run.step_started = Instant::now();
+                    run.requested = false;
+                    Step::Next
+                }
+            } else {
+                Step::Wait
+            }
+        };
+        match step {
+            Step::Wait => {}
+            Step::Shot(path) => {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                ctx.request_screenshot(move |image: std::sync::Arc<egui::ColorImage>| {
+                    if let Err(error) = image::save_buffer(
+                        &path,
+                        image.as_raw(),
+                        image.width() as u32,
+                        image.height() as u32,
+                        image::ColorType::Rgba8,
+                    ) {
+                        eprintln!("screenshot {} failed: {error}", path.display());
+                    }
+                });
+                ctx.request_repaint();
+            }
+            Step::Next => {
+                if let Some(run) = self.screenshot.as_ref() {
+                    let tab = SCREENSHOT_STEPS[run.index].tab;
+                    self.switch_tab(tab);
+                    self.send_poll();
+                }
+            }
+            Step::Done => {
+                self.screenshot = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
     }
 }

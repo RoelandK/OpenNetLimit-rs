@@ -109,6 +109,7 @@ pub static EXTRA: &[(&str, &str, &str, &str)] = &[
     ("Settings_StayPaused", "Stay paused after restart", "Seguir en pausa tras reiniciar", "重启后保持暂停"),
     ("Settings_Title", "Settings & diagnostics", "Configuración y diagnóstico", "设置与诊断"),
     ("Settings_UpdateHint", "Checks GitHub at most once a day for a new release. Nothing is downloaded or installed.", "Comprueba en GitHub como máximo una vez al día si hay una versión nueva. No se descarga ni instala nada.", "每天最多检查一次 GitHub 上是否有新版本。不会下载或安装任何内容。"),
+    ("Settings_UpdatesTitle", "Updates", "Actualizaciones", "更新"),
     ("Tab_Settings", "Settings", "Configuración", "设置"),
     ("Title_RuleEditor", "Rule", "Regla", "规则"),
 ];

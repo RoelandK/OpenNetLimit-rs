@@ -165,7 +165,7 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
         // ----- Updates --------------------------------------------------------------------
         ui::card(&p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            block_title(ui, app, "UpdatesDisplay");
+            block_title(ui, app, "Settings_UpdatesTitle");
             subtitle_wrapped(ui, &p, &text(lang, "Settings_UpdateHint"));
             let mut enabled = app.updates_enabled;
             let resp = ui.add_enabled(!app.updates_policy_disabled, egui::Checkbox::new(&mut enabled, text(lang, "Updates_On")));
