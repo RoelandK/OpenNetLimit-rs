@@ -1,8 +1,11 @@
+use crate::monitoring::{DnsDomainCache, TlsHello, TlsHelloStep, TlsSegment};
 use chrono::{DateTime, Duration, Utc};
-use onl_core::models::{ConnectionInfo, FlowKey};
+use onl_core::models::{ConnectionInfo, FlowKey, TransportProtocol};
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
+use uuid::Uuid;
 
 /// How far the system clock and the tick count may disagree before it counts as the clock
 /// having been set. Windows time sync can step it a few seconds either way.
@@ -34,32 +37,44 @@ struct Instant {
     tick_ms: i64,
 }
 
+/// How long after a flow starts a lookup can still be the one it was opened for. Windows'
+/// report of a lookup can come in after the first packets.
+pub const NAMES_SETTLE_AFTER_MS: i64 = 5_000;
+/// How long after a pause a flow can still take back the names it had before it.
+pub const KEPT_FOR_MS: i64 = 15 * 60_000;
+
 /// A flow, with the tick count its name was read at when that's known.
 #[derive(Debug, Clone)]
 struct Tracked {
     conn: ConnectionInfo,
     identified_at_ms: Option<i64>,
     serial: u64,
+    /// The names the far end was looked up by when the flow was new.
+    remote_names: Option<Vec<String>>,
+    /// By the tick count, until when a newer lookup can still say what those names are.
+    names_settle_at_ms: i64,
+    /// The host name the app's TLS hello asked for, when no lookup had given the address one.
+    hello_names: Option<Vec<String>>,
+    /// Reads the first data the app sends for the TLS ClientHello host name. Null once done.
+    tls_hello: Option<TlsHello>,
+    /// The rule the connection was last counted for, so a rule counts connections not packets.
+    counted_for: Option<Uuid>,
 }
 
 impl Tracked {
-    fn new(flow_key: FlowKey, process_id: u32, process_name: String, process_path: Option<String>) -> Self {
-        Self {
-            conn: ConnectionInfo {
-                flow_key,
-                process_id,
-                process_name,
-                process_path,
-                established_at: Utc::now(),
-                identified_at: Utc::now(),
-                closed_at: None,
-                bytes_sent: 0,
-                bytes_received: 0,
-            },
-            identified_at_ms: None,
-            serial: 0,
-        }
+    fn is_tcp(&self) -> bool {
+        self.conn.flow_key.protocol == TransportProtocol::Tcp
     }
+}
+
+/// What a flow had before a pause, for the flows open when the engine stopped.
+#[derive(Debug, Clone)]
+struct KeptFlow {
+    process_id: u32,
+    remote_names: Option<Vec<String>>,
+    names_settle_at_ms: i64,
+    hello_names: Option<Vec<String>>,
+    counted_for: Option<Uuid>,
 }
 
 pub type FlowRegisteredHandler = Arc<dyn Fn(u32, &str, Option<&str>) + Send + Sync>;
@@ -76,6 +91,8 @@ pub struct FlowTracker {
     /// Tests forget the process there, where the forget's sweep can't see the flow.
     pub after_name_checked: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     serial: Mutex<u64>,
+    kept: Mutex<HashMap<FlowKey, KeptFlow>>,
+    kept_until_ms: Mutex<Option<i64>>,
 }
 
 impl Default for FlowTracker {
@@ -102,7 +119,173 @@ impl FlowTracker {
             forgetting_process: Mutex::new(Vec::new()),
             after_name_checked: Mutex::new(None),
             serial: Mutex::new(0),
+            kept: Mutex::new(HashMap::new()),
+            kept_until_ms: Mutex::new(None),
         }
+    }
+
+    fn take_kept(&self, flow_key: &FlowKey, process_id: u32, tick_ms: i64) -> Option<KeptFlow> {
+        {
+            let mut until_guard = self.kept_until_ms.lock();
+            let Some(until) = *until_guard else { return None };
+            if until == i64::MAX {
+                *until_guard = Some(tick_ms + KEPT_FOR_MS);
+            } else if tick_ms >= until {
+                *until_guard = None;
+                drop(until_guard);
+                self.kept.lock().clear();
+                return None;
+            }
+        }
+        let mut kept = self.kept.lock();
+        if kept.get(flow_key).is_some_and(|k| k.process_id == process_id) {
+            kept.remove(flow_key)
+        } else {
+            None
+        }
+    }
+
+    fn find_tracked<'a>(flows: &'a mut HashMap<FlowKey, Tracked>, flow_key: &FlowKey) -> Option<&'a mut Tracked> {
+        let key = if flows.contains_key(flow_key) {
+            *flow_key
+        } else {
+            FlowKey {
+                protocol: flow_key.protocol,
+                local_address: flow_key.remote_address,
+                local_port: flow_key.remote_port,
+                remote_address: flow_key.local_address,
+                remote_port: flow_key.local_port,
+            }
+        };
+        flows.get_mut(&key)
+    }
+
+    /// The names a flow's far end was looked up by when the flow was opened. A lookup's answer is
+    /// only good for a minute or so, while a download can last for hours, and by then the address
+    /// can have been looked up again under another name. So once the flow has names and is past
+    /// `NAMES_SETTLE_AFTER_MS`, it keeps them. One still without a name by then goes by what the
+    /// address is known as now and keeps none of it. A connection that said the name itself (TLS
+    /// ClientHello) goes by that, and by a lookup only when it was for the same name.
+    pub fn names_of(&self, flow_key: &FlowKey, cache: &DnsDomainCache, remote: IpAddr) -> Option<Vec<String>> {
+        let tick = (self.tick_ms)();
+        let mut flows = self.flows.lock();
+        let Some(tracked) = Self::find_tracked(&mut flows, flow_key) else {
+            return cache.lookup_domains(remote);
+        };
+        if tick >= tracked.names_settle_at_ms {
+            return tracked
+                .remote_names
+                .clone()
+                .or_else(|| tracked.hello_names.clone())
+                .or_else(|| cache.lookup_domains(remote));
+        }
+        let mut looked = cache.lookup_domains(remote);
+        if let Some(said) = &tracked.hello_names {
+            if !looked
+                .as_ref()
+                .is_some_and(|names| names.iter().any(|n| n.eq_ignore_ascii_case(&said[0])))
+            {
+                looked = Some(said.clone());
+            }
+        }
+        if looked.is_some() {
+            tracked.remote_names = looked.clone();
+        }
+        tracked.remote_names.clone().or_else(|| looked)
+    }
+
+    /// Whether the flow is past `NAMES_SETTLE_AFTER_MS`, so one without a name had no lookup anyone saw.
+    pub fn names_settled(&self, flow_key: &FlowKey) -> bool {
+        let tick = (self.tick_ms)();
+        let flows = self.flows.lock();
+        match flows.get(flow_key) {
+            Some(tracked) => tick >= tracked.names_settle_at_ms,
+            None => true,
+        }
+    }
+
+    /// Attaches a name the connection said itself (TLS SNI), used when no DNS lookup names it.
+    pub fn set_hello_names(&self, flow_key: &FlowKey, names: Vec<String>) {
+        let mut flows = self.flows.lock();
+        if let Some(tracked) = Self::find_tracked(&mut flows, flow_key) {
+            if !names.is_empty() {
+                tracked.hello_names = Some(names);
+                tracked.tls_hello = None;
+            }
+        }
+    }
+
+    /// Takes the next packet of a TCP connection's first data for the TLS ClientHello host name.
+    /// Returns the name when this packet completed the hello and one was found. Only TCP flows
+    /// look at data.
+    pub fn read_tls_hello(&self, flow_key: &FlowKey, sequence: u32, data: &[u8]) -> Option<String> {
+        if data.is_empty() {
+            return None;
+        }
+        let mut flows = self.flows.lock();
+        let tracked = Self::find_tracked(&mut flows, flow_key)?;
+        if !tracked.is_tcp() {
+            return None;
+        }
+        let hello = tracked.tls_hello.as_mut()?;
+        let step = hello.read(
+            &TlsSegment {
+                sequence,
+                payload_length: data.len(),
+            },
+            data,
+        );
+        match step {
+            TlsHelloStep::NeedsMore => None,
+            TlsHelloStep::Done(name) => {
+                tracked.tls_hello = None;
+                if let Some(name) = name {
+                    tracked.hello_names = Some(vec![name.clone()]);
+                    Some(name)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Whether this is the first packet of the connection that falls under `rule_id`, so a rule
+    /// counts its connections and not their packets.
+    pub fn is_first_under(&self, flow_key: &FlowKey, rule_id: Uuid) -> bool {
+        let mut flows = self.flows.lock();
+        let Some(tracked) = Self::find_tracked(&mut flows, flow_key) else {
+            return false;
+        };
+        if tracked.counted_for == Some(rule_id) {
+            return false;
+        }
+        let first = tracked.counted_for != Some(rule_id);
+        tracked.counted_for = Some(rule_id);
+        first
+    }
+
+    /// Drops every flow (engine pause), keeping what open flows were named so one still open
+    /// afterwards keeps its rule. A flow that comes back within `KEPT_FOR_MS` takes back its names.
+    pub fn clear(&self) {
+        let mut flows = self.flows.lock();
+        let mut kept = self.kept.lock();
+        kept.clear();
+        for (key, tracked) in flows.iter() {
+            if tracked.conn.is_active() {
+                kept.insert(
+                    *key,
+                    KeptFlow {
+                        process_id: tracked.conn.process_id,
+                        remote_names: tracked.remote_names.clone().or_else(|| tracked.hello_names.clone()),
+                        names_settle_at_ms: tracked.names_settle_at_ms,
+                        hello_names: tracked.hello_names.clone(),
+                        counted_for: tracked.counted_for,
+                    },
+                );
+            }
+        }
+        *self.kept_until_ms.lock() = if kept.is_empty() { None } else { Some(i64::MAX) };
+        flows.clear();
     }
 
     pub fn on_flow_registered(&self, handler: FlowRegisteredHandler) {
@@ -147,6 +330,11 @@ impl FlowTracker {
         if let Some(hook) = self.after_name_checked.lock().as_ref() {
             hook();
         }
+        let kept = self.take_kept(&flow_key, process_id, now.tick_ms);
+        let settle_at_ms = kept
+            .as_ref()
+            .map(|k| k.names_settle_at_ms)
+            .unwrap_or(now.tick_ms + NAMES_SETTLE_AFTER_MS);
         let serial = {
             let mut next = self.serial.lock();
             *next += 1;
@@ -154,7 +342,8 @@ impl FlowTracker {
         };
         let stored = {
             let mut flows = self.flows.lock();
-            let (established_at, bytes_sent, bytes_received, closed_at) = match flows.get(&flow_key) {
+            let existing = flows.get(&flow_key).cloned();
+            let (established_at, bytes_sent, bytes_received, closed_at) = match &existing {
                 Some(existing) => {
                     // Not closed, even when the one it replaces was: the flow layer reports a
                     // flow established again on the same ports and every report is followed by
@@ -172,6 +361,35 @@ impl FlowTracker {
                 }
                 None => (registered_at, 0, 0, None),
             };
+            // Still open (or same process): it's the connection it was, whose names had their
+            // time to settle. Closed and opened again, it can be for another name.
+            let same_connection = kept.is_none()
+                && existing.as_ref().is_some_and(|existing| {
+                    existing.conn.is_active()
+                        && (existing.conn.process_id == process_id
+                            || matches!(existing.conn.process_id, 0 | 4))
+                });
+            let (remote_names, names_settle_at_ms, hello_names, tls_hello, counted_for) = if same_connection {
+                let earlier = existing.as_ref().unwrap();
+                (
+                    earlier.remote_names.clone(),
+                    earlier.names_settle_at_ms,
+                    earlier.hello_names.clone(),
+                    earlier.tls_hello.clone(),
+                    earlier.counted_for,
+                )
+            } else {
+                let kept_names = kept.as_ref().and_then(|k| k.remote_names.clone());
+                let kept_hello = kept.as_ref().and_then(|k| k.hello_names.clone());
+                let kept_counted = kept.as_ref().and_then(|k| k.counted_for);
+                (
+                    kept_names,
+                    settle_at_ms,
+                    kept_hello,
+                    (flow_key.protocol == TransportProtocol::Tcp).then(TlsHello::new),
+                    kept_counted,
+                )
+            };
             let tracked = Tracked {
                 conn: ConnectionInfo {
                     flow_key,
@@ -186,6 +404,11 @@ impl FlowTracker {
                 },
                 identified_at_ms: named_at_ms,
                 serial,
+                remote_names,
+                names_settle_at_ms,
+                hello_names,
+                tls_hello,
+                counted_for,
             };
             flows.insert(flow_key, tracked.clone());
             tracked
@@ -648,6 +871,115 @@ mod tests {
         clock.set_utc(ts(2000));
         flows.register_flow(key(2, 443), 7, "new2", None, Some(ts(1500)), None);
         assert_eq!(flows.lookup_process_id(key(2, 443)), Some(7));
+    }
+
+    #[test]
+    fn flow_names_settle_and_hold_for_the_life_of_the_connection() {
+        let clock = Clock::new();
+        let flows = clock.tracker();
+        let cache = DnsDomainCache::new();
+        let remote: IpAddr = "93.184.216.34".parse().unwrap();
+        cache.record_mapping(remote, "first.example.com", Some(std::time::Duration::from_secs(60)));
+        flows.register_flow(key(1, 443), 7, "browser", None, None, None);
+        // Within settle time the lookup is picked up and remembered.
+        assert_eq!(
+            flows.names_of(&key(1, 443), &cache, remote).as_deref(),
+            Some(&["first.example.com".to_string()][..])
+        );
+        clock.advance_ms(NAMES_SETTLE_AFTER_MS + 1);
+        assert!(flows.names_settled(&key(1, 443)));
+        // Cache later learns another name for the same address; the connection keeps its own.
+        cache.record_mapping(remote, "second.example.com", Some(std::time::Duration::from_secs(60)));
+        assert_eq!(
+            flows.names_of(&key(1, 443), &cache, remote).as_deref(),
+            Some(&["first.example.com".to_string()][..])
+        );
+        // A new connection on other ports settles on the new name.
+        flows.register_flow(key(2, 443), 7, "browser", None, None, None);
+        clock.advance_ms(NAMES_SETTLE_AFTER_MS + 1);
+        assert_eq!(
+            flows.names_of(&key(2, 443), &cache, remote).as_deref(),
+            Some(&["second.example.com".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn tls_hello_name_is_used_when_no_lookup_was_seen() {
+        let clock = Clock::new();
+        let flows = clock.tracker();
+        let cache = DnsDomainCache::new();
+        let remote: IpAddr = "93.184.216.34".parse().unwrap();
+        flows.register_flow(key(1, 443), 7, "browser", None, None, None);
+        // A minimal TLS ClientHello with SNI "site.example.com".
+        let host = b"site.example.com";
+        let mut ext_data = Vec::new();
+        ext_data.extend_from_slice(&(host.len() as u16 + 3).to_be_bytes());
+        ext_data.push(0);
+        ext_data.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        ext_data.extend_from_slice(host);
+        let mut ext = vec![0u8, 0];
+        ext.extend_from_slice(&(ext_data.len() as u16).to_be_bytes());
+        ext.extend_from_slice(&ext_data);
+        let mut hello = vec![3, 3];
+        hello.extend_from_slice(&[0u8; 32]);
+        hello.push(0);
+        hello.extend_from_slice(&[0, 2, 0x13, 0x01]);
+        hello.extend_from_slice(&[1, 0]);
+        hello.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        hello.extend_from_slice(&ext);
+        let mut handshake = vec![1];
+        handshake.extend_from_slice(&(hello.len() as u32).to_be_bytes()[1..]);
+        handshake.extend_from_slice(&hello);
+        let mut record = vec![0x16, 3, 1];
+        record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+        record.extend_from_slice(&handshake);
+        assert_eq!(flows.read_tls_hello(&key(1, 443), 100, &record).as_deref(), Some("site.example.com"));
+        // No DNS lookup: the name the connection said itself is used.
+        assert_eq!(
+            flows.names_of(&key(1, 443), &cache, remote).as_deref(),
+            Some(&["site.example.com".to_string()][..])
+        );
+        // UDP never reads TLS data.
+        let mut udp = key(3, 443);
+        udp.protocol = TransportProtocol::Udp;
+        flows.register_flow(udp, 7, "browser", None, None, None);
+        assert!(flows.read_tls_hello(&udp, 1, &record).is_none());
+    }
+
+    #[test]
+    fn clearing_keeps_names_for_flows_that_go_on_after_a_pause() {
+        let clock = Clock::new();
+        let flows = clock.tracker();
+        let cache = DnsDomainCache::new();
+        let remote: IpAddr = "93.184.216.34".parse().unwrap();
+        flows.register_flow(key(1, 443), 7, "browser", None, None, None);
+        flows.set_hello_names(&key(1, 443), vec!["long.example.com".to_string()]);
+        flows.clear();
+        assert!(flows.lookup_connection(key(1, 443)).is_none());
+        clock.advance_ms(60_000);
+        flows.register_flow(key(1, 443), 7, "browser", None, None, None);
+        // The names come back even without any DNS lookup.
+        assert_eq!(
+            flows.names_of(&key(1, 443), &cache, remote).as_deref(),
+            Some(&["long.example.com".to_string()][..])
+        );
+        // After the kept window they're gone (the window runs from the first flow after the pause).
+        flows.clear();
+        flows.register_flow(key(2, 443), 7, "browser", None, None, None);
+        clock.advance_ms(KEPT_FOR_MS + 1);
+        flows.register_flow(key(1, 443), 7, "browser", None, None, None);
+        assert!(flows.names_of(&key(1, 443), &cache, remote).is_none());
+    }
+
+    #[test]
+    fn is_first_under_counts_once_per_rule() {
+        let clock = Clock::new();
+        let flows = clock.tracker();
+        flows.register_flow(key(1, 443), 7, "browser", None, None, None);
+        let rule = uuid::Uuid::new_v4();
+        assert!(flows.is_first_under(&key(1, 443), rule));
+        assert!(!flows.is_first_under(&key(1, 443), rule));
+        assert!(flows.is_first_under(&key(1, 443), uuid::Uuid::new_v4()));
     }
 
     #[test]

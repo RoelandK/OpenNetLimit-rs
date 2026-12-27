@@ -72,9 +72,29 @@ impl BandwidthAlertTracker {
         self.inner.lock().rules.iter().find(|r| r.id == id).cloned()
     }
 
-    pub fn add_rule(&self, mut rule: BandwidthAlertRule) {
+    /// An alert needs a threshold above 0 and a cooldown that isn't negative. A value it already
+    /// had isn't refused, so a saved alert from before this check can still be edited or turned off.
+    pub fn validate(rule: &BandwidthAlertRule, existing: Option<&BandwidthAlertRule>) -> Result<(), String> {
+        if rule.threshold_bytes_per_second <= 0
+            && existing.map(|e| e.threshold_bytes_per_second) != Some(rule.threshold_bytes_per_second)
+        {
+            return Err("An alert needs a thresholdBytesPerSecond above 0.".to_string());
+        }
+        if rule.cooldown_seconds < 0
+            && existing.map(|e| e.cooldown_seconds) != Some(rule.cooldown_seconds)
+        {
+            return Err("cooldownSeconds can't be negative.".to_string());
+        }
+        Ok(())
+    }
+
+    /// Adds or replaces an alert. Returns the reason nothing was changed when the alert could never
+    /// go off; `add_rule` keeps its old signature and ignores such an alert.
+    pub fn try_add_rule(&self, mut rule: BandwidthAlertRule) -> Result<(), String> {
         {
             let mut inner = self.inner.lock();
+            let existing = inner.rules.iter().find(|r| r.id == rule.id).cloned();
+            Self::validate(&rule, existing.as_ref())?;
             if rule.id.is_nil() {
                 rule.id = uuid::Uuid::new_v4();
             }
@@ -82,10 +102,42 @@ impl BandwidthAlertTracker {
             inner.rules.push(rule);
         }
         self.notify_rules_changed();
+        Ok(())
     }
 
+    pub fn add_rule(&self, rule: BandwidthAlertRule) {
+        let _ = self.try_add_rule(rule);
+    }
+
+    /// Changes an alert that's still there. False when it was deleted since the caller read it:
+    /// it stays deleted, as a limit does.
+    pub fn try_update_rule(&self, rule: BandwidthAlertRule) -> Result<bool, String> {
+        let index = {
+            let inner = self.inner.lock();
+            inner.rules.iter().position(|r| r.id == rule.id)
+        };
+        let Some(index) = index else {
+            return Ok(false);
+        };
+        {
+            let mut inner = self.inner.lock();
+            let Some(index) = inner.rules.iter().position(|r| r.id == rule.id).or(Some(index)) else {
+                return Ok(false);
+            };
+            if index >= inner.rules.len() {
+                return Ok(false);
+            }
+            let existing = inner.rules[index].clone();
+            Self::validate(&rule, Some(&existing))?;
+            inner.rules[index] = rule;
+        }
+        self.notify_rules_changed();
+        Ok(true)
+    }
+
+    /// Kept for callers that don't need the result: only updates an alert that's still there.
     pub fn update_rule(&self, rule: BandwidthAlertRule) {
-        self.add_rule(rule);
+        let _ = self.try_update_rule(rule);
     }
 
     pub fn remove_rule(&self, id: uuid::Uuid) {
@@ -384,5 +436,34 @@ mod tests {
     #[test]
     fn cooldown_uses_utc_timestamps() {
         let _ = Utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
+    }
+
+    #[test]
+    fn alert_needs_positive_threshold_and_deleted_alert_stays_deleted() {
+        let now = Arc::new(AtomicI64::new(1_700_000_000));
+        let (tracker, _t, _a) = make_tracker(now);
+        let mut zero = alert_rule("bad", 0);
+        assert!(tracker.try_add_rule(zero.clone()).unwrap_err().contains("above 0"));
+        tracker.add_rule(zero.clone());
+        assert!(tracker.get_rules().is_empty());
+        zero.threshold_bytes_per_second = -5;
+        assert!(tracker.try_add_rule(zero).is_err());
+        let mut negative_cooldown = alert_rule("bad2", 100);
+        negative_cooldown.cooldown_seconds = -1;
+        assert!(tracker.try_add_rule(negative_cooldown).unwrap_err().contains("negative"));
+
+        let rule = tracker.try_add_rule(alert_rule("steam", 100)).map(|_| tracker.get_rules()[0].clone()).unwrap();
+        // A saved alert with a bad threshold that was already there can still be edited (not resurrected).
+        let mut changed = rule.clone();
+        changed.name = "renamed".into();
+        assert!(tracker.try_update_rule(changed).unwrap());
+        assert_eq!(tracker.get_rules()[0].name, "renamed");
+
+        tracker.remove_rule(rule.id);
+        let mut ghost = rule.clone();
+        ghost.name = "ghost".into();
+        assert!(!tracker.try_update_rule(ghost.clone()).unwrap());
+        tracker.update_rule(ghost);
+        assert!(tracker.get_rules().is_empty(), "saving a deleted alert doesn't bring it back");
     }
 }

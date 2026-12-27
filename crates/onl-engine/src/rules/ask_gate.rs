@@ -26,11 +26,27 @@ pub enum Verdict {
 }
 
 struct GateInner {
+    /// In force: what the user set, or metered turning it on by itself.
     enabled: bool,
+    /// What the user set. `enabled` is also true while a metered connection turns Ask mode on.
+    set_on: bool,
+    ask_when_metered: bool,
+    metered: bool,
+    /// The user set Ask mode after the connection became metered, and that stands until it stops.
+    set_while_metered: bool,
     pending: HashMap<String, AskPrompt>,
     allowed_once: HashSet<u32>,
     /// Counts answers that added a rule, so a check whose rule lookup one overlapped can tell.
     rules_answered: i32,
+}
+
+impl GateInner {
+    fn apply(&mut self) {
+        self.enabled = self.set_on || (self.ask_when_metered && self.metered && !self.set_while_metered);
+        if !self.enabled {
+            self.pending.clear();
+        }
+    }
 }
 
 /// Ask mode: a program no rule names is held off the network until someone says what to do
@@ -47,6 +63,10 @@ impl AskGate {
         Arc::new(Self {
             inner: Mutex::new(GateInner {
                 enabled: false,
+                set_on: false,
+                ask_when_metered: false,
+                metered: false,
+                set_while_metered: false,
                 pending: HashMap::new(),
                 allowed_once: HashSet::new(),
                 rules_answered: 0,
@@ -64,6 +84,10 @@ impl AskGate {
         Arc::new(Self {
             inner: Mutex::new(GateInner {
                 enabled: false,
+                set_on: false,
+                ask_when_metered: false,
+                metered: false,
+                set_while_metered: false,
                 pending: HashMap::new(),
                 allowed_once: HashSet::new(),
                 rules_answered: 0,
@@ -97,11 +121,44 @@ impl AskGate {
     /// Turning it off lets every held program through and forgets what was waiting.
     pub fn set_enabled(&self, enabled: bool) {
         let mut inner = self.inner.lock();
-        inner.enabled = enabled;
+        inner.set_on = enabled;
+        inner.set_while_metered = inner.metered;
+        inner.apply();
         if !enabled {
-            inner.pending.clear();
             inner.allowed_once.clear();
         }
+    }
+
+    /// Whether Ask mode comes on by itself while the connection is metered. Changing this on a
+    /// metered connection takes effect at once.
+    pub fn set_ask_when_metered(&self, on: bool) {
+        let mut inner = self.inner.lock();
+        if on != inner.ask_when_metered {
+            inner.set_while_metered = false;
+        }
+        inner.ask_when_metered = on;
+        inner.apply();
+    }
+
+    pub fn ask_when_metered(&self) -> bool {
+        self.inner.lock().ask_when_metered
+    }
+
+    /// It's on only because the connection is metered, and goes off again when that ends.
+    pub fn on_for_metered(&self) -> bool {
+        let inner = self.inner.lock();
+        inner.enabled && !inner.set_on
+    }
+
+    /// Says whether the connection is metered. Once it isn't, Ask mode is what the user last set.
+    /// Programs that got Allow once keep it, since a hotspot can drop and come back at any time.
+    pub fn set_metered(&self, metered: bool) {
+        let mut inner = self.inner.lock();
+        inner.metered = metered;
+        if !metered {
+            inner.set_while_metered = false;
+        }
+        inner.apply();
     }
 
     /// Whether a packet waits for an answer. Only packets no rule matched get here, and
@@ -235,8 +292,18 @@ impl AskGate {
     }
 
     pub fn status(&self) -> AskStatus {
+        let (enabled, ask_when_metered, on_for_metered) = {
+            let inner = self.inner.lock();
+            (
+                inner.enabled,
+                inner.ask_when_metered,
+                inner.enabled && !inner.set_on,
+            )
+        };
         AskStatus {
-            enabled: self.enabled(),
+            enabled,
+            ask_when_metered,
+            on_for_metered,
             pending: self.pending(),
         }
     }
@@ -261,6 +328,26 @@ impl AskGate {
             }
         }
         true
+    }
+
+    /// Takes off the list every other program waiting that a rule now names. An answer can cover
+    /// more than its own program, like a publisher's temp folder for an updater, and those would
+    /// otherwise wait for their own answer or for 30 minutes.
+    pub fn resolve_covered(&self, has_rule: impl Fn(&str, Option<&str>) -> bool) {
+        let waiting: Vec<AskPrompt> = {
+            let inner = self.inner.lock();
+            inner.pending.values().cloned().collect()
+        };
+        let covered: HashSet<uuid::Uuid> = waiting
+            .iter()
+            .filter(|p| has_rule(&p.process_name, p.process_path.as_deref()))
+            .map(|p| p.id)
+            .collect();
+        if covered.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock();
+        inner.pending.retain(|_, p| !covered.contains(&p.id));
     }
 
     fn forget_process(&self, process_id: u32) {
@@ -472,6 +559,57 @@ mod tests {
             gate.check(1234, "newapp", None, ProcessProtection::None, false, remote(), 443, "TCP", None, &|| false),
             Verdict::HoldAndAsk
         );
+    }
+
+    #[test]
+    fn answer_clears_other_waiting_programs_the_new_rule_covers() {
+        let now = Arc::new(AtomicI64::new(1_700_000_000));
+        let gate = gate(now, None);
+        gate.set_enabled(true);
+        let _ = gate.check(1, "updater", Some(r"C:\Temp\setup-1\updater.exe"), ProcessProtection::None, false, remote(), 443, "TCP", None, &|| false);
+        let _ = gate.check(2, "updater2", Some(r"C:\Temp\setup-2\updater2.exe"), ProcessProtection::None, false, remote(), 443, "TCP", None, &|| false);
+        let _ = gate.check(3, "other", Some(r"C:\Apps\other.exe"), ProcessProtection::None, false, remote(), 443, "TCP", None, &|| false);
+        assert_eq!(gate.pending().len(), 3);
+        gate.resolve_covered(|name, path| {
+            path.is_some_and(|p| p.to_ascii_lowercase().contains(r"\temp\setup-"))
+                && name.starts_with("updater")
+        });
+        let left = gate.pending();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].process_name, "other");
+    }
+
+    #[test]
+    fn metered_setting_turns_ask_on_and_off_with_the_connection() {
+        let now = Arc::new(AtomicI64::new(1_700_000_000));
+        let gate = gate(now, None);
+        assert!(!gate.ask_when_metered());
+        gate.set_ask_when_metered(true);
+        assert!(!gate.enabled());
+        gate.set_metered(true);
+        assert!(gate.enabled());
+        let status = gate.status();
+        assert!(status.enabled && status.ask_when_metered && status.on_for_metered);
+        // An Allow once answer survives metered going away and coming back.
+        let _ = gate.check(10, "app", None, ProcessProtection::None, false, remote(), 443, "TCP", None, &|| false);
+        let id = gate.pending()[0].id;
+        gate.resolve(id, true);
+        gate.set_metered(false);
+        assert!(!gate.enabled());
+        assert!(!gate.status().enabled);
+        gate.set_metered(true);
+        assert_eq!(
+            gate.check(10, "app", None, ProcessProtection::None, false, remote(), 443, "TCP", None, &|| false),
+            Verdict::Pass
+        );
+        // Turning the metered setting off on a metered connection turns Ask off at once.
+        gate.set_ask_when_metered(false);
+        assert!(!gate.enabled());
+        // A user who turns Ask on manually keeps it on when the connection stops being metered.
+        gate.set_enabled(true);
+        gate.set_metered(false);
+        assert!(gate.enabled());
+        assert!(!gate.on_for_metered());
     }
 
     #[test]

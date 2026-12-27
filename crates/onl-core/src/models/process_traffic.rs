@@ -1,4 +1,4 @@
-use super::{traffic_priority::TrafficPriority, utc_now};
+use super::{traffic_priority::TrafficPriority, utc_now, FamilyHead};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +24,12 @@ pub struct ProcessTrafficInfo {
     pub networking_services: Option<Vec<String>>,
     #[serde(default)]
     pub appx_package: Option<String>,
+    /// The program whose rule it follows because that one started it, or started what did.
+    #[serde(default)]
+    pub started_by: Option<String>,
+    /// The process `started_by` names.
+    #[serde(skip)]
+    pub head: Option<FamilyHead>,
     #[serde(default)]
     pub current_download_bytes_per_second: i64,
     #[serde(default)]
@@ -32,16 +38,34 @@ pub struct ProcessTrafficInfo {
     pub total_bytes_received: i64,
     #[serde(default)]
     pub total_bytes_sent: i64,
+    /// The part of `total_bytes_received` that came from the local network.
+    #[serde(default)]
+    pub local_bytes_received: i64,
+    /// The part of `total_bytes_sent` that went to the local network.
+    #[serde(default)]
+    pub local_bytes_sent: i64,
     #[serde(default)]
     pub download_limit_bytes_per_second: Option<i64>,
     #[serde(default)]
     pub upload_limit_bytes_per_second: Option<i64>,
+    /// The rule gives each process the whole limit, or the program runs other apps.
+    #[serde(default)]
+    pub has_own_limit: bool,
+    /// The speed everything under its download limit moved, once that has been well past the
+    /// limit for 10 seconds and while it still is.
+    #[serde(default)]
+    pub download_over_limit_bytes_per_second: Option<i64>,
+    #[serde(default)]
+    pub upload_over_limit_bytes_per_second: Option<i64>,
     /// Every packet it sends or gets is dropped: a Block rule on it, or a used-up quota that blocks.
     #[serde(default)]
     pub is_blocked: bool,
     /// How it shares the whole-PC limit, from the rule in force on it.
     #[serde(default)]
     pub traffic_priority: TrafficPriority,
+    /// The rule in force on it leaves it out of the whole-PC limit.
+    #[serde(default)]
+    pub skips_pc_limit: bool,
     #[serde(default)]
     pub active_connection_count: i32,
     #[serde(default = "utc_now")]
@@ -69,14 +93,22 @@ impl Default for ProcessTrafficInfo {
             is_protected: false,
             networking_services: None,
             appx_package: None,
+            started_by: None,
+            head: None,
             current_download_bytes_per_second: 0,
             current_upload_bytes_per_second: 0,
             total_bytes_received: 0,
             total_bytes_sent: 0,
+            local_bytes_received: 0,
+            local_bytes_sent: 0,
             download_limit_bytes_per_second: None,
             upload_limit_bytes_per_second: None,
+            has_own_limit: false,
+            download_over_limit_bytes_per_second: None,
+            upload_over_limit_bytes_per_second: None,
             is_blocked: false,
             traffic_priority: TrafficPriority::Normal,
+            skips_pc_limit: false,
             active_connection_count: 0,
             first_seen_at: Utc::now(),
             last_activity_at: Utc::now(),
@@ -93,6 +125,18 @@ impl ProcessTrafficInfo {
 
     pub fn add_bytes_sent(&mut self, count: i64) {
         self.total_bytes_sent = self.total_bytes_sent.saturating_add(count);
+    }
+
+    /// Counts bytes received, `local` of them from the local network.
+    pub fn add_bytes_received_with_local(&mut self, count: i64, local: i64) {
+        self.add_bytes_received(count);
+        self.local_bytes_received = self.local_bytes_received.saturating_add(local);
+    }
+
+    /// Counts bytes sent, `local` of them to the local network.
+    pub fn add_bytes_sent_with_local(&mut self, count: i64, local: i64) {
+        self.add_bytes_sent(count);
+        self.local_bytes_sent = self.local_bytes_sent.saturating_add(local);
     }
 
     /// Notes bytes that came with a name read at `named_at` (and at `named_at_tick_ms` by the
