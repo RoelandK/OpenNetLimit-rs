@@ -1651,7 +1651,6 @@ mod tests {
             let firsts: Vec<u8> = bytes.chunks(1000).map(|chunk| chunk[0]).collect();
             let _ = tx.send(firsts);
         });
-        scheduler.set_sender(sender).unwrap();
         let big = PacketLine {
             owner: 1,
             rule_id: Uuid::nil(),
@@ -1664,12 +1663,15 @@ mod tests {
             is_outbound: false,
             flow: 22,
         };
+        // Queue both connections before the pacer starts, so the order can't depend on how fast
+        // the test thread gets through the loops on a busy machine.
         for _ in 0..6 {
             scheduler.enqueue_line(big, &[1u8; 1000], &addr(false), Duration::ZERO, PacketTraffic::default());
         }
         for _ in 0..6 {
             scheduler.enqueue_line(small, &[2u8; 1000], &addr(false), Duration::ZERO, PacketTraffic::default());
         }
+        scheduler.set_sender(sender).unwrap();
         let mut sequence = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(2);
         while sequence.len() < 12 && Instant::now() < deadline {
@@ -1694,7 +1696,6 @@ mod tests {
             let firsts: Vec<u8> = bytes.chunks(1000).map(|chunk| chunk[0]).collect();
             let _ = tx.send(firsts);
         });
-        scheduler.set_sender(sender).unwrap();
         let line_a = PacketLine {
             owner: u32::MAX as u64,
             rule_id: Uuid::nil(),
@@ -1706,6 +1707,7 @@ mod tests {
             scheduler.enqueue_line(line_a, &[3u8; 1000], &addr(true), Duration::ZERO, PacketTraffic::default());
             scheduler.enqueue_line(line_b, &[4u8; 1000], &addr(true), Duration::ZERO, PacketTraffic::default());
         }
+        scheduler.set_sender(sender).unwrap();
         let mut sequence = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(2);
         while sequence.len() < 8 && Instant::now() < deadline {
