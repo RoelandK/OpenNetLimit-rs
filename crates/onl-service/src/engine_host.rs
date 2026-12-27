@@ -31,8 +31,8 @@ use onl_engine::interception::cancel_token::CancelToken;
 use onl_engine::interception::windivert_interceptor::{StartError, WinDivertInterceptor};
 use onl_engine::interception::FlowTracker;
 use onl_engine::monitoring::{
-    process_token, AutoPauseDecision, AutoPauseWatcher, ConnectionLogEntry, NetworkWatcher,
-    ServiceHosts, ServiceHostsSource, TrafficMonitor, TrafficUsageSource,
+    process_token, AutoPauseDecision, AutoPauseWatcher, ConnectionLogEntry, EtwDnsWatcher,
+    NetworkWatcher, ServiceHosts, ServiceHostsSource, TrafficMonitor, TrafficUsageSource,
 };
 use onl_engine::rate_limiting::ProcessRateLimiter;
 use onl_engine::rules::{
@@ -74,6 +74,7 @@ pub struct EngineHost {
     reconciler: Arc<RuleReconciler>,
     network: Arc<NetworkWatcher>,
     interceptor: WinDivertInterceptor,
+    etw_dns: EtwDnsWatcher,
     // Service components
     control_plane: Arc<ControlPlaneState>,
     state_store: Arc<StateFileStore>,
@@ -194,6 +195,7 @@ impl EngineHost {
             Some(ask_gate.clone()),
             Some(country_lookup),
         );
+        let etw_dns = EtwDnsWatcher::new(interceptor.shared_dns_cache());
         let api_keys = Arc::new(ApiKeySettings::new(rest_options.clone()));
         let control_plane = Arc::new(ControlPlaneState::new());
         control_plane.set_api_keys(api_keys.clone());
@@ -217,6 +219,7 @@ impl EngineHost {
             reconciler,
             network,
             interceptor,
+            etw_dns,
             control_plane,
             state_store,
             stats: Mutex::new(None),
@@ -710,9 +713,11 @@ impl EngineHost {
         match self.interceptor.start() {
             Ok(()) => {
                 self.engine_started.store(true, Ordering::SeqCst);
+                self.start_etw_dns_watcher();
                 eprintln!("Packet engine started");
             }
             Err(error) => {
+                self.etw_dns.stop();
                 let message = describe_start_failure(&error);
                 eprintln!("The packet engine couldn't start: {message}");
                 *self.engine_error.lock() = Some(message.clone());
@@ -720,6 +725,20 @@ impl EngineHost {
                     .record_last_error("engine", &format!("Failed to start the packet engine: {message}"));
             }
         }
+    }
+
+    /// Starts the ETW DNS-Client watcher alongside the packet interceptor. Non-fatal: it falls
+    /// back to port-53 DNS parsing when ETW refuses a session.
+    fn start_etw_dns_watcher(&self) {
+        if self.etw_dns.start() {
+            eprintln!("ETW DNS attribution active (Microsoft-Windows-DNS-Client Events 3006/3008)");
+        } else if let Some(reason) = self.etw_dns.degraded_reason() {
+            eprintln!("ETW DNS attribution degraded: {reason}");
+        }
+    }
+
+    fn stop_etw_dns_watcher(&self) {
+        self.etw_dns.stop();
     }
 
     fn start_frontends(self: &Arc<Self>) {
@@ -832,6 +851,7 @@ impl EngineHost {
         }
         {
             let _gate = self.engine_gate.lock();
+            self.stop_etw_dns_watcher();
             self.interceptor.stop();
             if self.state_loaded.load(Ordering::SeqCst) {
                 self.save_rules(true);
@@ -870,6 +890,7 @@ impl EngineHost {
         self.paused.store(true, Ordering::SeqCst);
         *self.auto_paused_by_process.write() = None;
         *self.engine_error.lock() = None;
+        self.stop_etw_dns_watcher();
         self.interceptor.stop();
         let stay = self.state_store.set_stay_paused_marker(stay_paused);
         self.stay_paused.store(stay, Ordering::SeqCst);
@@ -912,6 +933,7 @@ impl EngineHost {
         }
         *self.driver_loaded_reason.lock() = Some(EnginePauseState::LOADING_REASON.to_string());
         self.changing_driver.store(true, Ordering::SeqCst);
+        self.stop_etw_dns_watcher();
         self.interceptor.stop();
         match self.interceptor.start() {
             Ok(()) => {
@@ -923,6 +945,7 @@ impl EngineHost {
                 self.stay_paused.store(stay, Ordering::SeqCst);
                 self.engine_started.store(true, Ordering::SeqCst);
                 self.state_store.clear_last_error(Some("engine"));
+                self.start_etw_dns_watcher();
                 eprintln!("Packet engine resumed");
             }
             Err(error) => {
@@ -979,6 +1002,7 @@ impl EngineHost {
         self.paused.store(true, Ordering::SeqCst);
         *self.auto_paused_by_process.write() = Some(process_name.clone());
         *self.engine_error.lock() = None;
+        self.stop_etw_dns_watcher();
         self.interceptor.stop();
         eprintln!("Packet engine auto-paused because {process_name} started");
         let reason = match self.interceptor.driver_unloader().unload(&CancelToken::new()) {
@@ -1023,6 +1047,7 @@ impl EngineHost {
         *self.engine_error.lock() = None;
         *self.driver_loaded_reason.lock() = Some(EnginePauseState::LOADING_REASON.to_string());
         self.changing_driver.store(true, Ordering::SeqCst);
+        self.stop_etw_dns_watcher();
         self.interceptor.stop();
         match self.interceptor.start() {
             Ok(()) => {
@@ -1033,6 +1058,7 @@ impl EngineHost {
                 *self.driver_loaded_reason.lock() = None;
                 self.engine_started.store(true, Ordering::SeqCst);
                 self.state_store.clear_last_error(Some("engine"));
+                self.start_etw_dns_watcher();
                 eprintln!(
                     "Packet engine automatically resumed after {} exited",
                     previous_trigger.unwrap_or_else(|| "the watched process".to_string())

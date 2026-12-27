@@ -208,7 +208,7 @@ struct Inner {
     tunnel_adapters: Arc<TunnelAdapters>,
     lookup_port_tunnels: LookupPortTunnels,
     udp_fragments: Mutex<UdpFragments>,
-    dns_cache: DnsDomainCache,
+    dns_cache: Arc<DnsDomainCache>,
     connection_log: ConnectionLogger,
     scheduler: Arc<PacketScheduler>,
     forward_scheduler: Arc<PacketScheduler>,
@@ -396,7 +396,7 @@ impl WinDivertInterceptor {
             tunnel_adapters,
             lookup_port_tunnels: LookupPortTunnels::new(),
             udp_fragments: Mutex::new(UdpFragments::new()),
-            dns_cache: DnsDomainCache::new(),
+            dns_cache: Arc::new(DnsDomainCache::new()),
             connection_log: ConnectionLogger::new(),
             scheduler: PacketScheduler::new(),
             forward_scheduler: PacketScheduler::new(),
@@ -545,6 +545,11 @@ impl WinDivertInterceptor {
 
     pub fn dns_cache(&self) -> &DnsDomainCache {
         &self.inner.dns_cache
+    }
+
+    /// The DNS cache shared with out-of-band name sources such as the ETW DNS watcher.
+    pub fn shared_dns_cache(&self) -> Arc<DnsDomainCache> {
+        self.inner.dns_cache.clone()
     }
 
     pub fn preflight(&self) -> &DriverPreflight {
