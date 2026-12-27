@@ -283,10 +283,23 @@ pub trait ServiceBackend: Send + Sync {
                 to_json(&self.stats_hourly(process_name.as_deref(), 24)?)
             }
             "STATS_DAILY" => {
-                let process_name = pipe_process_arg(payload);
-                to_json(&self.stats_daily(process_name.as_deref(), 30)?)
+                let (process_name, days) = daily_stats_payload(payload);
+                to_json(&self.stats_daily(process_name.as_deref(), days)?)
             }
-            "STATS_TOP" => to_json(&self.stats_top(7, 20)?),
+            "STATS_TOP" => {
+                let days = if payload.trim().is_empty() {
+                    7
+                } else {
+                    payload
+                        .trim()
+                        .parse::<i32>()
+                        .ok()
+                        .filter(|days| *days > 0)
+                        .map(|days| days.min(365))
+                        .ok_or_else(|| BackendError::invalid("invalid days"))?
+                };
+                to_json(&self.stats_top(days, 20)?)
+            }
             "QUOTAS" => to_json(&self.quotas()),
             "ALERT_RULES" => to_json(&self.alert_rules()),
             "ALERT_EVENTS" => to_json(&self.alert_events(100)),
@@ -429,6 +442,28 @@ fn pipe_process_arg(payload: &str) -> Option<String> {
     } else {
         normalize_process_name(Some(payload))
     }
+}
+
+/// The payload of the `STATS_DAILY` pipe command: JSON `{"process": ..., "days": N}` as sent by
+/// OpenNetLimit 1.3.1 UIs, or a bare process name / nothing from older ones (30 days).
+fn daily_stats_payload(payload: &str) -> (Option<String>, i32) {
+    let trimmed = payload.trim();
+    if trimmed.starts_with('{') && trimmed.contains('"') {
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            let process = map
+                .get("process")
+                .and_then(serde_json::Value::as_str)
+                .filter(|name| !name.trim().is_empty())
+                .and_then(|name| normalize_process_name(Some(name)));
+            let days = map
+                .get("days")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(30)
+                .clamp(1, 3650) as i32;
+            return (process, days);
+        }
+    }
+    (pipe_process_arg(payload), 30)
 }
 
 fn parse_guid_payload(payload: &str) -> Result<Uuid, BackendError> {

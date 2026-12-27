@@ -97,58 +97,95 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
             .show(ui, |ui| {
                 ui.set_min_height((rules_h - 24.0).max(120.0));
                 ui.set_width(ui.available_width());
-                ui.vertical(|ui| {
-                    section_title(ui, &p, &text(lang, "Rules_Title"));
-                    subtitle(ui, &p, &text(lang, "Rules_Subtitle"));
+                // Title on the left; toolbar on the right: Add rule (primary), Edit, Turn off,
+                // Delete, and a More menu with import/export/refresh, as in OpenNetLimit 1.3.1.
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        section_title(ui, &p, &text(lang, "Rules_Title"));
+                        subtitle(ui, &p, &text(lang, "Rules_Subtitle"));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let tip = |resp: egui::Response| -> egui::Response {
+                            match &edit_hint {
+                                Some(hint) => resp.on_disabled_hover_text(hint.clone()),
+                                None => resp,
+                            }
+                        };
+                        let selected_rule = app.selected_rule.and_then(|id| app.rules.iter().find(|r| r.id == id));
+                        let can_change = can_edit && selected_rule.is_some();
+                        ui.menu_button(
+                            RichText::new(format!("{} ▼", text(lang, "Rules_More"))).size(12.5),
+                            |ui| {
+                                if tip(ui.add_enabled(can_edit, egui::Button::new(text(lang, "Rules_Import")))).clicked() {
+                                    import_file = true;
+                                    ui.close();
+                                }
+                                if tip(ui.add_enabled(can_edit, egui::Button::new(text(lang, "Rules_FromText")))).clicked() {
+                                    import_text = true;
+                                    ui.close();
+                                }
+                                if tip(ui.add(egui::Button::new(text(lang, "Rules_Export")))).clicked() {
+                                    export_file = true;
+                                    ui.close();
+                                }
+                                if tip(ui.add(egui::Button::new(text(lang, "Rules_ToText")))).clicked() {
+                                    export_text = true;
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if tip(ui.add(egui::Button::new(text(lang, "Rules_Refresh")))).clicked() {
+                                    refresh_clicked = true;
+                                    ui.close();
+                                }
+                            },
+                        );
+                        if tip(ui.add_enabled(can_change, compact_button(text(lang, "Rules_Delete")))).clicked() {
+                            if let Some(rule) = selected_rule {
+                                delete_rule = Some(rule.clone());
+                            }
+                        }
+                        let toggle_label = text(
+                            lang,
+                            if selected_rule.is_some_and(|r| !r.enabled) { "Rules_TurnOn" } else { "Rules_TurnOff" },
+                        );
+                        if tip(ui.add_enabled(can_change, compact_button(toggle_label))).clicked() {
+                            if let Some(rule) = selected_rule {
+                                toggle_rule = Some((rule.clone(), !rule.enabled));
+                            }
+                        }
+                        if tip(ui.add_enabled(can_change, compact_button(text(lang, "Rules_Edit")))).clicked() {
+                            if let Some(rule) = selected_rule {
+                                edit_rule = Some(rule.clone());
+                            }
+                        }
+                        if tip(ui.add_enabled(can_edit, primary_button(&p, text(lang, "Rules_Add")))).clicked() {
+                            add_rule = true;
+                        }
+                    });
                 });
-                ui.add_space(2.0);
-                // The toolbar gets its own wrapping row so every button stays reachable on narrow windows.
-                ui.horizontal_wrapped(|ui| {
-                    let tip = |resp: egui::Response| -> egui::Response {
-                        match &edit_hint {
-                            Some(hint) => resp.on_disabled_hover_text(hint.clone()),
-                            None => resp,
-                        }
-                    };
-                    let selected_rule = app.selected_rule.and_then(|id| app.rules.iter().find(|r| r.id == id));
-                    let can_change = can_edit && selected_rule.is_some();
-                    if tip(ui.add_enabled(can_edit, primary_button(&p, format!("+ {}", text(lang, "Rules_Add"))))).clicked() {
-                        add_rule = true;
-                    }
-                    if tip(ui.add_enabled(can_change, compact_button(text(lang, "Rules_Edit")))).clicked() {
-                        if let Some(rule) = selected_rule {
-                            edit_rule = Some(rule.clone());
-                        }
-                    }
-                    let toggle_label = text(
-                        lang,
-                        if selected_rule.is_some_and(|r| !r.enabled) { "Rules_TurnOn" } else { "Rules_TurnOff" },
+                ui.add_space(6.0);
+                let filter_needle = app.rules_filter.trim().to_lowercase();
+                let visible_rules: Vec<usize> = app
+                    .rules
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, rule)| rules_view::matches_rule_filter(lang, rule, &filter_needle))
+                    .map(|(index, _)| index)
+                    .collect();
+                ui.horizontal(|ui| {
+                    let filter_w = (ui.available_width() * 0.32).clamp(200.0, 320.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.rules_filter)
+                            .hint_text(text(lang, "Rules_FilterPlaceholder"))
+                            .desired_width(filter_w),
                     );
-                    if tip(ui.add_enabled(can_change, compact_button(toggle_label))).clicked() {
-                        if let Some(rule) = selected_rule {
-                            toggle_rule = Some((rule.clone(), !rule.enabled));
-                        }
-                    }
-                    if tip(ui.add_enabled(can_change, compact_button(text(lang, "Rules_Delete")))).clicked() {
-                        if let Some(rule) = selected_rule {
-                            delete_rule = Some(rule.clone());
-                        }
-                    }
-                    ui.add_space(4.0);
-                    if tip(ui.add_enabled(can_edit, compact_button(text(lang, "Rules_Import")))).clicked() {
-                        import_file = true;
-                    }
-                    if tip(ui.add_enabled(can_edit, compact_button(text(lang, "Rules_FromText")))).clicked() {
-                        import_text = true;
-                    }
-                    if tip(ui.add(compact_button(text(lang, "Rules_Export")))).clicked() {
-                        export_file = true;
-                    }
-                    if tip(ui.add(compact_button(text(lang, "Rules_ToText")))).clicked() {
-                        export_text = true;
-                    }
-                    if tip(ui.add(compact_button(text(lang, "Rules_Refresh")))).clicked() {
-                        refresh_clicked = true;
+                    if !filter_needle.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(tr(lang, "Rules_FilterCount", &[&visible_rules.len().to_string(), &app.rules.len().to_string()]))
+                                .size(11.5)
+                                .color(p.muted),
+                        );
                     }
                 });
                 ui.add_space(4.0);
@@ -168,10 +205,16 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                             };
                             subtitle_wrapped(ui, &p, &msg);
                         });
+                    } else if app.rules_loaded && visible_rules.is_empty() {
+                        ui.add_space(26.0);
+                        ui.vertical_centered(|ui| {
+                            subtitle_wrapped(ui, &p, &text(lang, "Rules_NoMatches"));
+                        });
                     } else {
                         // Header
                         Frame::new().fill(p.grid_header).inner_margin(Margin::symmetric(4, 3)).corner_radius(CornerRadius::same(4)).show(ui, |ui| {
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
                                 let header = |ui: &mut Ui, w: f32, key: &str| {
                                     let label = if key.is_empty() { String::new() } else { text(lang, key) };
                                     cell(ui, w, |ui| {
@@ -196,8 +239,9 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                             });
                         });
                         ui.add_space(2.0);
-                        for (i, rule) in app.rules.iter().enumerate() {
-                            let alt = i % 2 == 1;
+                        for (vis_index, rule_index) in visible_rules.iter().enumerate() {
+                            let rule = &app.rules[*rule_index];
+                            let alt = vis_index % 2 == 1;
                             let selected = app.selected_rule == Some(rule.id);
                             let fill = if selected { p.selection } else if alt { p.grid_alt } else { p.grid_bg };
                             let target = rules_view::target_of(lang, rule);
@@ -212,7 +256,9 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                                 .inner_margin(Margin::symmetric(4, 4))
                                 .corner_radius(CornerRadius::same(4))
                                 .show(ui, |ui| {
+                                    ui.set_width(total_w);
                                     ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 0.0;
                                         let text_cell = |ui: &mut Ui, w: f32, value: &str, color: Color32| {
                                             cell(ui, w, |ui| {
                                                 ui::ellipsis_label(ui, value, color, 12.0);
@@ -236,10 +282,19 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                                             ui,
                                             c.state,
                                             &state,
-                                            if rule.enabled { p.success } else { p.muted },
+                                            if rule.enabled { p.text } else { p.muted },
                                         );
                                     });
                                 });
+                            if selected {
+                                // Accent bar on the left edge marks the selected rule, as in 1.3.1.
+                                let r = row.response.rect;
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_min_max(egui::pos2(r.left(), r.top() + 2.0), egui::pos2(r.left() + 2.5, r.bottom() - 2.0)),
+                                    CornerRadius::same(1),
+                                    p.accent,
+                                );
+                            }
                             let resp = ui.interact(row.response.rect, Id::new(("rule_row", rule.id)), Sense::click());
                             if resp.clicked() {
                                 select_rule = Some(rule.id);
@@ -301,7 +356,7 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                                 edit_alert = Some(alert.clone());
                             }
                         }
-                        if tip(ui.add_enabled(can_edit, compact_button(format!("+ {}", text(lang, "Alerts_Add"))))).clicked() {
+                        if tip(ui.add_enabled(can_edit, compact_button(text(lang, "Alerts_Add")))).clicked() {
                             add_alert = true;
                         }
                     });
@@ -326,7 +381,9 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                         });
                     } else {
                         Frame::new().fill(p.grid_header).inner_margin(Margin::symmetric(4, 3)).corner_radius(CornerRadius::same(4)).show(ui, |ui| {
+                            ui.set_width(total_w);
                             ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
                                 for (w, key) in [
                                     (name_w, "Column_Name"),
                                     (target_w, "Column_Program"),
@@ -357,7 +414,9 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                                 .inner_margin(Margin::symmetric(4, 4))
                                 .corner_radius(CornerRadius::same(4))
                                 .show(ui, |ui| {
+                                    ui.set_width(total_w);
                                     ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 0.0;
                                         let text_cell = |ui: &mut Ui, w: f32, value: &str, color: Color32| {
                                             cell(ui, w, |ui| {
                                                 ui::ellipsis_label(ui, value, color, 12.0);
@@ -368,9 +427,17 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                                         text_cell(ui, dir_w, &direction, p.text);
                                         text_cell(ui, over_w, &threshold, p.text);
                                         text_cell(ui, cool_w, &cooldown, p.muted);
-                                        text_cell(ui, state_w, &state, if alert.enabled { p.success } else { p.muted });
+                                        text_cell(ui, state_w, &state, if alert.enabled { p.text } else { p.muted });
                                     });
                                 });
+                            if selected {
+                                let r = row.response.rect;
+                                ui.painter().rect_filled(
+                                    egui::Rect::from_min_max(egui::pos2(r.left(), r.top() + 2.0), egui::pos2(r.left() + 2.5, r.bottom() - 2.0)),
+                                    CornerRadius::same(1),
+                                    p.accent,
+                                );
+                            }
                             let resp = ui.interact(row.response.rect, Id::new(("alert_row", alert.id)), Sense::click());
                             if resp.clicked() {
                                 select_alert = Some(alert.id);

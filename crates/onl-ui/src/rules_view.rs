@@ -610,6 +610,42 @@ pub fn alert_cooldown(lang: Lang, seconds: i32) -> String {
     tr(lang, "Alerts_CooldownMinutes", &[&format::units(seconds as i64, 60).to_string()])
 }
 
+/// Whether a rule matches the Rules tab filter box: part of its program or service, name, group,
+/// profile, action, state, schedule, data cap or note. `needle` is already trimmed and lowercase.
+pub fn matches_rule_filter(lang: Lang, rule: &BandwidthRule, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let fields = [
+        target_of(lang, rule),
+        rule.name.clone(),
+        rule.group_name.clone().unwrap_or_default(),
+        rule.profile_name.clone().unwrap_or_default(),
+        rule.note.clone().unwrap_or_default(),
+        action_name(lang, rule.action),
+        state_of(lang, rule.enabled),
+        schedule_of(lang, rule.schedule.as_ref()),
+        queue_period_text(lang, rule),
+        rule.process_name.clone().unwrap_or_default(),
+        rule.process_path.clone().unwrap_or_default(),
+        rule.service_name.clone().unwrap_or_default(),
+        rule.dns_domain_filter.clone().unwrap_or_default(),
+        rule.remote_address_filter.clone().unwrap_or_default(),
+    ];
+    fields
+        .iter()
+        .any(|field| field.to_lowercase().contains(needle))
+        || (rule.enabled && "on".contains(needle))
+        || (!rule.enabled && "off".contains(needle))
+}
+
+fn queue_period_text(lang: Lang, rule: &BandwidthRule) -> String {
+    match rule.quota.as_ref() {
+        Some(quota) => quota_of(lang, Some(quota), None),
+        None => String::new(),
+    }
+}
+
 /// Sorts rules the way the Rules tab lists them: by target, then by name.
 pub fn sort_rules_for_display(lang: Lang, rules: &mut [BandwidthRule]) {
     rules.sort_by(|a, b| {
@@ -1005,5 +1041,35 @@ mod tests {
         sort_rules_for_display(Lang::En, &mut rules);
         let names: Vec<String> = rules.iter().map(|r| format!("{}:{}", r.process_name.clone().unwrap(), r.name)).collect();
         assert_eq!(names, vec!["Chrome:a", "chrome:b", "zoom:"]);
+    }
+
+    #[test]
+    fn rule_filter_matches_app_name_group_profile_state_and_note() {
+        let rule = BandwidthRule {
+            process_name: Some("steam".into()),
+            name: "Work hours".into(),
+            group_name: Some("Games".into()),
+            profile_name: Some("Gaming".into()),
+            note: Some("keep downloads after five".into()),
+            enabled: true,
+            ..BandwidthRule::default()
+        };
+        assert!(matches_rule_filter(Lang::En, &rule, ""));
+        assert!(matches_rule_filter(Lang::En, &rule, "steam"));
+        assert!(matches_rule_filter(Lang::En, &rule, "work"));
+        assert!(matches_rule_filter(Lang::En, &rule, "games"));
+        assert!(matches_rule_filter(Lang::En, &rule, "gaming"));
+        assert!(matches_rule_filter(Lang::En, &rule, "after five"));
+        assert!(matches_rule_filter(Lang::En, &rule, "on"));
+        assert!(matches_rule_filter(Lang::En, &rule, "limit"));
+        assert!(!matches_rule_filter(Lang::En, &rule, "off"));
+        assert!(!matches_rule_filter(Lang::En, &rule, "chrome"));
+
+        let disabled = BandwidthRule { enabled: false, ..rule.clone() };
+        assert!(matches_rule_filter(Lang::En, &disabled, "off"));
+        assert!(!matches_rule_filter(Lang::En, &disabled, "on"));
+        // The state matches in the UI language too ("Activada" / "Desactivada" in Spanish).
+        assert!(matches_rule_filter(Lang::Es, &disabled, "desactivada"));
+        assert!(matches_rule_filter(Lang::Es, &rule, "activada"));
     }
 }

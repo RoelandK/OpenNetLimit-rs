@@ -415,6 +415,10 @@ impl DemoService {
                     period: start.format("%Y-%m-%dT%H").to_string(),
                     bytes_received: received,
                     bytes_sent: sent,
+                    internet_bytes_received: Some(received * 9 / 10),
+                    internet_bytes_sent: Some(sent * 9 / 10),
+                    local_bytes_received: Some(received - received * 9 / 10),
+                    local_bytes_sent: Some(sent - sent * 9 / 10),
                 }
             })
             .collect();
@@ -436,6 +440,10 @@ impl DemoService {
                         e.process_name = name.to_string();
                         e.bytes_received = (e.bytes_received as f64 * share) as i64;
                         e.bytes_sent = (e.bytes_sent as f64 * share * 0.8) as i64;
+                        e.internet_bytes_received = e.internet_bytes_received.map(|v| (v as f64 * share) as i64);
+                        e.internet_bytes_sent = e.internet_bytes_sent.map(|v| (v as f64 * share * 0.8) as i64);
+                        e.local_bytes_received = e.local_bytes_received.map(|v| (v as f64 * share) as i64);
+                        e.local_bytes_sent = e.local_bytes_sent.map(|v| (v as f64 * share * 0.8) as i64);
                         e
                     })
                     .collect()
@@ -443,14 +451,14 @@ impl DemoService {
         }
     }
 
-    fn daily_history(&self, process: Option<&str>) -> Vec<HistoryEntry> {
+    fn daily_history(&self, process: Option<&str>, days: usize) -> Vec<HistoryEntry> {
         let today = Utc::now().date_naive();
         let filter = process.filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case(crate::history::ALL_PROCESSES));
-        (0..14)
+        (0..days.clamp(1, 366))
             .rev()
             .enumerate()
             .map(|(i, days_ago)| {
-                let date = today - Duration::days(days_ago);
+                let date = today - Duration::days(days_ago as i64);
                 let weekday = date.weekday().num_days_from_monday() as f64;
                 let weekend = if weekday >= 5.0 { 0.7 } else { 1.0 };
                 let wave = 0.75 + 0.25 * ((i as f64) * 0.8 + weekday).sin().abs();
@@ -461,11 +469,17 @@ impl DemoService {
                     Some(_) => 0.08,
                     _ => 0.5,
                 };
+                let received = (gb(8) as f64 * weekend * wave * share) as i64;
+                let sent = (gb(1) as f64 * weekend * wave * share) as i64;
                 HistoryEntry {
                     process_name: filter.unwrap_or("ALL").to_string(),
                     period: date.format("%Y-%m-%d").to_string(),
-                    bytes_received: (gb(8) as f64 * weekend * wave * share) as i64,
-                    bytes_sent: (gb(1) as f64 * weekend * wave * share) as i64,
+                    bytes_received: received,
+                    bytes_sent: sent,
+                    internet_bytes_received: Some(received * 9 / 10),
+                    internet_bytes_sent: Some(sent * 9 / 10),
+                    local_bytes_received: Some(received - received * 9 / 10),
+                    local_bytes_sent: Some(sent - sent * 9 / 10),
                 }
             })
             .collect()
@@ -637,18 +651,34 @@ impl DemoService {
                 serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into())
             }
             "STATS_DAILY" => {
-                let entries = self.daily_history(if payload.is_empty() { None } else { Some(payload) });
+                // Newer UIs ask with {"process": ..., "days": N}; older ones pass a process name
+                // or nothing and get the sample's 14 days.
+                let (process, days) = if payload.trim_start().starts_with('{') {
+                    let value: Value = serde_json::from_str(payload).unwrap_or(Value::Null);
+                    let process = value
+                        .get("process")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let days = value.get("days").and_then(Value::as_u64).unwrap_or(30) as usize;
+                    (process, days.clamp(1, 366))
+                } else {
+                    (if payload.is_empty() { None } else { Some(payload.to_string()) }, 14)
+                };
+                let entries = self.daily_history(process.as_deref(), days);
                 serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into())
             }
             "STATS_TOP" => {
+                let days = payload.trim().parse::<i64>().ok().unwrap_or(7).clamp(1, 365);
+                // The sample totals stand for a month; scale them to the requested range.
+                let factor = days as f64 / 30.0;
                 let entries: Vec<TopEntry> = self
                     .processes
                     .iter()
                     .filter(|p| p.info.total_bytes_received > 0)
                     .map(|p| TopEntry {
                         process_name: p.info.process_name.clone(),
-                        total_bytes_received: p.info.total_bytes_received,
-                        total_bytes_sent: p.info.total_bytes_sent,
+                        total_bytes_received: ((p.info.total_bytes_received as f64 * factor) as i64).max(1),
+                        total_bytes_sent: ((p.info.total_bytes_sent as f64 * factor) as i64).max(0),
                     })
                     .collect();
                 serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into())

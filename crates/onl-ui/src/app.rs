@@ -261,6 +261,8 @@ pub struct OnlApp {
     pub rules_loaded: bool,
     pub alerts_loaded: bool,
     pub rules_pending: bool,
+    /// The Rules tab's filter box (app, group, profile, state, ...).
+    pub rules_filter: String,
     pub selected_rule: Option<Uuid>,
     pub selected_alert: Option<Uuid>,
     pub rules_message: Option<(Msg, bool)>,
@@ -272,11 +274,15 @@ pub struct OnlApp {
     pub export_text: Option<ExportTextState>,
 
     // History tab
-    pub history_hourly: bool,
+    /// The range picked in the History tab (24 hours, 7 days, 30 days, 90 days or 12 months).
+    pub history_span: history::HistorySpan,
     pub history_process: String,
     pub history_names: Vec<String>,
     pub history_entries: Vec<HistoryEntry>,
-    pub history_showing_hourly: bool,
+    /// Top apps for the selected range, as the service reported them.
+    pub history_top: Vec<history::TopEntry>,
+    /// The range the entries currently shown belong to (what Export writes).
+    pub history_showing_span: history::HistorySpan,
     pub history_req_id: u64,
     pub history_pending: bool,
     pub history_loaded: bool,
@@ -402,6 +408,7 @@ impl OnlApp {
             rules_loaded: false,
             alerts_loaded: false,
             rules_pending: false,
+            rules_filter: String::new(),
             selected_rule: None,
             selected_alert: None,
             rules_message: None,
@@ -411,11 +418,12 @@ impl OnlApp {
             alert_editor: None,
             import_text: None,
             export_text: None,
-            history_hourly: true,
+            history_span: history::HistorySpan::Last24Hours,
             history_process: ALL_PROCESSES.to_string(),
             history_names: vec![ALL_PROCESSES.to_string()],
             history_entries: Vec::new(),
-            history_showing_hourly: true,
+            history_top: Vec::new(),
+            history_showing_span: history::HistorySpan::Last24Hours,
             history_req_id: 0,
             history_pending: false,
             history_loaded: false,
@@ -610,7 +618,7 @@ impl OnlApp {
         self.tab = tab;
         match tab {
             Tab::Rules => self.refresh_rules(),
-            Tab::History => self.request_history(true),
+            Tab::History => self.request_history(),
             _ => {}
         }
     }
@@ -623,15 +631,14 @@ impl OnlApp {
         self.send(Job::RulesRefresh);
     }
 
-    pub fn request_history(&mut self, load_top: bool) {
+    pub fn request_history(&mut self) {
         self.history_req_id = self.history_req_id.wrapping_add(1);
         self.history_pending = true;
         self.history_loaded = true;
         self.send(Job::History(HistoryRequest {
             id: self.history_req_id,
-            hourly: self.history_hourly,
+            span: self.history_span,
             process: self.history_process.clone(),
-            load_top,
         }));
     }
 
@@ -738,14 +745,17 @@ impl OnlApp {
                 self.history_pending = false;
                 if let Some(entries) = data.entries {
                     self.history_entries = entries;
-                    self.history_showing_hourly = data.hourly;
+                    self.history_showing_span = data.span;
                     self.history_message = None;
+                }
+                if let Some(top) = data.top {
+                    self.history_top = top;
                 }
                 if let Some(names) = data.process_names {
                     self.history_names = names;
                 }
                 if let Some(err) = data.error {
-                    if self.history_entries.is_empty() {
+                    if self.history_entries.is_empty() && self.history_top.is_empty() {
                         self.history_message = Some((err.resolve(self.lang), true));
                     }
                 }
@@ -862,7 +872,7 @@ impl OnlApp {
         self.rules_pending = false;
         self.refresh_rules();
         if self.tab == Tab::History {
-            self.request_history(true);
+            self.request_history();
         }
     }
 
@@ -1029,7 +1039,7 @@ impl OnlApp {
     }
 
     pub fn history_export(&mut self, path: &std::path::Path) {
-        match history::write_history_csv(path, &self.history_entries, self.history_showing_hourly, ui::local_offset_seconds()) {
+        match history::write_history_csv(path, &self.history_entries, self.history_showing_span.is_hourly(), ui::local_offset_seconds()) {
             Ok(()) => {
                 self.history_message = Some((
                     tr(self.lang, "History_Exported", &[&self.history_entries.len().to_string(), &path.to_string_lossy()]),

@@ -74,16 +74,16 @@ pub struct PollData {
 #[derive(Clone, Debug)]
 pub struct HistoryRequest {
     pub id: u64,
-    pub hourly: bool,
+    pub span: history::HistorySpan,
     pub process: String,
-    pub load_top: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct HistoryData {
     pub id: u64,
-    pub hourly: bool,
+    pub span: history::HistorySpan,
     pub entries: Option<Vec<HistoryEntry>>,
+    pub top: Option<Vec<history::TopEntry>>,
     pub process_names: Option<Vec<String>>,
     pub error: Option<Msg>,
 }
@@ -578,22 +578,48 @@ impl Worker {
     // ----- history -----------------------------------------------------------------------
 
     fn handle_history(&mut self, request: HistoryRequest) {
-        let command = history::stats_command(request.hourly, &request.process);
+        let now = chrono::Utc::now();
+        let days = history::days_back(request.span, now);
+        let command = history::chart_command(request.span, days, Some(&request.process));
         let reply = self.command(&command);
-        let mut data = HistoryData { id: request.id, hourly: request.hourly, entries: None, process_names: None, error: None };
+        let mut data = HistoryData {
+            id: request.id,
+            span: request.span,
+            entries: None,
+            top: None,
+            process_names: None,
+            error: None,
+        };
         match &reply {
             None => data.error = Some(Msg::new("Rules_NoService", &[])),
             Some(r) => match history::parse_entries(Some(r)) {
-                Some(entries) => data.entries = Some(entries),
-                None => data.error = Some(actions::error_msg(Some(r)).unwrap_or_else(|| Msg::new("Rules_NoService", &[]))),
+                Some(entries) => {
+                    data.entries = Some(history::filter_entries_for_span(entries, request.span, now));
+                }
+                None => {
+                    data.error = Some(
+                        actions::error_msg(Some(r)).unwrap_or_else(|| Msg::new("Rules_NoService", &[])),
+                    );
+                }
             },
         }
-        if request.load_top {
-            let top = self.command("STATS_TOP");
-            data.process_names = history::parse_top_names(top.as_deref());
-            if data.entries.is_none() && reply.is_none() && top.is_none() {
-                data.error = Some(Msg::new("Rules_NoService", &[]));
+        // The Top apps table follows the selected range, as in OpenNetLimit 1.3.1.
+        let top_reply = self.command(&history::top_command(days));
+        match history::parse_top_entries(top_reply.as_deref()) {
+            Some(top) => {
+                data.process_names = Some(history::names_from_top(&top));
+                data.top = Some(top);
             }
+            None => {
+                // Services before 1.3.1 only know a plain STATS_TOP (7 days, 20 apps).
+                if let Some(top) = history::parse_top_entries(self.command("STATS_TOP").as_deref()) {
+                    data.process_names = Some(history::names_from_top(&top));
+                    data.top = Some(top);
+                }
+            }
+        }
+        if data.entries.is_none() && reply.is_none() && data.top.is_none() && top_reply.is_none() {
+            data.error = Some(Msg::new("Rules_NoService", &[]));
         }
         self.emit(Event::History(data));
     }

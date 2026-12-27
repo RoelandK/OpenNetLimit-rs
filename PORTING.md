@@ -1,19 +1,16 @@
 # OpenNetLimit — Rust port status
 
 A Rust rewrite of [OpenNetLimit](https://github.com/SysAdminDoc/OpenNetLimit) v1.1.0 (MIT).
-The original C# source is kept as a read-only reference at
-`OpenNetLimit-main`.
+The original C# source of that release is the reference for behaviour and wire formats.
 
-## Toolchain on this machine
+## Toolchain
 
-- Rust 1.100.1, host `x86_64-pc-windows-gnu` (the VS 2026 install has no C++ workload, so the
-  GNU toolchain is used with MinGW-w64 gcc 16.2 at `the MinGW-w64 bin folder`).
-- git (MinGit) at `the Git cmd folder`.
-- Add `%USERPROFILE%\.cargo\bin`, `the MinGW-w64 bin folder` and
-  `the Git cmd folder` to `PATH` in new shells (already persisted to the user PATH).
-- Installed service on this PC: the original .NET `OpenNetLimit` service is running and owns
-  `\\.\pipe\OpenNetLimit`; the Rust service/binary tests use isolated pipe names, so don't
-  install/replace the live service without stopping the original first.
+- Rust 1.100.1, host `x86_64-pc-windows-gnu`, using MinGW-w64 gcc 16.2 to build the bundled
+  SQLite. MSVC works too; the release workflow builds with the default MSVC toolchain on
+  `windows-latest`.
+- git and the C compiler on `PATH`.
+- The named pipe `\\.\pipe\OpenNetLimit` belongs to whichever service is installed. The binary
+  tests use isolated pipe names, so they leave a running service alone.
 
 ```
 cargo test --workspace
@@ -32,7 +29,7 @@ cargo build --release --workspace
 | `crates/onl-ui` | `OpenNetLimit.UI` | Complete desktop app on eframe/egui 0.38 + egui_plot + rfd: real-time table with inline limits/Block/priority, connections, Ask mode, whole-PC limit card, rules editor + alerts, history charts + CSV export, settings (pause for games, diagnose, update toggle, language, theme), first-run wizard, demo fallback, pinned ("sticky") processes that stay at the top in pin order plus a whole-overview "Pin list" freeze (saved in `process-pins.txt` / `process-list-pin.txt`; explicit column sorts still apply and keep pinned apps on top), notification-area icon (the original OpenNetLimit.ico, also set as the window/taskbar icon) with minimize-to-tray, Show / Pause / Resume / Stay paused / Exit menu and live tooltips; tests cover the pure view-model logic |
 | `crates/onl-mcp` | (new) | MCP server for AI agents: 26 tools, 5 resources, 4 prompts; legacy handshake revisions `2024-11-05`..`2025-11-25` and stateless `2026-07-28` (`server/discover`, per-request `_meta`, `resultType`, HTTP header validation `-32020`/`-32022`). Served over stdio by `onl mcp` (proxies to the service's `/mcp`, falling back to the CLI's REST/pipe transport for services without `/mcp`) and over Streamable HTTP by the service's `POST /mcp`. Security: loopback (`127.0.0.1`/`::1`) requests need no token; all other clients must send the API key token (Bearer or `X-OpenNetLimit-Key`) on every call; 401 carries `WWW-Authenticate: Bearer`, 403 when no key is configured. See `docs/mcp.md` |
 
-Tests: **698 passing** (`cargo test --workspace`).
+Tests: **707 passing** (`cargo test --workspace`).
 
 ## Compatibility notes
 

@@ -49,7 +49,8 @@ Install: unpack the zip, run `.\Install-Service.ps1` from an Administrator Power
 - **Quotas and alerts**: daily, weekly or monthly data caps with Throttle / Block / Warn only,
   and speed-threshold alerts with cooldowns.
 - **Ask mode**: unknown programs wait until you allow, allow once, block or limit them.
-- **History**: hourly and daily totals in local SQLite, charts and CSV export.
+- **History**: hourly, daily and monthly totals in local SQLite; 24-hour, 7-day, 30-day, 90-day
+  and 12-month ranges with a bar chart, internet/local split, Top apps table and CSV export.
 - **Pause for games**: unloads WinDivert; `--stay-paused` keeps it paused across restarts.
 - **Pinned rows**: pin an app to the top of the table, or use *Pin list* to freeze the whole
   table's order so rows stop moving as speeds change. Saved per user in
@@ -90,7 +91,7 @@ Requirements: Windows 10/11 x64, stable Rust and a C compiler for the bundled SQ
 MinGW-w64 gcc; the original port was developed with `x86_64-pc-windows-gnu` and MinGW in `PATH`).
 
 ```powershell
-cargo test --workspace          # 698 tests
+cargo test --workspace          # 707 tests
 cargo build --release --workspace
 ./scripts/build-release.ps1     # assembles .\dist and downloads WinDivert 2.2.2 x64
 ```
@@ -118,7 +119,7 @@ It walks the tabs, saves `realtime.png`, `rules.png`, `history.png` and `setting
 
 ## Tests
 
-698 tests pass with `cargo test --workspace`: rule matching and validation, token buckets / fair
+707 tests pass with `cargo test --workspace`: rule matching and validation, token buckets / fair
 share / whole-PC limits, quota periods and persistence, Ask mode, flow tracking with
 clock-rollback-safe forget cutoffs, packet parsing and classification, the interceptor's pure
 logic, DNS parsing and caching, tunnel helpers, driver preflight and unloader logic, traffic
