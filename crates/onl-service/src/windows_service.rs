@@ -5,6 +5,7 @@
 //! which case `main` falls back to `run_console()`.
 
 use crate::engine_host::EngineHost;
+use crate::logging;
 use crate::paths::default_data_dir;
 use parking_lot::Mutex;
 use std::ffi::{c_void, OsStr};
@@ -178,7 +179,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         publish_status(&mut state, SERVICE_START_PENDING, 0, 1, 30_000);
     }
 
-    eprintln!("OpenNetLimit service starting");
+    logging::info("OpenNetLimit service starting");
     let host: Arc<EngineHost> = EngineHost::new(default_data_dir());
     host.start();
 
@@ -186,14 +187,14 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         let mut state = SCM_STATE.lock();
         publish_status(&mut state, SERVICE_RUNNING, SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN, 0, 0);
     }
-    eprintln!("OpenNetLimit service running");
+    logging::info("OpenNetLimit service running");
 
     WaitForSingleObject(stop_event, INFINITE);
     {
         let mut state = SCM_STATE.lock();
         publish_status(&mut state, SERVICE_STOP_PENDING, 0, 2, 15_000);
     }
-    eprintln!("OpenNetLimit service stopping");
+    logging::info("OpenNetLimit service stopping");
     host.shutdown();
     SERVICE_STOP_EVENT.store(0, Ordering::SeqCst);
     CloseHandle(stop_event);
@@ -202,12 +203,14 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         publish_status(&mut state, SERVICE_STOPPED, 0, 0, 0);
         state.status_handle = 0;
     }
+    logging::info("OpenNetLimit service stopped");
 }
 
 /// Connects to the Service Control Manager and runs as the `OpenNetLimit` service. Returns
 /// `false` when not started by the SCM; the caller should then run console mode.
 pub fn run_dispatcher() -> bool {
-    eprintln!("OpenNetLimit service dispatcher starting");
+    logging::init();
+    logging::debug("OpenNetLimit service dispatcher starting");
     let mut name = to_wide(SERVICE_NAME);
     let table = [
         ServiceTableEntryW {
@@ -227,7 +230,9 @@ pub fn run_dispatcher() -> bool {
     if error == ERROR_FAILED_SERVICE_CONTROLLER_CONNECT {
         return false;
     }
-    eprintln!("StartServiceCtrlDispatcherW failed with Windows error {error}");
+    logging::error(format!(
+        "StartServiceCtrlDispatcherW failed with Windows error {error}"
+    ));
     true
 }
 
@@ -265,10 +270,11 @@ unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
 /// Runs the service in the foreground (console mode) until Ctrl+C, Ctrl+Break, closing the
 /// console window, or a shutdown/logoff event.
 pub fn run_console() {
+    logging::init();
     let stop_event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
     let done_event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
     if stop_event == 0 || done_event == 0 {
-        eprintln!("Could not create console control events");
+        logging::error("Could not create console control events");
         if stop_event != 0 {
             unsafe {
                 CloseHandle(stop_event);
@@ -289,12 +295,12 @@ pub fn run_console() {
 
     let host: Arc<EngineHost> = EngineHost::new(default_data_dir());
     host.start();
-    println!("OpenNetLimit service running in console mode. Press Ctrl+C to stop.");
+    logging::info("OpenNetLimit service running in console mode. Press Ctrl+C to stop.");
 
     unsafe {
         WaitForSingleObject(stop_event, INFINITE);
     }
-    eprintln!("OpenNetLimit service stopping");
+    logging::info("OpenNetLimit service stopping");
     host.shutdown();
 
     CONSOLE_STOP_EVENT.store(0, Ordering::SeqCst);
@@ -305,6 +311,7 @@ pub fn run_console() {
         CloseHandle(done_event);
     }
     CONSOLE_DONE_EVENT.store(0, Ordering::SeqCst);
+    logging::info("OpenNetLimit service stopped");
 }
 
 #[cfg(test)]

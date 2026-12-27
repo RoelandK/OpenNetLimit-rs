@@ -3,6 +3,7 @@
 
 pub mod cancel_token;
 pub mod driver_preflight;
+pub mod driver_signature;
 pub mod driver_unloader;
 pub mod flow_tracker;
 pub mod lookup_port_tunnels;
@@ -25,6 +26,12 @@ pub use cancel_token::{CancelToken, CancelledError};
 pub use driver_preflight::{
     after_failed_retry, service_error, sleep_interruptible, DriverPreflight, FileExistsFn, InstallLockFn,
     MissingFileDiagnosis, PreflightError, SleepFn, INSTALL_MUTEX_NAME, PENDING_LIMIT,
+};
+pub use driver_signature::{
+    check_driver_file, check_installed_driver, days_left_until, find_driver_file,
+    format_driver_signature, locate_installed_driver_file, read_file_signature, report_from_signature,
+    AuthenticodeSignature, DriverSignatureReport, DriverSignatureState, DriverSignatureStatus,
+    SIGNATURE_WARNING_DAYS,
 };
 pub use driver_unloader::{
     holders_of_windivert, is_still_running, DriverHolder, DriverUnloader, HoldersFn, IsRunningFn, ProgramNamesFn,

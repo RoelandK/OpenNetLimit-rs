@@ -9,10 +9,12 @@
 pub mod api;
 pub mod backend;
 pub mod control;
+pub mod driver_health;
 pub mod engine_host;
 pub mod geo;
 pub mod http_client;
 pub mod ipc;
+pub mod logging;
 pub mod paths;
 pub mod plugins;
 pub mod security;

@@ -1,5 +1,6 @@
 use super::PluginOptions;
 use crate::http_client::{HttpRequest, HttpTransport, ParsedUrl, SimpleHttpClient};
+use crate::logging;
 use chrono::Utc;
 use onl_core::models::{PluginDispatchEnvelope, PluginManifest};
 use parking_lot::Mutex;
@@ -84,10 +85,10 @@ impl PluginManager {
         }
         let _ = std::fs::create_dir_all(&self.options.plugin_directory);
         if crate::storage::others_can_read_in(&self.options.plugin_directory, None) {
-            eprintln!(
+            logging::warn(format!(
                 "Other accounts on this PC can read {} or a manifest in it, and a webhook's address works like a password. Let only administrators and SYSTEM read it",
                 self.options.plugin_directory.display()
-            );
+            ));
         }
         let mut loaded = Vec::new();
         let mut paths: Vec<std::path::PathBuf> = match std::fs::read_dir(&self.options.plugin_directory) {
@@ -108,23 +109,23 @@ impl PluginManager {
             let json = match std::fs::read_to_string(&path) {
                 Ok(json) => json,
                 Err(e) => {
-                    eprintln!("Failed to read plugin manifest {}: {e}", path.display());
+                    logging::warn(format!("Failed to read plugin manifest {}: {e}", path.display()));
                     continue;
                 }
             };
             let manifest: Option<PluginManifest> = match serde_json::from_str(&json) {
                 Ok(manifest) => manifest,
                 Err(e) => {
-                    eprintln!("Failed to load plugin manifest {}: {e}", path.display());
+                    logging::warn(format!("Failed to load plugin manifest {}: {e}", path.display()));
                     continue;
                 }
             };
             let Some(manifest) = manifest else {
-                eprintln!("Ignoring plugin manifest {}: manifest is empty", path.display());
+                logging::warn(format!("Ignoring plugin manifest {}: manifest is empty", path.display()));
                 continue;
             };
             if let Err(reason) = Self::validate_manifest(&manifest) {
-                eprintln!("Ignoring plugin manifest {}: {reason}", path.display());
+                logging::warn(format!("Ignoring plugin manifest {}: {reason}", path.display()));
                 continue;
             }
             loaded.push(Self::normalize(manifest));
@@ -165,17 +166,17 @@ impl PluginManager {
                 .body(body);
             match self.transport.send(&request) {
                 Ok(response) if !(200..300).contains(&response.status) => {
-                    eprintln!(
+                    logging::warn(format!(
                         "Plugin {} webhook returned {}",
                         plugin.id, response.status
-                    );
+                    ));
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    eprintln!(
+                    logging::warn(format!(
                         "Plugin {} dispatch failed for {event_type}: {e}",
                         plugin.id
-                    );
+                    ));
                 }
             }
         }

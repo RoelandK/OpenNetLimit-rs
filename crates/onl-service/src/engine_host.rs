@@ -7,8 +7,10 @@ use crate::api::{
 };
 use crate::backend::{BackendError, ServiceBackend};
 use crate::control::{ControlPlaneState, EnginePauseState};
+use crate::driver_health;
 use crate::geo::{FreeIpApiGeoIpResolver, GeoIpOptions, IGeoIpResolver};
 use crate::ipc::{PipeServer, PipeServerHandle};
+use crate::logging;
 use crate::plugins::{PluginManager, PluginOptions};
 use crate::security::{
     IProcessVerifier, VirusTotalKeyError, VirusTotalKeySettings, VirusTotalOptions,
@@ -28,6 +30,7 @@ use onl_core::models::{
     ProfilesState, RestoreResult, TrafficSnapshot, WholePcLimit, WholePcLimitChange,
 };
 use onl_engine::interception::cancel_token::CancelToken;
+use onl_engine::interception::driver_signature::DriverSignatureStatus;
 use onl_engine::interception::windivert_interceptor::{StartError, WinDivertInterceptor};
 use onl_engine::interception::FlowTracker;
 use onl_engine::monitoring::{
@@ -98,6 +101,7 @@ pub struct EngineHost {
     changing_driver: AtomicBool,
     engine_error: Mutex<Option<String>>,
     driver_loaded_reason: Mutex<Option<String>>,
+    driver_signature: Mutex<DriverSignatureStatus>,
     pc_limit: RwLock<WholePcLimit>,
     history_retention: RwLock<HistoryRetention>,
     last_cleanup_at: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
@@ -239,6 +243,7 @@ impl EngineHost {
             changing_driver: AtomicBool::new(false),
             engine_error: Mutex::new(None),
             driver_loaded_reason: Mutex::new(None),
+            driver_signature: Mutex::new(DriverSignatureStatus::default()),
             pc_limit: RwLock::new(WholePcLimit::OFF),
             history_retention: RwLock::new(HistoryRetention::DEFAULT),
             last_cleanup_at: Mutex::new(None),
@@ -377,21 +382,21 @@ impl EngineHost {
         let weak = Arc::downgrade(self);
         self.quota_tracker.on_quota_warning(Arc::new(move |name, state| {
             if let Some(host) = weak.upgrade() {
-                eprintln!("Quota warning for {name}: {}% used", state.percent_used());
+                logging::warn(format!("Quota warning for {name}: {}% used", state.percent_used()));
                 host.dispatch_plugin_event("quota.warning", Some(state));
             }
         }));
         let weak = Arc::downgrade(self);
         self.quota_tracker.on_quota_exceeded(Arc::new(move |name, state| {
             if let Some(host) = weak.upgrade() {
-                eprintln!("Quota exceeded for {name}: {}/{} bytes", state.used_bytes, state.limit_bytes);
+                logging::warn(format!("Quota exceeded for {name}: {}/{} bytes", state.used_bytes, state.limit_bytes));
                 host.dispatch_plugin_event("quota.exceeded", Some(state));
             }
         }));
         let weak = Arc::downgrade(self);
         self.alert_tracker.on_alert(Arc::new(move |alert: &BandwidthAlertEvent| {
             if let Some(host) = weak.upgrade() {
-                eprintln!("Bandwidth alert: {}", alert.message);
+                logging::warn(format!("Bandwidth alert: {}", alert.message));
                 host.dispatch_plugin_event("alert.triggered", Some(alert));
             }
         }));
@@ -445,14 +450,14 @@ impl EngineHost {
         let metered = network.as_ref().is_some_and(|n| n.metered);
         // "Also ask on metered connections" follows the connection's metered flag (1.3.1).
         self.ask_gate.set_metered(metered);
-        eprintln!(
+        logging::info(format!(
             "The network changed: {} connected, metered {}, set by the user {}",
             network.as_ref().map_or(0, |n| n.network_names.len()),
             metered,
             network
                 .as_ref()
                 .is_some_and(|n| n.metered_by_user.is_some())
-        );
+        ));
         self.reconciler.reconcile_after_rule_change();
         self.save_quotas(true);
     }
@@ -487,10 +492,10 @@ impl EngineHost {
             return false;
         }
         self.rule_engine.set_active_profile(&profile);
-        eprintln!(
+        logging::info(format!(
             "The active rule profile is now {profile}, chosen by {:?}",
             self.profile_choice.read().by
-        );
+        ));
         true
     }
 
@@ -637,7 +642,7 @@ impl EngineHost {
             .set_metered(network.as_ref().is_some_and(|n| n.metered));
         self.state_store.load_ask_mode(Some(&self.ask_gate));
         let plugins = self.plugin_manager.reload();
-        eprintln!("Loaded {} plugins", plugins.len());
+        logging::info(format!("Loaded {} plugins", plugins.len()));
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.quota_tracker.update())).is_err() {
             self.state_store
                 .record_last_error("quota-start", "Failed to start quota counts");
@@ -648,9 +653,17 @@ impl EngineHost {
 
     /// Initializes the engine (state, driver, maintenance) and starts the pipe and REST front ends.
     pub fn start(self: &Arc<Self>) {
-        eprintln!("OpenNetLimit engine starting");
+        logging::info("OpenNetLimit engine starting");
         self.initialize_engine();
+        self.refresh_driver_signature();
         self.start_frontends();
+    }
+
+    /// Checks the on-disk WinDivert driver signature and logs its status, like upstream
+    /// `EngineLifecycleController.CheckWinDivertDriverSignature`.
+    fn refresh_driver_signature(&self) {
+        *self.driver_signature.lock() =
+            driver_health::inspect_driver_signature(chrono::Utc::now());
     }
 
     /// The engine half of [`start`](Self::start): admin check, state load, driver start and
@@ -672,7 +685,7 @@ impl EngineHost {
         *self.engine_error.lock() = Some(message);
         self.control_plane.refuse_changes(ADMIN_REQUIRED_MESSAGE);
         self.state_store.record_last_error("engine", "Service not running as administrator");
-        eprintln!("Prerequisite validation failed; the packet engine will not start");
+        logging::critical("Prerequisite validation failed; the packet engine will not start");
     }
 
     fn start_driver_at_boot(&self) {
@@ -682,7 +695,7 @@ impl EngineHost {
             self.changing_driver.store(true, Ordering::SeqCst);
             self.paused.store(true, Ordering::SeqCst);
             self.stay_paused.store(true, Ordering::SeqCst);
-            eprintln!("The packet engine stays paused, as asked before the restart");
+            logging::info("The packet engine stays paused, as asked before the restart");
             let reason = match self.interceptor.driver_unloader().unload(&CancelToken::new()) {
                 Ok(reason) => reason,
                 Err(_) => Some(EnginePauseState::UNLOADING_REASON.to_string()),
@@ -696,9 +709,9 @@ impl EngineHost {
             self.changing_driver.store(true, Ordering::SeqCst);
             self.paused.store(true, Ordering::SeqCst);
             *self.auto_paused_by_process.write() = Some(trigger.clone());
-            eprintln!(
+            logging::info(format!(
                 "The packet engine starts auto-paused because {trigger} is already running"
-            );
+            ));
             let reason = match self.interceptor.driver_unloader().unload(&CancelToken::new()) {
                 Ok(reason) => reason,
                 Err(_) => Some(EnginePauseState::UNLOADING_REASON.to_string()),
@@ -710,11 +723,11 @@ impl EngineHost {
         match self.interceptor.start() {
             Ok(()) => {
                 self.engine_started.store(true, Ordering::SeqCst);
-                eprintln!("Packet engine started");
+                logging::info("Packet engine started");
             }
             Err(error) => {
                 let message = describe_start_failure(&error);
-                eprintln!("The packet engine couldn't start: {message}");
+                logging::critical(format!("The packet engine couldn't start: {message}"));
                 *self.engine_error.lock() = Some(message.clone());
                 self.state_store
                     .record_last_error("engine", &format!("Failed to start the packet engine: {message}"));
@@ -729,13 +742,30 @@ impl EngineHost {
         if let Some(name) = self.pipe_name.lock().clone() {
             pipe = pipe.with_pipe_name(name);
         }
+        let weak = Arc::downgrade(self);
+        pipe = pipe.with_name_taken_changed(Arc::new(move |reason| {
+            if let Some(host) = weak.upgrade() {
+                match reason {
+                    Some(reason) => host.state_store.record_last_error("pipe", reason),
+                    None => host.state_store.clear_last_error(Some("pipe")),
+                }
+            }
+        }));
+        let weak = Arc::downgrade(self);
+        pipe = pipe.with_restart_failed(Arc::new(move |message| {
+            if let Some(host) = weak.upgrade() {
+                host.state_store.record_last_error("pipe", message);
+            }
+        }));
         let pipe = Arc::new(pipe);
         match pipe.start() {
             Ok(handle) => {
                 *self.pipe_handle.lock() = Some(handle);
-                eprintln!("IPC pipe server started");
+                logging::info("IPC pipe server started");
             }
-            Err(error) => eprintln!("The IPC pipe server couldn't start: {error}"),
+            Err(error) => logging::error(format!(
+                "The IPC pipe server couldn't start: {error}"
+            )),
         }
         if self.rest_options.enabled() {
             let router = Arc::new(RestApiRouter::new(backend, self.rest_options.clone()));
@@ -743,12 +773,12 @@ impl EngineHost {
             match server.start() {
                 Ok(handle) => {
                     for address in handle.addresses() {
-                        eprintln!("REST API listening on http://{address}/");
+                        logging::info(format!("REST API listening on http://{address}/"));
                     }
                     *self.rest_handle.lock() = Some(handle);
                 }
                 Err(error) => {
-                    eprintln!("The REST API server couldn't start: {error}");
+                    logging::error(format!("The REST API server couldn't start: {error}"));
                     self.state_store
                         .record_last_error("api", &format!("The REST API server couldn't start: {error}"));
                 }
@@ -772,7 +802,7 @@ impl EngineHost {
                 Some(db)
             }
             Err(error) => {
-                eprintln!("Failed to initialize stats database; statistics will be unavailable: {error}");
+                logging::warn(format!("Failed to initialize stats database; statistics will be unavailable: {error}"));
                 None
             }
         };
@@ -798,7 +828,7 @@ impl EngineHost {
                 match db.record_usage(&usage) {
                     Ok(()) => self.control_plane.save_problems().saved("history"),
                     Err(error) => {
-                        eprintln!("Recording traffic statistics failed: {error}");
+                        logging::warn(format!("Recording traffic statistics failed: {error}"));
                         self.control_plane.save_problems().failed(
                             "history",
                             onl_core::ipc::ServiceProblem::of(
@@ -839,7 +869,7 @@ impl EngineHost {
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.quota_tracker.update()))
                     .is_err()
                 {
-                    eprintln!("The last quota update before stopping failed");
+                    logging::warn("The last quota update before stopping failed");
                 }
                 self.save_quotas(false);
             }
@@ -854,6 +884,7 @@ impl EngineHost {
         self.network.dispose();
         self.service_hosts.set_fast_refresh(false);
         self.traffic_monitor.dispose();
+        logging::info("OpenNetLimit engine stopped");
         let _ = self.data_dir();
     }
 
@@ -873,7 +904,7 @@ impl EngineHost {
         self.interceptor.stop();
         let stay = self.state_store.set_stay_paused_marker(stay_paused);
         self.stay_paused.store(stay, Ordering::SeqCst);
-        eprintln!("Packet engine paused");
+        logging::info("Packet engine paused");
         let reason = match self.interceptor.driver_unloader().unload(&CancelToken::new()) {
             Ok(reason) => reason,
             Err(_) => Some(EnginePauseState::UNLOADING_REASON.to_string()),
@@ -923,11 +954,12 @@ impl EngineHost {
                 self.stay_paused.store(stay, Ordering::SeqCst);
                 self.engine_started.store(true, Ordering::SeqCst);
                 self.state_store.clear_last_error(Some("engine"));
-                eprintln!("Packet engine resumed");
+                self.refresh_driver_signature();
+                logging::info("Packet engine resumed");
             }
             Err(error) => {
                 let message = describe_start_failure(&error);
-                eprintln!("Resuming the packet engine failed: {message}");
+                logging::error(format!("Resuming the packet engine failed: {message}"));
                 *self.engine_error.lock() = Some(message);
                 if driver_was_unloaded {
                     let reason = match unloader.unload(&CancelToken::new()) {
@@ -980,7 +1012,7 @@ impl EngineHost {
         *self.auto_paused_by_process.write() = Some(process_name.clone());
         *self.engine_error.lock() = None;
         self.interceptor.stop();
-        eprintln!("Packet engine auto-paused because {process_name} started");
+        logging::info(format!("Packet engine auto-paused because {process_name} started"));
         let reason = match self.interceptor.driver_unloader().unload(&CancelToken::new()) {
             Ok(reason) => reason,
             Err(_) => Some(EnginePauseState::UNLOADING_REASON.to_string()),
@@ -1033,14 +1065,15 @@ impl EngineHost {
                 *self.driver_loaded_reason.lock() = None;
                 self.engine_started.store(true, Ordering::SeqCst);
                 self.state_store.clear_last_error(Some("engine"));
-                eprintln!(
+                self.refresh_driver_signature();
+                logging::info(format!(
                     "Packet engine automatically resumed after {} exited",
                     previous_trigger.unwrap_or_else(|| "the watched process".to_string())
-                );
+                ));
             }
             Err(error) => {
                 let message = describe_start_failure(&error);
-                eprintln!("Resuming the packet engine automatically failed: {message}");
+                logging::error(format!("Resuming the packet engine automatically failed: {message}"));
                 *self.engine_error.lock() = Some(message);
                 *self.auto_paused_by_process.write() = None;
                 if driver_was_unloaded {
@@ -1161,7 +1194,7 @@ fn maintenance_loop(weak: Weak<EngineHost>, stats: Option<Arc<TrafficStatsDb>>) 
         if now.duration_since(last_schedule) >= SCHEDULE_TICK_INTERVAL {
             last_schedule = now;
             if host.reconciler.reconcile_if_changed() {
-                eprintln!("Rules reapplied: a schedule or quota changed which rules are in force");
+                logging::info("Rules reapplied: a schedule or quota changed which rules are in force");
             }
         }
         if now.duration_since(last_reset_check) >= QUOTA_RESET_CHECK_INTERVAL {
@@ -1172,7 +1205,7 @@ fn maintenance_loop(weak: Weak<EngineHost>, stats: Option<Arc<TrafficStatsDb>>) 
                 // Each quota resets on its own period with its rule's reset day and scope.
                 let reset = host.quota_tracker.reset_ended_periods();
                 if reset > 0 {
-                    eprintln!("{reset} quota period(s) reset");
+                    logging::info(format!("{reset} quota period(s) reset"));
                 }
                 host.reconciler.reconcile();
                 host.save_quotas(false);
@@ -1203,7 +1236,7 @@ fn maintenance_loop(weak: Weak<EngineHost>, stats: Option<Arc<TrafficStatsDb>>) 
             if let Some(db) = &stats {
                 let kept = *host.history_retention.read();
                 if let Err(error) = db.purge_with_retention(kept.hourly_days, kept.daily_days) {
-                    eprintln!("Purging old traffic statistics failed: {error}");
+                    logging::warn(format!("Purging old traffic statistics failed: {error}"));
                 }
                 *host.last_cleanup_at.lock() = Some(chrono::Utc::now());
                 let interval = chrono::Duration::from_std(STATS_PURGE_INTERVAL)
@@ -1294,8 +1327,11 @@ impl ServiceBackend for EngineHost {
             stats_retention_days: self.history_retention.read().daily_days,
             stats_hourly_retention_days: self.history_retention.read().hourly_days,
             limit_overruns: self.traffic_monitor.get_limit_overruns(),
+            ..DiagnosticInfo::default()
         };
         self.virus_total_options.describe(&mut info);
+        let driver_signature = self.driver_signature.lock().clone();
+        driver_health::apply_to_diagnostics(&driver_signature, &mut info);
         info
     }
 
@@ -1418,7 +1454,7 @@ impl ServiceBackend for EngineHost {
         };
         if answer.choice == AskChoice::AllowOnce {
             self.ask_gate.resolve(answer.id, true);
-            eprintln!("Ask mode: {} allowed until it exits", prompt.process_name);
+            logging::info(format!("Ask mode: {} allowed until it exits", prompt.process_name));
             return Ok(self.ask_gate.status());
         }
         if let Some(refused) = self.control_plane.changes_refused() {
@@ -1432,7 +1468,7 @@ impl ServiceBackend for EngineHost {
         let rule_engine = &self.rule_engine;
         self.ask_gate
             .resolve_covered(|name, path| rule_engine.has_rule_for_family(name, path, None, None));
-        eprintln!("Ask mode: {} answered {:?}", prompt.process_name, answer.choice);
+        logging::info(format!("Ask mode: {} answered {:?}", prompt.process_name, answer.choice));
         Ok(self.ask_gate.status())
     }
 
@@ -1902,10 +1938,10 @@ impl ServiceBackend for EngineHost {
                 .map_err(BackendError::invalid)?;
             self.set_auto_pause_config_value(parsed)?;
         }
-        eprintln!(
+        logging::info(format!(
             "Restored a backup: {} rules, {} alerts and {} profiles are in force",
             result.after.rules, result.after.alerts, result.after.profiles
-        );
+        ));
         Ok(result)
     }
 }

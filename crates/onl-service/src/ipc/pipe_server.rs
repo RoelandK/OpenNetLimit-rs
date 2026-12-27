@@ -7,6 +7,7 @@
 //! read/write only (no CreateNewInstance).
 
 use crate::backend::ServiceBackend;
+use crate::logging;
 use onl_core::ipc::{is_valid_command, requires_admin, PIPE_NAME};
 use parking_lot::Mutex;
 use std::ffi::{c_void, OsStr};
@@ -33,6 +34,57 @@ const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_PIPE_BUSY: u32 = 231;
 
 pub type PipeNameTakenFn = Arc<dyn Fn(Option<&str>) + Send + Sync>;
+/// Told the message when the pipe server crashed and is being restarted (`RunPipeServer`'s
+/// `RecordLastError("pipe", ...)`).
+pub type PipeRestartFailedFn = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Upstream `RunPipeServer` backoff: `min(1000 * (1 << min(failures - 1, 5)), 30000)` ms.
+pub const PIPE_RESTART_BASE_MS: u64 = 1_000;
+pub const PIPE_RESTART_CAP_MS: u64 = 30_000;
+pub const PIPE_RESTART_MAX_SHIFT: u32 = 5;
+
+/// Delay after the `consecutive_failures`-th crash (1-based), matching `RunPipeServer`.
+pub fn pipe_restart_delay(consecutive_failures: u32) -> Duration {
+    let shift = consecutive_failures
+        .saturating_sub(1)
+        .min(PIPE_RESTART_MAX_SHIFT);
+    let delay_ms = PIPE_RESTART_BASE_MS
+        .saturating_mul(1u64 << shift)
+        .min(PIPE_RESTART_CAP_MS);
+    Duration::from_millis(delay_ms)
+}
+
+/// The crash-restart loop from `EngineWorker.RunPipeServer`, with its clock, stop check and
+/// failure reporting injected so it can be unit-tested deterministically.
+///
+/// `run_once` returns `Ok(())` on normal shutdown and `Err(message)` on a crash. `sleep`
+/// receives the backoff delay and returns `true` when the service stopped during the wait.
+pub fn run_restart_loop<R, S, K, C>(
+    mut run_once: R,
+    mut sleep: S,
+    mut is_stopped: K,
+    mut on_crash: C,
+) where
+    R: FnMut() -> Result<(), String>,
+    S: FnMut(Duration) -> bool,
+    K: FnMut() -> bool,
+    C: FnMut(u32, Duration, &str),
+{
+    let mut consecutive_failures = 0u32;
+    while !is_stopped() {
+        match run_once() {
+            Ok(()) => break,
+            Err(message) => {
+                consecutive_failures += 1;
+                let delay = pipe_restart_delay(consecutive_failures);
+                on_crash(consecutive_failures, delay, &message);
+                if sleep(delay) {
+                    break;
+                }
+            }
+        }
+    }
+}
 
 pub type PipeHandle = isize;
 pub type PipeClientIsElevatedFn = Arc<dyn Fn(PipeHandle) -> bool + Send + Sync>;
@@ -257,6 +309,12 @@ impl PipeStop {
     fn is_signaled(&self) -> bool {
         unsafe { WaitForSingleObject(self.event, 0) == WAIT_OBJECT_0 }
     }
+
+    /// Waits up to `delay` for the stop signal; `true` when stopped.
+    fn wait(&self, delay: Duration) -> bool {
+        let wait_ms = delay.as_millis().clamp(1, u32::MAX as u128) as u32;
+        unsafe { WaitForSingleObject(self.event, wait_ms) == WAIT_OBJECT_0 }
+    }
 }
 
 impl Drop for PipeStop {
@@ -302,6 +360,7 @@ pub struct PipeServer {
     idle_timeout: Duration,
     name_taken_retry: Duration,
     name_taken_changed: Mutex<Option<PipeNameTakenFn>>,
+    restart_failed: Mutex<Option<PipeRestartFailedFn>>,
     client_is_elevated: PipeClientIsElevatedFn,
     identify_client: PipeIdentifyClientFn,
     clients: AtomicUsize,
@@ -320,6 +379,7 @@ impl PipeServer {
             idle_timeout: IDLE_TIMEOUT_DEFAULT,
             name_taken_retry: NAME_TAKEN_RETRY_DEFAULT,
             name_taken_changed: Mutex::new(None),
+            restart_failed: Mutex::new(None),
             client_is_elevated: Arc::new(Self::is_client_elevated),
             identify_client: Arc::new(Self::identify_by_token),
             clients: AtomicUsize::new(0),
@@ -379,6 +439,19 @@ impl PipeServer {
         }
     }
 
+    /// Told the message when the pipe server crashed and is about to be restarted.
+    pub fn with_restart_failed(self, hook: PipeRestartFailedFn) -> Self {
+        *self.restart_failed.lock() = Some(hook);
+        self
+    }
+
+    fn notify_restart_failed(&self, message: &str) {
+        let hook = self.restart_failed.lock().clone();
+        if let Some(hook) = hook {
+            hook(message);
+        }
+    }
+
     pub fn with_client_is_elevated(mut self, hook: PipeClientIsElevatedFn) -> Self {
         self.client_is_elevated = hook;
         self
@@ -434,7 +507,7 @@ impl PipeServer {
         let thread_stop = stop.clone();
         let thread = std::thread::Builder::new()
             .name("OpenNetLimit.PipeServer".to_string())
-            .spawn(move || server.claim_and_accept(thread_stop))
+            .spawn(move || server.serve_with_restart(thread_stop))
             .map_err(|e| PipeError::ThreadFailed(e.to_string()))?;
         Ok(PipeServerHandle {
             stop,
@@ -442,19 +515,52 @@ impl PipeServer {
         })
     }
 
-    fn claim_and_accept(self: Arc<Self>, stop: Arc<PipeStop>) {
+    /// Runs the server and, if it crashes, logs the failure and restarts it with
+    /// `RunPipeServer`'s exponential backoff (1, 2, 4, 8, 16, 30, 30, ... seconds) until the
+    /// stop signal arrives.
+    fn serve_with_restart(self: Arc<Self>, stop: Arc<PipeStop>) {
+        let run_server = self.clone();
+        let run_stop = stop.clone();
+        let sleep_stop = stop.clone();
+        let stopped_stop = stop.clone();
+        let crash_server = self.clone();
+        run_restart_loop(
+            move || {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_server.clone().claim_and_accept(run_stop.clone())
+                })) {
+                    Ok(result) => result,
+                    Err(payload) => Err(panic_message(payload)),
+                }
+            },
+            move |delay| sleep_stop.wait(delay),
+            move || stopped_stop.is_signaled(),
+            move |attempt, delay, error| {
+                let message = format!(
+                    "IPC pipe server crashed (attempt {attempt}), restarting in {}ms: {error}",
+                    delay.as_millis()
+                );
+                logging::error(&message);
+                crash_server.notify_restart_failed(&format!(
+                    "IPC pipe server crashed: {error}"
+                ));
+            },
+        );
+    }
+
+    fn claim_and_accept(self: Arc<Self>, stop: Arc<PipeStop>) -> Result<(), String> {
         let mut taken = false;
         let first_handle = loop {
             if stop.is_signaled() {
-                return;
+                return Ok(());
             }
             match self.create_pipe(true) {
                 Ok(handle) => {
                     if taken {
-                        eprintln!(
+                        logging::info(format!(
                             "The pipe name {} is free again, so the app and onl can connect",
                             self.pipe_name
-                        );
+                        ));
                         self.notify_name_taken(None);
                     }
                     break handle;
@@ -468,27 +574,25 @@ impl PipeServer {
                                 self.pipe_name,
                                 self.name_taken_retry.as_secs_f64()
                             );
-                            eprintln!("{reason}");
+                            logging::error(&reason);
                             self.notify_name_taken(Some(&reason));
                         }
+                        if stop.wait(self.name_taken_retry) {
+                            return Ok(());
+                        }
                     } else {
-                        eprintln!(
-                            "Couldn't open the IPC pipe {} (Windows error {code}); trying again",
+                        // Any other failure is a crash of this attempt: the supervisor logs it
+                        // and restarts with RunPipeServer's backoff instead of spinning here.
+                        return Err(format!(
+                            "couldn't open the IPC pipe {}: Windows error {code}",
                             self.pipe_name
-                        );
-                    }
-                    let wait_ms = if is_name_taken(code) {
-                        self.name_taken_retry.as_millis().clamp(1, u32::MAX as u128) as u32
-                    } else {
-                        1000
-                    };
-                    if unsafe { WaitForSingleObject(stop.event, wait_ms) } == WAIT_OBJECT_0 {
-                        return;
+                        ));
                     }
                 }
             }
         };
         self.accept_loop(first_handle, stop);
+        Ok(())
     }
 
     fn create_pipe(&self, first_instance: bool) -> Result<PipeHandle, u32> {
@@ -556,12 +660,15 @@ impl PipeServer {
                 Some(handle) => handle,
                 None => match self.create_pipe(false) {
                     Ok(handle) => handle,
-                    Err(_) => {
+                    Err(code) => {
                         if stop.is_signaled() {
                             break;
                         }
                         // A later instance that wouldn't open (out of resources for a moment) is
                         // retried; clients already being served still hold theirs.
+                        logging::warn(format!(
+                            "Couldn't open another IPC pipe instance (Windows error {code}), trying again"
+                        ));
                         std::thread::sleep(Duration::from_secs(1));
                         continue;
                     }
@@ -727,9 +834,9 @@ impl PipeServer {
                     continue;
                 }
                 if requires_admin(&action) && !admin {
-                    eprintln!(
+                    logging::warn(format!(
                         "Unauthorized mutation attempt by {client_identity}: {action}"
-                    );
+                    ));
                     connection.write_line(&Self::error_response("unauthorized: admin required"));
                     continue;
                 }
@@ -1334,5 +1441,161 @@ fn map_pipe_error(error: u32) -> IoErr {
             IoErr::Closed
         }
         _ => IoErr::Error(error),
+    }
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_backoff_matches_upstream_schedule() {
+        let expected = [
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            Duration::from_secs(8),
+            Duration::from_secs(16),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+        ];
+        for (index, expected_delay) in expected.iter().enumerate() {
+            let failures = (index + 1) as u32;
+            assert_eq!(pipe_restart_delay(failures), *expected_delay, "failure {failures}");
+        }
+        assert_eq!(pipe_restart_delay(0), Duration::from_secs(1));
+        assert_eq!(pipe_restart_delay(u32::MAX), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn restart_loop_retries_with_backoff_until_a_run_succeeds() {
+        let mut attempts = 0u32;
+        let mut sleeps = Vec::new();
+        let mut crashes = Vec::new();
+        run_restart_loop(
+            || {
+                attempts += 1;
+                if attempts <= 7 {
+                    Err(format!("boom {attempts}"))
+                } else {
+                    Ok(())
+                }
+            },
+            |delay| {
+                sleeps.push(delay);
+                false
+            },
+            || false,
+            |attempt, delay, error| crashes.push((attempt, delay, error.to_string())),
+        );
+        assert_eq!(attempts, 8, "seven crashes and then a successful run");
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+                Duration::from_secs(8),
+                Duration::from_secs(16),
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+            ]
+        );
+        let attempts_reported: Vec<u32> = crashes.iter().map(|(attempt, _, _)| *attempt).collect();
+        assert_eq!(attempts_reported, vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(crashes[0].2, "boom 1");
+        assert_eq!(crashes[6].1, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn restart_loop_keeps_retrying_after_many_failures_capped_at_thirty_seconds() {
+        let mut attempts = 0u32;
+        let mut sleeps = Vec::new();
+        run_restart_loop(
+            || {
+                attempts += 1;
+                Err(format!("crash {attempts}"))
+            },
+            |delay| {
+                sleeps.push(delay);
+                sleeps.len() >= 10
+            },
+            || false,
+            |_, _, _| {},
+        );
+        assert_eq!(attempts, 10);
+        assert_eq!(sleeps.len(), 10);
+        assert_eq!(sleeps[0], Duration::from_secs(1));
+        assert!(sleeps[5..].iter().all(|delay| *delay == Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn restart_loop_stops_when_cancelled_during_backoff_or_before_start() {
+        let mut attempts = 0u32;
+        let mut sleeps = Vec::new();
+        run_restart_loop(
+            || {
+                attempts += 1;
+                Err("crash".to_string())
+            },
+            |delay| {
+                sleeps.push(delay);
+                sleeps.len() >= 2
+            },
+            || false,
+            |_, _, _| {},
+        );
+        assert_eq!(attempts, 2);
+        assert_eq!(sleeps, vec![Duration::from_secs(1), Duration::from_secs(2)]);
+
+        let mut started = false;
+        run_restart_loop(
+            || {
+                started = true;
+                Ok(())
+            },
+            |_| false,
+            || true,
+            |_, _, _| panic!("never runs"),
+        );
+        assert!(!started);
+    }
+
+    #[test]
+    fn restart_loop_normal_exit_does_not_retry() {
+        let mut attempts = 0u32;
+        let mut crashes = 0u32;
+        run_restart_loop(
+            || {
+                attempts += 1;
+                Ok(())
+            },
+            |_| panic!("no sleep on a clean stop"),
+            || false,
+            |_, _, _| crashes += 1,
+        );
+        assert_eq!(attempts, 1);
+        assert_eq!(crashes, 0);
+    }
+
+    #[test]
+    fn panic_payloads_become_readable_errors() {
+        let from_str: Box<dyn std::any::Any + Send> = Box::new("str panic");
+        assert_eq!(panic_message(from_str), "str panic");
+        let from_string: Box<dyn std::any::Any + Send> = Box::new(String::from("string panic"));
+        assert_eq!(panic_message(from_string), "string panic");
+        let from_int: Box<dyn std::any::Any + Send> = Box::new(42u32);
+        assert_eq!(panic_message(from_int), "unknown panic");
     }
 }
