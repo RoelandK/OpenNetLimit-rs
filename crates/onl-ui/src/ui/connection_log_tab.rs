@@ -1,0 +1,234 @@
+//! The Connection log tab: newest-first table of recent connections, ported from the original
+//! `MainWindow.xaml` ConnectionLog tab and `ViewModels/ConnectionLogViewModel.cs`.
+
+use crate::app::OnlApp;
+use crate::connection_log::{matches_filter, ConnectionLogActionFilter};
+use crate::localization::text;
+use crate::ui::{self, cell, compact_button, section_title, subtitle_wrapped};
+use eframe::egui::{self, Align, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Stroke, Ui};
+
+fn header_label(ui: &mut Ui, p: &ui::Palette, width: f32, label: String) {
+    cell(ui, width, |ui| {
+        ui.add(egui::Label::new(RichText::new(label).size(11.5).color(p.muted).strong()).truncate());
+    });
+}
+
+pub fn show(app: &mut OnlApp, ui: &mut Ui) {
+    let p = app.palette();
+    let lang = app.lang;
+    let connected = app.list_connected();
+    let mut refresh_clicked = false;
+    let mut copy_clicked = false;
+    let mut clear_clicked = false;
+    let mut toggle_index: Option<usize> = None;
+
+    // ----- Header card: title, search, filters, Refresh / Copy / Clear ------------------------
+    ui::card(&p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                section_title(ui, &p, &text(lang, "ConnLog_Title"));
+                subtitle_wrapped(ui, &p, &text(lang, "ConnLog_Subtitle"));
+                if let Some(message) = &app.connection_log.status_message {
+                    let color = if app.connection_log.status_message_is_error { p.danger } else { p.muted };
+                    ui.add(egui::Label::new(RichText::new(message).size(12.0).color(color)).wrap());
+                }
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let can_clear = app.connection_log.can_clear();
+                let clear = ui
+                    .add_enabled(can_clear, compact_button(text(lang, "ConnLog_Clear")))
+                    .on_hover_text(text(lang, "ConnLog_ClearHint"))
+                    .on_disabled_hover_text(text(lang, "ConnLog_ClearHint"));
+                if clear.clicked() {
+                    clear_clicked = true;
+                }
+                let can_copy = app.connection_log.can_copy(lang);
+                let copy = ui
+                    .add_enabled(can_copy, compact_button(text(lang, "ConnLog_Copy")))
+                    .on_hover_text(text(lang, "ConnLog_CopyHint"))
+                    .on_disabled_hover_text(text(lang, "ConnLog_CopyHint"));
+                if copy.clicked() {
+                    copy_clicked = true;
+                }
+                let refresh = ui.add_enabled(
+                    !app.connection_log_pending,
+                    compact_button(text(lang, "History_Refresh")),
+                );
+                if refresh.clicked() {
+                    refresh_clicked = true;
+                }
+                for filter in [
+                    ConnectionLogActionFilter::Waiting,
+                    ConnectionLogActionFilter::Blocked,
+                    ConnectionLogActionFilter::All,
+                ] {
+                    let selected = app.connection_log.action_filter == filter;
+                    if ui
+                        .selectable_label(selected, text(lang, filter.label_key()))
+                        .clicked()
+                        && !selected
+                    {
+                        app.connection_log.action_filter = filter;
+                    }
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.connection_log.search_text)
+                        .hint_text(text(lang, "ConnLog_SearchPlaceholder"))
+                        .desired_width(184.0),
+                );
+            });
+        });
+    });
+
+    ui.add_space(8.0);
+
+    // ----- Table card -------------------------------------------------------------------------
+    Frame::new()
+        .fill(p.panel)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let total_w = (ui.available_width() - 16.0).max(520.0);
+            let time_w = 96.0_f32;
+            let action_w = 108.0_f32;
+            let protocol_w = 82.0_f32;
+            let star = (total_w - time_w - action_w - protocol_w - 72.0).max(240.0) / 4.5;
+            let process_w = star * 1.2;
+            let remote_w = star * 2.1;
+            let rule_w = star * 1.2;
+            let row_w = time_w + process_w + action_w + protocol_w + remote_w + rule_w;
+
+            Frame::new()
+                .fill(p.grid_header)
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        header_label(ui, &p, time_w, text(lang, "ConnLog_ColumnTime"));
+                        header_label(ui, &p, process_w, text(lang, "Column_Process"));
+                        header_label(ui, &p, action_w, text(lang, "ConnLog_ColumnAction"));
+                        header_label(ui, &p, protocol_w, text(lang, "ConnLog_ColumnProtocol"));
+                        header_label(ui, &p, remote_w, text(lang, "ConnLog_ColumnRemote"));
+                        header_label(ui, &p, rule_w, text(lang, "ConnLog_ColumnRule"));
+                    });
+                });
+
+            let avail_h = (ui.available_height() - 4.0).max(120.0);
+            ScrollArea::vertical()
+                .id_salt("connection_log_scroll")
+                .auto_shrink([false, false])
+                .max_height(avail_h)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let entries = &app.connection_log.entries;
+                    let visible_count = entries
+                        .iter()
+                        .filter(|row| matches_filter(row, app.connection_log.action_filter, &app.connection_log.search_text, lang))
+                        .count();
+                    if visible_count == 0 {
+                        let message = app
+                            .connection_log
+                            .empty_message(lang, connected)
+                            .unwrap_or_else(|| text(lang, "History_Loading"));
+                        ui.add_space(48.0);
+                        ui.vertical_centered(|ui| {
+                            subtitle_wrapped(ui, &p, &message);
+                        });
+                        return;
+                    }
+                    for (index, row) in entries.iter().enumerate() {
+                        if !matches_filter(row, app.connection_log.action_filter, &app.connection_log.search_text, lang) {
+                            continue;
+                        }
+                        let selected = app.connection_log_selected.contains(&index);
+                        let alt = index % 2 == 1;
+                        let fill = if selected {
+                            p.selection
+                        } else if alt {
+                            p.grid_alt
+                        } else {
+                            p.grid_bg
+                        };
+                        let inner = Frame::new()
+                            .fill(fill)
+                            .inner_margin(Margin::symmetric(12, 4))
+                            .show(ui, |ui| {
+                                ui.set_width(row_w);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    cell(ui, time_w, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(row.timestamp_display()).size(12.0).color(p.muted),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                    cell(ui, process_w, |ui| {
+                                        let color = if selected { p.selection_text } else { p.text };
+                                        ui::ellipsis_label(ui, &row.process_name, color, 12.5);
+                                    });
+                                    cell(ui, action_w, |ui| {
+                                        let color = if row.is_blocked() {
+                                            p.danger
+                                        } else if row.is_waiting() {
+                                            p.warning
+                                        } else if selected {
+                                            p.selection_text
+                                        } else {
+                                            p.text
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(row.action_display(lang)).size(12.5).color(color),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                    cell(ui, protocol_w, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&row.protocol).size(12.0).color(p.muted),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                    cell(ui, remote_w, |ui| {
+                                        let color = if selected { p.selection_text } else { p.text };
+                                        ui::ellipsis_label(ui, &row.remote_display(), color, 12.0);
+                                    });
+                                    cell(ui, rule_w, |ui| {
+                                        let display = row.rule_display(lang);
+                                        let color = if selected { p.selection_text } else { p.muted };
+                                        ui::ellipsis_label(ui, &display, color, 12.0);
+                                    });
+                                });
+                            });
+                        let click_id = ui.id().with(("conn_log_row", index));
+                        if ui.interact(inner.response.rect, click_id, egui::Sense::click()).clicked() {
+                            toggle_index = Some(index);
+                        }
+                    }
+                });
+        });
+
+    // ----- Apply deferred actions -------------------------------------------------------------
+    if let Some(index) = toggle_index {
+        if !app.connection_log_selected.remove(&index) {
+            app.connection_log_selected.insert(index);
+        }
+    }
+    if refresh_clicked {
+        app.request_connection_log();
+    }
+    if copy_clicked {
+        let selected: Vec<usize> = app.connection_log_selected.iter().copied().collect();
+        app.copy_connection_log(ui.ctx(), &selected);
+    }
+    if clear_clicked {
+        app.clear_connection_log();
+    }
+}

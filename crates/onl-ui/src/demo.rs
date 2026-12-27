@@ -42,6 +42,7 @@ pub struct DemoService {
     pub paused: bool,
     pub stay_paused: bool,
     pub network: NetworkState,
+    pub history: HistoryRetention,
     started_at: DateTime<Utc>,
     tick: u64,
     processes: Vec<DemoProcess>,
@@ -215,6 +216,7 @@ impl DemoService {
             paused: false,
             stay_paused: false,
             network: NetworkState { metered_by_user: None, metered: false, network_names: vec!["Home WiFi".into()] },
+            history: HistoryRetention { hourly_days: 90, daily_days: 365 },
             started_at: now - Duration::hours(2),
             tick: 0,
             processes,
@@ -354,9 +356,54 @@ impl DemoService {
             packets_blocked: 1204,
             started_at: self.started_at,
             problem: None,
-            stats_retention_days: 90,
-            stats_hourly_retention_days: 90,
+            stats_retention_days: self.history.daily_days,
+            stats_hourly_retention_days: self.history.hourly_days,
+            limit_overruns: self.sample_overruns(),
             ..DiagnosticInfo::new()
+        }
+    }
+
+    /// Stable sample overruns (their times come from the demo's start, so the UI's dedupe
+    /// doesn't see a new one on every poll).
+    fn sample_overruns(&self) -> Vec<LimitOverrun> {
+        let rule_id = |name: Option<&str>| {
+            self.rules
+                .iter()
+                .find(|r| r.process_name.as_deref() == name)
+                .map(|r| r.id)
+        };
+        vec![
+            LimitOverrun {
+                time: self.started_at + Duration::seconds(45),
+                process_name: "OneDrive".into(),
+                rule_id: rule_id(Some("OneDrive")),
+                rule_name: Some("Backups".into()),
+                direction: RuleDirection::Upload,
+                limit_bytes_per_second: kb(512),
+                measured_bytes_per_second: kb(800),
+                adapter: Some("Wi-Fi".into()),
+            },
+            LimitOverrun {
+                time: self.started_at + Duration::seconds(20),
+                process_name: "msedge".into(),
+                rule_id: rule_id(Some("msedge")),
+                rule_name: Some("Browsers".into()),
+                direction: RuleDirection::Download,
+                limit_bytes_per_second: mb(12),
+                measured_bytes_per_second: mb(15),
+                adapter: Some("Ethernet".into()),
+            },
+        ]
+    }
+
+    fn history_status(&self, previous: Option<HistoryRetention>) -> HistoryRetentionStatus {
+        let now = Utc::now();
+        HistoryRetentionStatus {
+            hourly_days: self.history.hourly_days,
+            daily_days: self.history.daily_days,
+            next_cleanup_at: Some(now + Duration::hours(18)),
+            last_cleanup_at: Some(now - Duration::hours(6)),
+            previous,
         }
     }
 
@@ -653,7 +700,19 @@ impl DemoService {
                     .collect();
                 serde_json::to_string(&rules).unwrap_or_else(|_| "[]".into())
             }
-            "CONNECTION_LOG" => "[]".into(),
+            "CONNECTION_LOG" => {
+                let entries = crate::connection_log::demo_entries(Utc::now());
+                serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into())
+            }
+            "HISTORY" => serde_json::to_string(&self.history_status(None)).unwrap_or_else(|_| "{}".into()),
+            "SET_HISTORY" => match HistoryRetentionChange::parse(payload) {
+                Ok(change) => {
+                    let before = self.history;
+                    self.history = change.apply_to(before);
+                    serde_json::to_string(&self.history_status(Some(before))).unwrap_or_else(|_| "{}".into())
+                }
+                Err(e) => error_reply(&e),
+            },
             "STATS_HOURLY" => {
                 let entries = self.hourly_history(if payload.is_empty() { None } else { Some(payload) });
                 serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into())
@@ -990,5 +1049,36 @@ mod tests {
         let events: Vec<BandwidthAlertEvent> = serde_json::from_str(&demo.execute("ALERT_EVENTS")).unwrap();
         assert_eq!(events.len(), 1);
         assert!(demo.execute("DIAGNOSE").contains("unknown command"));
+
+        let log: Vec<crate::connection_log::ConnectionLogEntry> = serde_json::from_str(&demo.execute("CONNECTION_LOG")).unwrap();
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[0].process_name, "steam");
+        assert_eq!(log[2].process_name, "telemetry-agent");
+        let status: DiagnosticInfo = serde_json::from_str(&demo.execute("STATUS")).unwrap();
+        assert_eq!(status.limit_overruns.len(), 2);
+        assert!(status.limit_overruns.iter().any(|o| o.process_name == "OneDrive" && o.adapter.as_deref() == Some("Wi-Fi")));
+        assert_eq!(status.stats_hourly_retention_days, 90);
+        assert_eq!(status.stats_retention_days, 365);
+    }
+
+    #[test]
+    fn demo_history_retention_can_be_read_and_changed() {
+        let mut demo = DemoService::new();
+        let before: HistoryRetentionStatus = serde_json::from_str(&demo.execute("HISTORY")).unwrap();
+        assert_eq!(before.hourly_days, 90);
+        assert_eq!(before.daily_days, 365);
+        assert!(before.previous.is_none());
+        assert!(before.next_cleanup_at.is_some());
+
+        let saved: HistoryRetentionStatus = serde_json::from_str(&demo.execute(r#"SET_HISTORY {"hourlyDays":30,"dailyDays":0}"#)).unwrap();
+        assert_eq!(saved.hourly_days, 30);
+        assert_eq!(saved.daily_days, 0);
+        assert_eq!(saved.previous, Some(HistoryRetention { hourly_days: 90, daily_days: 365 }));
+        let status: DiagnosticInfo = serde_json::from_str(&demo.execute("STATUS")).unwrap();
+        assert_eq!(status.stats_hourly_retention_days, 30);
+        assert_eq!(status.stats_retention_days, 0);
+
+        assert!(demo.execute(r#"SET_HISTORY {"dailyDays":7}"#).contains("90 to 3650"));
+        assert!(demo.execute(r#"SET_HISTORY {"nope":1}"#).contains("no field"));
     }
 }

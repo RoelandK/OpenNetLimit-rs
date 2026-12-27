@@ -108,6 +108,9 @@ pub enum Job {
     SetDemo(bool),
     Poll(PollRequest),
     History(HistoryRequest),
+    ConnectionLog { id: u64 },
+    HistoryRetentionRead { id: u64 },
+    SaveHistoryRetention { id: u64, change: HistoryRetentionChange },
     RulesRefresh,
     SaveRule { rule: BandwidthRule, is_new: bool },
     ToggleRule { rule: BandwidthRule, enabled: bool, target: String },
@@ -139,6 +142,9 @@ pub enum Event {
     Backend(BackendInfo),
     Poll(PollData),
     History(HistoryData),
+    ConnectionLog { id: u64, entries: Option<Vec<crate::connection_log::ConnectionLogEntry>> },
+    HistoryRetentionRead { id: u64, reply: Option<String> },
+    HistoryRetentionSaved { id: u64, reply: Option<String> },
     Rules(RulesData),
     /// A one-line message for the rules/alerts card (already resolved in the language at the time).
     Message { msg: Msg, is_error: bool },
@@ -375,6 +381,9 @@ impl Worker {
             }
             Job::Poll(request) => self.handle_poll(request),
             Job::History(request) => self.handle_history(request),
+            Job::ConnectionLog { id } => self.handle_connection_log(id),
+            Job::HistoryRetentionRead { id } => self.handle_history_retention_read(id),
+            Job::SaveHistoryRetention { id, change } => self.handle_history_retention_save(id, change),
             Job::RulesRefresh => self.refresh_rules(None),
             Job::SaveRule { rule, is_new } => self.handle_save_rule(rule, is_new),
             Job::ToggleRule { rule, enabled, target } => self.handle_toggle_rule(rule, enabled, &target),
@@ -889,35 +898,68 @@ impl Worker {
 
     // ----- diagnostics and update check --------------------------------------------------
 
+    fn handle_connection_log(&mut self, id: u64) {
+        let entries = self
+            .command("CONNECTION_LOG")
+            .and_then(|reply| serde_json::from_str::<Vec<crate::connection_log::ConnectionLogEntry>>(&reply).ok());
+        self.emit(Event::ConnectionLog { id, entries });
+    }
+
+    fn handle_history_retention_read(&mut self, id: u64) {
+        let reply = self.command("HISTORY");
+        self.emit(Event::HistoryRetentionRead { id, reply });
+    }
+
+    fn handle_history_retention_save(&mut self, id: u64, change: HistoryRetentionChange) {
+        let json = serde_json::to_string(&change).unwrap_or_else(|_| "{}".into());
+        let reply = self.command(&format!("SET_HISTORY {json}"));
+        self.emit(Event::HistoryRetentionSaved { id, reply });
+    }
+
     fn handle_diagnose(&mut self) {
-        let commands = ["STATUS", "RULES", "QUOTAS", "ALERT_RULES", "ALERT_EVENTS", "PLUGINS", "GROUPS", "PC_LIMIT", "ASK"];
-        let mut parts: Vec<(String, serde_json::Value)> = Vec::new();
+        let commands = [
+            "STATUS",
+            "SNAPSHOT",
+            "RULES",
+            "PC_LIMIT",
+            "ASK",
+            "QUOTAS",
+            "ALERT_RULES",
+            "ALERT_EVENTS",
+            "CONNECTION_LOG",
+            "HISTORY",
+            "PLUGINS",
+            "GROUPS",
+        ];
+        let mut replies: Vec<(String, Option<String>)> = Vec::new();
         for command in commands {
             let reply = self.command(command);
-            let value = match reply {
-                Some(r) => serde_json::from_str::<serde_json::Value>(&r).unwrap_or(serde_json::Value::String(r)),
-                None => serde_json::Value::Null,
-            };
-            parts.push((command.to_string(), value));
+            replies.push((command.to_string(), reply));
         }
-        let bundle = serde_json::json!({
-            "tool": "OpenNetLimit UI diagnostics",
-            "version": env!("CARGO_PKG_VERSION"),
-            "generatedAt": chrono::Utc::now().to_rfc3339(),
-            "demoMode": self.backend == Backend::Demo,
-            "note": "Service state collected with read-only pipe commands. No process paths, addresses or API keys are included.",
-            "data": parts.into_iter().collect::<serde_json::Map<String, serde_json::Value>>(),
-        });
         let dir = settings::settings_dir().join("diagnostics");
-        let file_name = format!("opennetlimit-diagnostics-{}.json", chrono::Local::now().format("%Y%m%d-%H%M%S"));
-        let path = dir.join(file_name);
-        let result = std::fs::create_dir_all(&dir).and_then(|_| {
-            std::fs::write(&path, serde_json::to_string_pretty(&bundle).unwrap_or_default())
-        });
-        match result {
-            Ok(()) => {
-                let path_text = path.to_string_lossy().to_string();
-                let message = Msg::owned("Diagnose_Saved", &[path_text.clone()]);
+        let data_dir = crate::diagnostics::service_data_folder();
+        let extra = crate::diagnostics::system_details();
+        let mut options = crate::diagnostics::BundleOptions::new(chrono::Utc::now(), self.lang);
+        options.data_dir = Some(data_dir.as_path());
+        options.extra_environment = Some(extra.as_str());
+        match crate::diagnostics::write_bundle(&dir, &replies, &options) {
+            Ok(result) => {
+                let path_text = result.output_path.clone();
+                let mut saved = if result.warnings.is_empty() {
+                    crate::localization::format(self.lang, "Diagnose_Saved", &[&path_text])
+                } else {
+                    crate::localization::format(
+                        self.lang,
+                        "Diagnose_SavedWithWarnings",
+                        &[&path_text, &result.warnings.join(" ")],
+                    )
+                };
+                if !result.cautions.is_empty() {
+                    let cautions = result.cautions.join(" ");
+                    let text = crate::localization::format(self.lang, "Diagnose_Cautions", &[&cautions]);
+                    saved = format!("{saved} {text}");
+                }
+                let message = Msg::new_raw(saved);
                 self.emit(Event::Diagnostics { message, detail: Some(path_text), is_error: false });
             }
             Err(e) => {

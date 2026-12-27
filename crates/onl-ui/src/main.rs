@@ -9,13 +9,18 @@
 mod actions;
 mod app;
 mod app_info;
+mod connection_log;
 mod demo;
+mod diagnostics;
 mod engine_pause;
 mod format;
 mod history;
+mod history_retention;
 mod i18n;
 mod localization;
+mod overrun;
 mod pipe_client;
+mod redaction;
 mod process_pins;
 mod process_sort;
 mod process_view;
@@ -32,6 +37,7 @@ mod ui;
 mod win_ffi;
 mod window_fit;
 mod worker;
+mod zip;
 
 fn main() -> eframe::Result {
     // Crash log next to the settings, written whenever a panic happens.

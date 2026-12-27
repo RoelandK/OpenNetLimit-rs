@@ -1,6 +1,7 @@
 //! Shared egui styling: the Dark/Light palettes ported from `ThemeManager.cs`, card frames and
 //! small widget helpers used by every screen.
 
+pub mod connection_log_tab;
 pub mod dialogs;
 pub mod history_tab;
 pub mod realtime;

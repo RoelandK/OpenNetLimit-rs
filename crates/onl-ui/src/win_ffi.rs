@@ -185,6 +185,25 @@ mod imp {
         result as usize > 32
     }
 
+    /// Shows a file selected in its folder in Explorer, like `DiagnosticsFile.cs` does after
+    /// saving a diagnostics bundle.
+    pub fn show_in_folder(path: &str) -> bool {
+        let op = wide("open");
+        let file = wide("explorer.exe");
+        let params = wide(&format!("/select,\"{}\"", path));
+        let result = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                params.as_ptr(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        result as usize > 32
+    }
+
     /// Starts a new copy of this program elevated through the UAC prompt (`runas`). Returns true
     /// when Windows accepted the request, in which case this non-elevated copy should exit.
     pub fn relaunch_as_admin() -> bool {
@@ -233,6 +252,9 @@ mod imp {
     pub fn open_url(_url: &str) -> bool {
         false
     }
+    pub fn show_in_folder(_path: &str) -> bool {
+        false
+    }
     pub fn relaunch_as_admin() -> bool {
         false
     }
@@ -245,5 +267,6 @@ mod imp {
 }
 
 pub use imp::{
-    is_admin, open_url, relaunch_as_admin, service_installed, system_language_tag, system_text_scale_percent,
+    is_admin, open_url, relaunch_as_admin, service_installed, show_in_folder, system_language_tag,
+    system_text_scale_percent,
 };

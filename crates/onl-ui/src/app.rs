@@ -47,16 +47,18 @@ pub enum Tab {
     Rules,
     History,
     Settings,
+    ConnectionLog,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::Realtime, Tab::Rules, Tab::History, Tab::Settings];
+    pub const ALL: [Tab; 5] = [Tab::Realtime, Tab::Rules, Tab::History, Tab::Settings, Tab::ConnectionLog];
     pub fn label_key(self) -> &'static str {
         match self {
             Tab::Realtime => "Tab_Realtime",
             Tab::Rules => "Tab_Rules",
             Tab::History => "Tab_History",
             Tab::Settings => "Tab_Settings",
+            Tab::ConnectionLog => "Tab_ConnectionLog",
         }
     }
 }
@@ -303,6 +305,8 @@ pub struct OnlApp {
     pub recent_alert_count: i32,
     pub seen_alert_ids: HashSet<Uuid>,
     pub alerts_initialized: bool,
+    pub seen_overrun_keys: HashSet<String>,
+    pub overruns_initialized: bool,
     pub quota_used_up: Option<HashSet<Uuid>>,
     pub ask: AskStatus,
     pub ask_panel_open: bool,
@@ -349,10 +353,22 @@ pub struct OnlApp {
     pub history_loaded: bool,
     pub history_message: Option<(String, bool)>,
 
+    // Connection log tab
+    pub connection_log: crate::connection_log::ConnectionLogState,
+    pub connection_log_req_id: u64,
+    pub connection_log_pending: bool,
+    pub connection_log_selected: HashSet<usize>,
+
     // Settings
     pub diagnostics_message: Option<(String, bool)>,
     pub diagnostics_detail: Option<String>,
     pub diagnostics_working: bool,
+    /// How long history is kept, as the service answered `HISTORY`, and the Settings card's picks.
+    pub history_retention: Option<HistoryRetentionStatus>,
+    pub history_retention_draft: Option<HistoryRetention>,
+    pub history_retention_req_id: u64,
+    pub history_retention_pending: bool,
+    pub history_retention_message: Option<(String, bool)>,
     pub updates_policy_disabled: bool,
     pub updates_enabled: bool,
     pub update_available: Option<update_checker::UpdateInfo>,
@@ -408,6 +424,7 @@ const SCREENSHOT_STEPS: &[ScreenshotStep] = &[
     ScreenshotStep { tab: Tab::Rules, file: "rules.png" },
     ScreenshotStep { tab: Tab::History, file: "history.png" },
     ScreenshotStep { tab: Tab::Settings, file: "settings.png" },
+    ScreenshotStep { tab: Tab::ConnectionLog, file: "connection-log.png" },
 ];
 
 struct ScreenshotRun {
@@ -481,6 +498,8 @@ impl OnlApp {
             recent_alert_count: 0,
             seen_alert_ids: HashSet::new(),
             alerts_initialized: false,
+            seen_overrun_keys: HashSet::new(),
+            overruns_initialized: false,
             quota_used_up: None,
             ask: AskStatus::default(),
             ask_panel_open: false,
@@ -518,9 +537,18 @@ impl OnlApp {
             history_pending: false,
             history_loaded: false,
             history_message: None,
+            connection_log: crate::connection_log::ConnectionLogState::new(),
+            connection_log_req_id: 0,
+            connection_log_pending: false,
+            connection_log_selected: HashSet::new(),
             diagnostics_message: None,
             diagnostics_detail: None,
             diagnostics_working: false,
+            history_retention: None,
+            history_retention_draft: None,
+            history_retention_req_id: 0,
+            history_retention_pending: false,
+            history_retention_message: None,
             updates_policy_disabled: policy_disabled,
             updates_enabled,
             update_available,
@@ -719,7 +747,7 @@ impl OnlApp {
         ui::apply_theme_scaled(ctx, self.theme, self.text_scale);
     }
 
-    /// Refreshes the Display card's draft from the settings in force.
+    /// Refreshes the Display and history-retention cards' drafts from the settings in force.
     pub fn reset_settings_draft(&mut self) {
         self.settings_draft = SettingsDraft {
             theme: self.theme,
@@ -729,6 +757,92 @@ impl OnlApp {
             speed_window_open: self.speed_window_open,
         };
         self.settings_saved_message = None;
+        self.history_retention_draft = self.history_retention_current();
+        self.history_retention_message = None;
+    }
+
+    /// Whether lists that come from the service should show data (connected, or demo sample data).
+    pub fn list_connected(&self) -> bool {
+        self.backend.mode != Mode::Connecting
+    }
+
+    pub fn request_connection_log(&mut self) {
+        if self.connection_log_pending {
+            return;
+        }
+        self.connection_log_pending = true;
+        self.connection_log_req_id = self.connection_log_req_id.wrapping_add(1);
+        self.send(Job::ConnectionLog { id: self.connection_log_req_id });
+    }
+
+    /// Empties the connection log list only; the service keeps its own log.
+    pub fn clear_connection_log(&mut self) {
+        self.connection_log.clear();
+        self.connection_log_selected.clear();
+    }
+
+    /// Copies the selected rows (or every visible row when none are selected) as TSV text.
+    pub fn copy_connection_log(&mut self, ctx: &egui::Context, selected_indices: &[usize]) {
+        let selected_rows: Vec<crate::connection_log::ConnectionLogRow> = self
+            .connection_log
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| selected_indices.contains(index))
+            .map(|(_, row)| row.clone())
+            .collect();
+        let count = if selected_rows.is_empty() {
+            self.connection_log.visible(self.lang).len()
+        } else {
+            selected_rows.len()
+        };
+        let text = self.connection_log.build_copy_text(
+            if selected_rows.is_empty() { None } else { Some(&selected_rows) },
+            self.lang,
+        );
+        if text.is_empty() {
+            return;
+        }
+        ctx.copy_text(text);
+        self.connection_log.report_copied(self.lang, count);
+        let message = self.connection_log.status_message.clone().unwrap_or_default();
+        self.show_toast(message, false, false);
+    }
+
+    /// What the Settings card shows as the retention in force: `HISTORY` when read, else the
+    /// days reported by the service status.
+    pub fn history_retention_current(&self) -> Option<HistoryRetention> {
+        let (hourly, daily) = match &self.last_status {
+            Some(status) => (Some(status.stats_hourly_retention_days), Some(status.stats_retention_days)),
+            None => (None, None),
+        };
+        crate::history_retention::current_retention(self.history_retention.as_ref(), hourly, daily)
+    }
+
+    pub fn request_history_retention(&mut self) {
+        if self.history_retention_pending {
+            return;
+        }
+        self.history_retention_pending = true;
+        self.history_retention_req_id = self.history_retention_req_id.wrapping_add(1);
+        self.send(Job::HistoryRetentionRead { id: self.history_retention_req_id });
+    }
+
+    /// Sends the Settings card's retention picks to the service when they differ from what's set.
+    pub fn save_history_retention(&mut self) {
+        let Some(served) = self.history_retention.as_ref().map(|s| s.retention()) else {
+            return;
+        };
+        let Some(draft) = self.history_retention_draft else {
+            return;
+        };
+        let change = crate::history_retention::change_between(served, draft);
+        if change.is_empty() || self.history_retention_pending {
+            return;
+        }
+        self.history_retention_pending = true;
+        self.history_retention_req_id = self.history_retention_req_id.wrapping_add(1);
+        self.send(Job::SaveHistoryRetention { id: self.history_retention_req_id, change });
     }
 
     /// Applies the Display card's choices (Save): theme, language, speed units, text size and the
@@ -761,6 +875,7 @@ impl OnlApp {
         self.settings_saved_message = Some(Instant::now());
         let message = text(self.lang, "Notice_SettingsSaved");
         self.toast.show(Toast::info(message), Instant::now());
+        self.save_history_retention();
     }
 
     pub fn can_control_engine(&self) -> bool {
@@ -837,7 +952,11 @@ impl OnlApp {
         match tab {
             Tab::Rules => self.refresh_rules(),
             Tab::History => self.request_history(),
-            Tab::Settings => self.reset_settings_draft(),
+            Tab::Settings => {
+                self.reset_settings_draft();
+                self.request_history_retention();
+            }
+            Tab::ConnectionLog => self.request_connection_log(),
             _ => {}
         }
     }
@@ -966,6 +1085,10 @@ impl OnlApp {
                 if self.backend.mode == Mode::Connecting {
                     self.last_status = None;
                     self.rows.clear();
+                    self.connection_log.reset();
+                    self.connection_log_pending = false;
+                    self.connection_log_req_id = self.connection_log_req_id.wrapping_add(1);
+                    self.connection_log_selected.clear();
                 } else {
                     // Switching between the real service and the demo backend (or changing which
                     // kind of demo mode is active) makes every list stale: drop it and reload.
@@ -981,6 +1104,76 @@ impl OnlApp {
                 }
             }
             Event::Poll(data) => self.handle_poll(data),
+            Event::ConnectionLog { id, entries } => {
+                if id != self.connection_log_req_id {
+                    return;
+                }
+                self.connection_log_pending = false;
+                if let Some(entries) = entries {
+                    // Keep the user's selected rows selected across refreshes, even when new rows
+                    // appear at the top and shift the indexes.
+                    let selected_rows: Vec<crate::connection_log::ConnectionLogRow> = self
+                        .connection_log_selected
+                        .iter()
+                        .filter_map(|index| self.connection_log.entries.get(*index).cloned())
+                        .collect();
+                    self.connection_log.load_entries(entries);
+                    self.connection_log_selected = selected_rows
+                        .iter()
+                        .filter_map(|row| self.connection_log.entries.iter().position(|r| r == row))
+                        .collect();
+                }
+            }
+            Event::HistoryRetentionRead { id, reply } => {
+                if id != self.history_retention_req_id {
+                    return;
+                }
+                self.history_retention_pending = false;
+                match crate::history_retention::status_from_reply(self.lang, reply.as_deref()) {
+                    Ok(status) => {
+                        self.history_retention_draft = Some(status.retention());
+                        self.history_retention = Some(status);
+                    }
+                    Err(_) => {
+                        // A service from before there was a choice knows no HISTORY; the card
+                        // says "Not known" and stays read-only instead of showing an error.
+                        self.history_retention = None;
+                        self.history_retention_draft = self.history_retention_current();
+                    }
+                }
+            }
+            Event::HistoryRetentionSaved { id, reply } => {
+                if id != self.history_retention_req_id {
+                    return;
+                }
+                self.history_retention_pending = false;
+                let previous = self.history_retention.as_ref().map(|s| s.retention());
+                match crate::history_retention::saved_from_reply(self.lang, reply.as_deref()) {
+                    Ok(result) => {
+                        let before = result.status.previous.or(previous);
+                        let kept = result.status.retention();
+                        let next_cleanup = result.status.next_cleanup_at;
+                        self.history_retention = Some(result.status);
+                        self.history_retention_draft = Some(kept);
+                        let (message, is_error) = if let Some(not_saved) = result.not_saved {
+                            (not_saved, true)
+                        } else if let (Some(before), Some(next)) = (before, next_cleanup) {
+                            match crate::history_retention::removal_notice(self.lang, kept, before, next) {
+                                Some(warning) => (warning, false),
+                                None => (text(self.lang, "History_Saved"), false),
+                            }
+                        } else {
+                            (text(self.lang, "History_Saved"), false)
+                        };
+                        self.history_retention_message = Some((message.clone(), is_error));
+                        self.show_toast(message, is_error, false);
+                    }
+                    Err(error) => {
+                        self.history_retention_message = Some((error.clone(), true));
+                        self.show_toast(error, true, false);
+                    }
+                }
+            }
             Event::History(data) => {
                 if data.id != self.history_req_id {
                     return;
@@ -1059,6 +1252,11 @@ impl OnlApp {
             Event::Diagnostics { message, detail, is_error } => {
                 self.diagnostics_working = false;
                 self.diagnostics_message = Some((message.resolve(self.lang), is_error));
+                if !is_error {
+                    if let Some(path) = &detail {
+                        win_ffi::show_in_folder(path);
+                    }
+                }
                 self.diagnostics_detail = detail;
             }
             Event::UpdateChecked { result } => {
@@ -1120,14 +1318,30 @@ impl OnlApp {
         self.ask_panel_open = false;
         self.seen_alert_ids.clear();
         self.alerts_initialized = false;
+        self.seen_overrun_keys.clear();
+        self.overruns_initialized = false;
         self.quota_used_up = None;
         self.history_loaded = false;
+        self.connection_log.reset();
+        self.connection_log_pending = false;
+        self.connection_log_req_id = self.connection_log_req_id.wrapping_add(1);
+        self.connection_log_selected.clear();
+        self.history_retention = None;
+        self.history_retention_draft = None;
+        self.history_retention_pending = false;
+        self.history_retention_req_id = self.history_retention_req_id.wrapping_add(1);
+        self.history_retention_message = None;
         self.rules_loaded = false;
         self.alerts_loaded = false;
         self.rules_pending = false;
         self.refresh_rules();
         if self.tab == Tab::History {
             self.request_history();
+        } else if self.tab == Tab::ConnectionLog {
+            self.request_connection_log();
+        } else if self.tab == Tab::Settings {
+            self.history_retention_draft = self.history_retention_current();
+            self.request_history_retention();
         }
     }
 
@@ -1184,7 +1398,25 @@ impl OnlApp {
         if let Some(status) = &data.status {
             self.active_rule_count = status.active_rules;
             self.stay_paused = status.stay_paused;
+            let reported_overruns = status.limit_overruns.clone();
             self.last_status = Some(status.clone());
+            let fresh = crate::overrun::observe_overruns(
+                &reported_overruns,
+                &mut self.seen_overrun_keys,
+                &mut self.overruns_initialized,
+                data.from_demo,
+            );
+            for overrun in fresh {
+                let (title, body) = crate::overrun::notice_text(self.lang, &overrun, self.speed_unit);
+                self.set_notice(Notice {
+                    title: title.clone(),
+                    body: body.clone(),
+                    warning: true,
+                    shown_at: Instant::now(),
+                });
+                let toast = Toast::info(format!("{title}: {body}")).with_detail(body);
+                self.toast.show(toast, Instant::now());
+            }
         }
         if let Some(snapshot) = &data.snapshot {
             self.total_down = snapshot.total_download_bytes_per_second;
@@ -1360,6 +1592,9 @@ impl eframe::App for OnlApp {
         if now.duration_since(self.last_poll) >= Duration::from_millis(1000) {
             self.last_poll = now;
             self.send_poll();
+            if self.tab == Tab::ConnectionLog {
+                self.request_connection_log();
+            }
         }
         if self.updates_enabled && now.duration_since(self.last_update_check) >= Duration::from_secs(6 * 3600) {
             self.last_update_check = now;
@@ -1399,6 +1634,7 @@ impl eframe::App for OnlApp {
                     Tab::Rules => ui::rules_tab::show(self, ui),
                     Tab::History => ui::history_tab::show(self, ui),
                     Tab::Settings => ui::settings_tab::show(self, ui),
+                    Tab::ConnectionLog => ui::connection_log_tab::show(self, ui),
                 }
             });
         ui::dialogs::show(self, &ctx);
