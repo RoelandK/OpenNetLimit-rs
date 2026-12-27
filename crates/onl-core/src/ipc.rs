@@ -209,6 +209,9 @@ pub struct DiagnosticInfo {
     pub stats_hourly_retention_days: i32,
     /// Recent times a limit didn't hold: an app moved data well past it for 10 seconds or more.
     pub limit_overruns: Vec<crate::models::LimitOverrun>,
+    /// What the whole-PC limit is at while it follows the line. Null when it doesn't, and
+    /// nothing is pinged.
+    pub following_line: Option<crate::models::LineFollowing>,
 }
 
 impl Default for DiagnosticInfo {
@@ -245,6 +248,7 @@ impl Default for DiagnosticInfo {
             stats_retention_days: crate::models::HistoryRetention::DEFAULT.daily_days,
             stats_hourly_retention_days: crate::models::HistoryRetention::DEFAULT.hourly_days,
             limit_overruns: Vec::new(),
+            following_line: None,
         }
     }
 }

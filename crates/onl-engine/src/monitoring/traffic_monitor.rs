@@ -12,7 +12,7 @@ use crate::rules::RuleEngine;
 use chrono::{DateTime, Duration, Utc};
 use onl_core::models::{
     BandwidthRule, LimitOverrun, NetworkState, PortFilter, ProcessTrafficInfo, ProcessUsageDelta, RuleAction,
-    RuleDirection, TrafficPriority, TrafficSnapshot, TrafficUsageDelta,
+    RuleDirection, TrafficPriority, TrafficScope, TrafficSnapshot, TrafficUsageDelta,
 };
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -67,12 +67,32 @@ struct HeldEntry {
     held_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct TrafficCounter {
+    download_bytes: i64,
+    upload_bytes: i64,
+    /// The internet's part of the two above, and its speed in the last closed window.
+    internet_download_bytes: i64,
+    internet_upload_bytes: i64,
+    internet_download_rate: i64,
+    internet_upload_rate: i64,
+    /// The part that counts for the PC elsewhere, on a VPN's other side. It's not in the internet's.
+    repeated_download_bytes: i64,
+    repeated_upload_bytes: i64,
+    repeated_download_rate: i64,
+    repeated_upload_rate: i64,
+}
+
+/// The totals a process had at the previous `take_usage`: received, sent, local received,
+/// local sent, repeated received, repeated sent.
+type UsageMark = (i64, i64, i64, i64, i64, i64);
+
 struct MonitorInner {
     processes: HashMap<u32, Entry>,
-    counters: HashMap<u32, (i64, i64)>,
+    counters: HashMap<u32, TrafficCounter>,
     exited: Vec<ExitedEntry>,
     retired: HashMap<String, ProcessTrafficInfo>,
-    usage_marks: HashMap<u64, (i64, i64)>,
+    usage_marks: HashMap<u64, UsageMark>,
     held: HashMap<u32, HeldEntry>,
     next_serial: u64,
     disposed: bool,
@@ -80,6 +100,7 @@ struct MonitorInner {
     internet_sent: i64,
     usage_taken_tick_ms: i64,
     internet_at_usage: (i64, i64),
+    last_sample_tick_ms: i64,
 }
 
 pub struct TrafficMonitorOptions {
@@ -161,6 +182,7 @@ impl TrafficMonitor {
                 internet_sent: 0,
                 usage_taken_tick_ms: 0,
                 internet_at_usage: (0, 0),
+                last_sample_tick_ms: 0,
             }),
             rate_limiter: options.rate_limiter,
             rule_engine: options.rule_engine,
@@ -182,7 +204,9 @@ impl TrafficMonitor {
         });
         {
             let now_tick = (monitor.tick_ms)();
-            monitor.inner.lock().usage_taken_tick_ms = now_tick;
+            let mut inner = monitor.inner.lock();
+            inner.usage_taken_tick_ms = now_tick;
+            inner.last_sample_tick_ms = now_tick;
         }
         if sample_on_timer {
             monitor.clone().start_timer();
@@ -267,23 +291,31 @@ impl TrafficMonitor {
         process_path: Option<&str>,
         named_at: Option<DateTime<Utc>>,
         named_at_tick_ms: Option<i64>,
+        scope: TrafficScope,
+        repeated: bool,
     ) {
         let mut hold_install: Option<(u64, Moment)> = None;
         {
             let mut inner = self.inner.lock();
-            if byte_count > 0 {
-                if is_upload {
-                    inner.internet_sent = inner.internet_sent.saturating_add(byte_count as i64);
-                } else {
-                    inner.internet_received = inner.internet_received.saturating_add(byte_count as i64);
+            let raw = byte_count as i64;
+            let counter = inner.counters.entry(process_id).or_default();
+            if is_upload {
+                counter.upload_bytes = counter.upload_bytes.saturating_add(raw);
+                if repeated {
+                    counter.repeated_upload_bytes = counter.repeated_upload_bytes.saturating_add(raw);
+                } else if scope == TrafficScope::Internet {
+                    counter.internet_upload_bytes = counter.internet_upload_bytes.saturating_add(raw);
+                }
+            } else {
+                counter.download_bytes = counter.download_bytes.saturating_add(raw);
+                if repeated {
+                    counter.repeated_download_bytes = counter.repeated_download_bytes.saturating_add(raw);
+                } else if scope == TrafficScope::Internet {
+                    counter.internet_download_bytes = counter.internet_download_bytes.saturating_add(raw);
                 }
             }
-            let counter = inner.counters.entry(process_id).or_insert((0, 0));
-            if is_upload {
-                counter.1 += byte_count as i64;
-            } else {
-                counter.0 += byte_count as i64;
-            }
+            // The speed is all that shows what one program on the PC sends another.
+            let counted = if scope == TrafficScope::All { 0 } else { raw };
 
             if !inner.processes.contains_key(&process_id) {
                 let now = (self.utc_now)();
@@ -301,7 +333,14 @@ impl TrafficMonitor {
                 if let Some(at) = named_at {
                     seen.named_by(at, named_at_tick_ms);
                 }
-                enrich(self.service_hosts.as_deref(), self.token_check.as_ref(), &mut seen);
+                enrich(
+                    self.service_hosts.as_deref(),
+                    self.token_check.as_ref(),
+                    self.families.as_ref(),
+                    self.interval_seconds,
+                    tick,
+                    &mut seen,
+                );
                 inner.next_serial += 1;
                 let serial = inner.next_serial;
                 let since = held_since(&seen);
@@ -316,10 +355,11 @@ impl TrafficMonitor {
             if let Some(named) = named_at {
                 entry.info.named_by(named, named_at_tick_ms);
             }
+            let local = if scope == TrafficScope::Local { counted } else { 0 };
             if is_upload {
-                entry.info.add_bytes_sent(byte_count as i64);
+                entry.info.add_bytes_sent_with_scope(counted, local, repeated);
             } else {
-                entry.info.add_bytes_received(byte_count as i64);
+                entry.info.add_bytes_received_with_scope(counted, local, repeated);
             }
             if let Some(path) = process_path.filter(|p| !p.trim().is_empty()) {
                 entry.info.process_path = Some(path.to_string());
@@ -353,6 +393,26 @@ impl TrafficMonitor {
         }
     }
 
+    /// Counts bytes that crossed the internet line, headers and all, whichever program they
+    /// belong to, for the highest speed seen.
+    pub fn record_internet_bytes(&self, byte_count: i32, is_upload: bool) {
+        if byte_count <= 0 {
+            return;
+        }
+        let mut inner = self.inner.lock();
+        if is_upload {
+            inner.internet_sent = inner.internet_sent.saturating_add(byte_count as i64);
+        } else {
+            inner.internet_received = inner.internet_received.saturating_add(byte_count as i64);
+        }
+    }
+
+    /// All `record_internet_bytes` counted since the service started.
+    pub fn internet_bytes_moved(&self) -> (i64, i64) {
+        let inner = self.inner.lock();
+        (inner.internet_received, inner.internet_sent)
+    }
+
     pub fn get_process_info(&self, process_id: u32) -> Option<ProcessTrafficInfo> {
         self.inner.lock().processes.get(&process_id).map(|e| e.info.clone())
     }
@@ -374,15 +434,41 @@ impl TrafficMonitor {
                 return;
             }
             let now = (self.utc_now)();
+            let now_tick = (self.tick_ms)();
             if let Some(families) = &self.families {
-                families.refresh_at((self.tick_ms)());
+                families.refresh_at(now_tick);
             }
+            let seconds = self.interval_seconds;
+            inner.last_sample_tick_ms = now_tick;
             let mut watched: Vec<Limited> = Vec::new();
             let pids: Vec<u32> = inner.processes.keys().copied().collect();
             for pid in pids {
-                let (down_bytes, up_bytes) = inner.counters.remove(&pid).unwrap_or((0, 0));
-                let down = (down_bytes as f64 / self.interval_seconds).round() as i64;
-                let up = (up_bytes as f64 / self.interval_seconds).round() as i64;
+                let (down, up) = if let Some(counter) = inner.counters.get_mut(&pid) {
+                    let down_bytes = std::mem::take(&mut counter.download_bytes);
+                    let up_bytes = std::mem::take(&mut counter.upload_bytes);
+                    let internet_down = std::mem::take(&mut counter.internet_download_bytes);
+                    let internet_up = std::mem::take(&mut counter.internet_upload_bytes);
+                    let repeated_down = std::mem::take(&mut counter.repeated_download_bytes);
+                    let repeated_up = std::mem::take(&mut counter.repeated_upload_bytes);
+                    counter.internet_download_rate = (internet_down as f64 / seconds).round() as i64;
+                    counter.internet_upload_rate = (internet_up as f64 / seconds).round() as i64;
+                    counter.repeated_download_rate = (repeated_down as f64 / seconds).round() as i64;
+                    counter.repeated_upload_rate = (repeated_up as f64 / seconds).round() as i64;
+                    (
+                        (down_bytes as f64 / seconds).round() as i64,
+                        (up_bytes as f64 / seconds).round() as i64,
+                    )
+                } else {
+                    (0, 0)
+                };
+                if let Some(entry) = inner.processes.get_mut(&pid) {
+                    read_head(
+                        &mut entry.info,
+                        self.families.as_ref(),
+                        now_tick,
+                        self.interval_seconds,
+                    );
+                }
                 if self.has_exited(&mut inner, pid, now) {
                     retired.push((pid, retire(&mut inner, pid, now)));
                     continue;
@@ -391,18 +477,6 @@ impl TrafficMonitor {
                 entry.info.current_download_bytes_per_second = down;
                 entry.info.current_upload_bytes_per_second = up;
                 read_services(self.service_hosts.as_deref(), self.token_check.as_ref(), &mut entry.info);
-                if let Some(families) = &self.families {
-                    match families.head_of(pid) {
-                        Some(head) if head.process_id != pid => {
-                            entry.info.started_by = Some(head.name.clone());
-                            entry.info.head = Some(head);
-                        }
-                        _ => {
-                            entry.info.started_by = None;
-                            entry.info.head = None;
-                        }
-                    }
-                }
                 if let Some(limiter) = &self.rate_limiter {
                     let limited = limiter.try_get_limit(pid);
                     entry.info.download_limit_bytes_per_second =
@@ -693,20 +767,31 @@ impl TrafficMonitor {
         let inner = self.inner.lock();
         let mut total_down = 0i64;
         let mut total_up = 0i64;
+        let mut internet_down = 0i64;
+        let mut internet_up = 0i64;
         let mut processes = Vec::with_capacity(inner.processes.len());
-        for entry in inner.processes.values() {
+        for (pid, entry) in &inner.processes {
             let info = &entry.info;
-            let down = info.current_download_bytes_per_second;
-            let up = info.current_upload_bytes_per_second;
+            let mut down = info.current_download_bytes_per_second;
+            let mut up = info.current_upload_bytes_per_second;
+            processes.push(info.clone());
+            if let Some(counter) = inner.counters.get(pid) {
+                // Never past the whole: a packet can be counted, or a window closed, between two reads.
+                down -= down.min(counter.repeated_download_rate);
+                up -= up.min(counter.repeated_upload_rate);
+                internet_down += down.min(counter.internet_download_rate);
+                internet_up += up.min(counter.internet_upload_rate);
+            }
             total_down += down;
             total_up += up;
-            processes.push(info.clone());
         }
         TrafficSnapshot {
             timestamp: (self.utc_now)(),
             processes,
             total_download_bytes_per_second: total_down,
             total_upload_bytes_per_second: total_up,
+            internet_download_bytes_per_second: internet_down,
+            internet_upload_bytes_per_second: internet_up,
         }
     }
 
@@ -717,25 +802,68 @@ impl TrafficMonitor {
         let mut total_up = 0i64;
         let mut processes = Vec::new();
         let mut seen = HashSet::new();
-        let counted: Vec<(u64, u32, String, i64, i64)> = inner
+        let counted: Vec<(u64, u32, String, i64, i64, i64, i64, i64, i64)> = inner
             .processes
             .values()
-            .map(|e| (e.serial, e.info.process_id, e.info.process_name.clone(), e.info.total_bytes_received, e.info.total_bytes_sent))
-            .chain(inner.exited.iter().map(|e| (e.serial, e.info.process_id, e.info.process_name.clone(), e.info.total_bytes_received, e.info.total_bytes_sent)))
+            .map(|e| {
+                (
+                    e.serial,
+                    e.info.process_id,
+                    e.info.process_name.clone(),
+                    e.info.total_bytes_received,
+                    e.info.total_bytes_sent,
+                    e.info.local_bytes_received,
+                    e.info.local_bytes_sent,
+                    e.info.repeated_bytes_received,
+                    e.info.repeated_bytes_sent,
+                )
+            })
+            .chain(inner.exited.iter().map(|e| {
+                (
+                    e.serial,
+                    e.info.process_id,
+                    e.info.process_name.clone(),
+                    e.info.total_bytes_received,
+                    e.info.total_bytes_sent,
+                    e.info.local_bytes_received,
+                    e.info.local_bytes_sent,
+                    e.info.repeated_bytes_received,
+                    e.info.repeated_bytes_sent,
+                )
+            }))
             .collect();
-        for (serial, process_id, process_name, received, sent) in counted {
+        for (serial, process_id, process_name, received, sent, local_received, local_sent, repeated_received, repeated_sent) in counted {
             seen.insert(serial);
-            let mark = inner.usage_marks.get(&serial).copied().unwrap_or((0, 0));
+            let mark = inner.usage_marks.get(&serial).copied().unwrap_or((0, 0, 0, 0, 0, 0));
             let down = if received >= mark.0 { received - mark.0 } else { received };
             let up = if sent >= mark.1 { sent - mark.1 } else { sent };
-            inner.usage_marks.insert(serial, (received, sent));
-            total_down += down;
-            total_up += up;
+            // Read after the totals, so a packet counted in between waits for the next take.
+            let local_down = down.min((local_received - mark.2).max(0));
+            let local_up = up.min((local_sent - mark.3).max(0));
+            let repeated_down = (down - local_down).min((repeated_received - mark.4).max(0));
+            let repeated_up = (up - local_up).min((repeated_sent - mark.5).max(0));
+            inner.usage_marks.insert(
+                serial,
+                (
+                    received,
+                    sent,
+                    mark.2.saturating_add(local_down),
+                    mark.3.saturating_add(local_up),
+                    mark.4.saturating_add(repeated_down),
+                    mark.5.saturating_add(repeated_up),
+                ),
+            );
+            total_down += down - repeated_down;
+            total_up += up - repeated_up;
             processes.push(ProcessUsageDelta {
                 process_id,
                 process_name,
                 bytes_received: down,
                 bytes_sent: up,
+                local_bytes_received: local_down,
+                local_bytes_sent: local_up,
+                repeated_bytes_received: repeated_down,
+                repeated_bytes_sent: repeated_up,
             });
         }
         inner.usage_marks.retain(|serial, _| seen.contains(serial));
@@ -849,8 +977,12 @@ fn retire(inner: &mut MonitorInner, process_id: u32, now: DateTime<Utc>) -> Opti
     entry.info.current_upload_bytes_per_second = 0;
     entry.info.download_limit_bytes_per_second = None;
     entry.info.upload_limit_bytes_per_second = None;
+    entry.info.has_own_limit = false;
+    entry.info.download_over_limit_bytes_per_second = None;
+    entry.info.upload_over_limit_bytes_per_second = None;
     entry.info.is_blocked = false;
     entry.info.traffic_priority = TrafficPriority::Normal;
+    entry.info.skips_pc_limit = false;
     inner.exited.push(ExitedEntry {
         info: entry.info,
         serial: entry.serial,
@@ -885,19 +1017,66 @@ fn fold_exited(inner: &mut MonitorInner, now: DateTime<Utc>, utc_now: DateTime<U
             first_seen_at: info.first_seen_at,
             ..Default::default()
         });
-        total.add_bytes_received(info.total_bytes_received);
-        total.add_bytes_sent(info.total_bytes_sent);
+        total.add_bytes_received_with_scope(info.total_bytes_received, info.local_bytes_received, false);
+        total.add_bytes_sent_with_scope(info.total_bytes_sent, info.local_bytes_sent, false);
+        total.repeated_local_bytes = total.repeated_local_bytes.saturating_add(info.repeated_local_bytes);
+        total.bytes_before_head = total.bytes_before_head.saturating_add(info.bytes_before_head);
+        total.local_bytes_before_head = total.local_bytes_before_head.saturating_add(info.local_bytes_before_head);
         total.last_activity_at = info.last_activity_at;
     }
     inner.exited = keep;
     let _ = utc_now;
 }
 
-fn enrich(service_hosts: Option<&dyn ServiceHostsSource>, token_check: Option<&TokenCheckCacheFn>, info: &mut ProcessTrafficInfo) {
+fn enrich(
+    service_hosts: Option<&dyn ServiceHostsSource>,
+    token_check: Option<&TokenCheckCacheFn>,
+    families: Option<&Arc<ProcessFamilies>>,
+    interval_seconds: f64,
+    tick_ms: i64,
+    info: &mut ProcessTrafficInfo,
+) {
     read_services(service_hosts, token_check, info);
+    read_head(info, families, tick_ms, interval_seconds);
     if let Some(appx) = process_image::appx_package_name(info.process_id) {
         info.appx_package = Some(appx);
     }
+}
+
+/// Whose rule the process follows, and what it had moved before it did, which isn't that rule's
+/// to count. A process gone from the last look keeps what it had.
+fn read_head(
+    info: &mut ProcessTrafficInfo,
+    families: Option<&Arc<ProcessFamilies>>,
+    tick_ms: i64,
+    interval_seconds: f64,
+) {
+    let Some(families) = families else { return };
+    let head = families
+        .head_of(info.process_id)
+        .filter(|head| head.process_id != info.process_id);
+    if head == info.head {
+        return;
+    }
+    // All of a new process's counts: its first packets can come before the look that finds who started it.
+    let is_new = info
+        .first_seen_at_tick_ms
+        .is_some_and(|seen| tick_ms - seen < 2 * (interval_seconds * 1000.0) as i64);
+    let counts_all = head.is_none() || (info.head.is_none() && is_new);
+    if counts_all {
+        info.bytes_before_head = 0;
+        info.local_bytes_before_head = 0;
+    } else {
+        info.bytes_before_head = info
+            .total_bytes_received
+            .saturating_add(info.total_bytes_sent);
+        info.local_bytes_before_head = info
+            .local_bytes_received
+            .saturating_add(info.local_bytes_sent)
+            .saturating_add(info.repeated_local_bytes);
+    }
+    info.started_by = head.as_ref().map(|head| head.name.clone());
+    info.head = head;
 }
 
 /// The services in the process and whether that keeps it out of rules, from the last read of the
@@ -952,9 +1131,9 @@ mod tests {
     #[test]
     fn records_bytes_and_samples_rates() {
         let monitor = monitor(1000);
-        monitor.record_bytes(10, "steam", 500, false, Some(r"C:\steam.exe"), None, None);
-        monitor.record_bytes(10, "steam", 200, true, None, None, None);
-        monitor.record_bytes(10, "steam", 500, false, None, None, None);
+        monitor.record_bytes(10, "steam", 500, false, Some(r"C:\steam.exe"), None, None, TrafficScope::Internet, false);
+        monitor.record_bytes(10, "steam", 200, true, None, None, None, TrafficScope::Internet, false);
+        monitor.record_bytes(10, "steam", 500, false, None, None, None, TrafficScope::Internet, false);
         let info = monitor.get_process_info(10).unwrap();
         assert_eq!(info.total_bytes_received, 1000);
         assert_eq!(info.total_bytes_sent, 200);
@@ -971,7 +1150,7 @@ mod tests {
         // Reading the snapshot again doesn't zero counters or change speeds.
         assert_eq!(monitor.take_snapshot().total_download_bytes_per_second, 1000);
         // Next window with less traffic.
-        monitor.record_bytes(10, "steam", 300, false, None, None, None);
+        monitor.record_bytes(10, "steam", 300, false, None, None, None, TrafficScope::Internet, false);
         monitor.sample_rates();
         let steam = monitor.get_process_info(10).unwrap();
         assert_eq!(steam.current_download_bytes_per_second, 300);
@@ -981,8 +1160,8 @@ mod tests {
     #[test]
     fn usage_deltas_are_only_new_bytes() {
         let monitor = monitor(1000);
-        monitor.record_bytes(1, "a", 100, false, None, None, None);
-        monitor.record_bytes(2, "b", 50, true, None, None, None);
+        monitor.record_bytes(1, "a", 100, false, None, None, None, TrafficScope::Internet, false);
+        monitor.record_bytes(2, "b", 50, true, None, None, None, TrafficScope::Internet, false);
         let first = monitor.take_usage();
         assert_eq!(first.total_bytes_received, 100);
         assert_eq!(first.total_bytes_sent, 50);
@@ -990,7 +1169,7 @@ mod tests {
         let second = monitor.take_usage();
         assert_eq!(second.total_bytes_received, 0);
         assert_eq!(second.processes.len(), 2);
-        monitor.record_bytes(1, "a", 25, false, None, None, None);
+        monitor.record_bytes(1, "a", 25, false, None, None, None, TrafficScope::Internet, false);
         let third = monitor.take_usage();
         assert_eq!(third.total_bytes_received, 25);
         let a = third.processes.iter().find(|p| p.process_id == 1).unwrap();
@@ -1019,8 +1198,8 @@ mod tests {
             token_check: Some(Arc::new(|_| TokenCheck::SystemOrService)),
             ..Default::default()
         });
-        monitor.record_bytes(100, "svchost", 10, false, Some(r"C:\Windows\System32\svchost.exe"), None, None);
-        monitor.record_bytes(101, "svchost", 10, false, Some(r"C:\Windows\System32\svchost.exe"), None, None);
+        monitor.record_bytes(100, "svchost", 10, false, Some(r"C:\Windows\System32\svchost.exe"), None, None, TrafficScope::Internet, false);
+        monitor.record_bytes(101, "svchost", 10, false, Some(r"C:\Windows\System32\svchost.exe"), None, None, TrafficScope::Internet, false);
         let bits = monitor.get_process_info(100).unwrap();
         assert!(!bits.is_protected);
         assert_eq!(bits.service_name.as_deref(), Some("BITS"));
@@ -1034,7 +1213,7 @@ mod tests {
             service_hosts: None,
             ..Default::default()
         });
-        monitor2.record_bytes(102, "svchost", 10, false, Some(r"C:\Windows\System32\svchost.exe"), None, None);
+        monitor2.record_bytes(102, "svchost", 10, false, Some(r"C:\Windows\System32\svchost.exe"), None, None, TrafficScope::Internet, false);
         assert!(!monitor2.get_process_info(102).unwrap().is_protected);
     }
 
@@ -1066,7 +1245,7 @@ mod tests {
             rate_limiter: Some(limiter),
             ..Default::default()
         });
-        monitor.record_bytes(5, "steam", 100, false, None, None, None);
+        monitor.record_bytes(5, "steam", 100, false, None, None, None, TrafficScope::Internet, false);
         monitor.sample_rates();
         let info = monitor.get_process_info(5).unwrap();
         assert_eq!(info.download_limit_bytes_per_second, Some(1000));
@@ -1097,7 +1276,7 @@ mod tests {
             hold_process: Some(hold_fn),
             ..Default::default()
         });
-        monitor.record_bytes(77, "oldapp", 500, false, None, None, None);
+        monitor.record_bytes(77, "oldapp", 500, false, None, None, None, TrafficScope::Internet, false);
         monitor.sample_rates();
         // Unheld: still listed; a new sample a minute later retries the hold and finds it gone.
         assert!(monitor.get_process_info(77).is_some());
@@ -1145,7 +1324,7 @@ mod tests {
             ..Default::default()
         });
         for _ in 0..11 {
-            monitor.record_bytes(50, "steam", 2_000_000, false, Some(r"C:\steam.exe"), None, None);
+            monitor.record_bytes(50, "steam", 2_000_000, false, Some(r"C:\steam.exe"), None, None, TrafficScope::Internet, false);
             monitor.sample_rates();
         }
         let info = monitor.get_process_info(50).unwrap();
@@ -1190,7 +1369,7 @@ mod tests {
             flows: Some(flows.clone()),
             ..Default::default()
         });
-        monitor.record_bytes(77, "oldapp", 500, false, None, None, None);
+        monitor.record_bytes(77, "oldapp", 500, false, None, None, None, TrafficScope::Internet, false);
         assert!(monitor.get_process_info(77).is_some());
         monitor.sample_rates();
         assert!(monitor.get_process_info(77).is_none());
@@ -1208,7 +1387,7 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s = seen.clone();
         monitor.on_snapshot(Arc::new(move |snap| s.lock().push(snap.total_download_bytes_per_second)));
-        monitor.record_bytes(3, "app", 60, false, None, None, None);
+        monitor.record_bytes(3, "app", 60, false, None, None, None, TrafficScope::Internet, false);
         let deadline = std::time::Instant::now() + StdDuration::from_secs(3);
         while std::time::Instant::now() < deadline && seen.lock().is_empty() {
             std::thread::sleep(StdDuration::from_millis(20));
@@ -1217,4 +1396,84 @@ mod tests {
         assert!(!seen.lock().is_empty());
         assert_eq!(monitor.get_process_info(3).unwrap().current_download_bytes_per_second, 1000);
     }
+
+    #[test]
+    fn splits_local_internet_and_repeated_bytes_in_totals_snapshot_and_usage() {
+        let monitor = monitor(1000);
+        monitor.record_bytes(1, "app", 1000, true, None, None, None, TrafficScope::Local, false);
+        monitor.record_bytes(1, "app", 30, true, None, None, None, TrafficScope::Internet, false);
+        // Traffic that never leaves the PC shows in the speed and in no total.
+        monitor.record_bytes(1, "app", 5, true, None, None, None, TrafficScope::All, false);
+        // Bytes repeated inside a VPN count for the app and its repeated total, not the PC's.
+        monitor.record_bytes(1, "app", 400, false, None, None, None, TrafficScope::Internet, true);
+        monitor.record_bytes(1, "app", 200, false, None, None, None, TrafficScope::Local, true);
+        monitor.record_bytes(1, "app", 1000, false, None, None, None, TrafficScope::Internet, false);
+        monitor.sample_rates();
+
+        let info = monitor.get_process_info(1).unwrap();
+        assert_eq!(info.total_bytes_received, 1600);
+        assert_eq!(info.total_bytes_sent, 1030);
+        assert_eq!(info.local_bytes_received, 0);
+        assert_eq!(info.local_bytes_sent, 1000);
+        assert_eq!(info.repeated_bytes_received, 600);
+        assert_eq!(info.repeated_bytes_sent, 0);
+        assert_eq!(info.repeated_local_bytes, 200);
+
+        let snapshot = monitor.take_snapshot();
+        let app = &snapshot.processes[0];
+        assert_eq!((app.current_download_bytes_per_second, app.current_upload_bytes_per_second), (1600, 1035));
+        assert_eq!(snapshot.total_download_bytes_per_second, 1000);
+        assert_eq!(snapshot.total_upload_bytes_per_second, 1035);
+        assert_eq!(snapshot.internet_download_bytes_per_second, 1000);
+        assert_eq!(snapshot.internet_upload_bytes_per_second, 30);
+
+        let usage = monitor.take_usage();
+        assert_eq!((usage.total_bytes_received, usage.total_bytes_sent), (1000, 1030));
+        let app = &usage.processes[0];
+        assert_eq!((app.bytes_received, app.bytes_sent), (1600, 1030));
+        assert_eq!((app.local_bytes_received, app.local_bytes_sent), (0, 1000));
+        assert_eq!((app.repeated_bytes_received, app.repeated_bytes_sent), (600, 0));
+        let idle = monitor.take_usage();
+        assert_eq!((idle.total_bytes_received, idle.total_bytes_sent), (0, 0));
+        assert_eq!(idle.processes[0].local_bytes_sent, 0);
+    }
+
+    #[test]
+    fn line_speed_counts_only_internet_non_repeated_wire_bytes() {
+        let tick = Arc::new(AtomicI64::new(0));
+        let tick_value = tick.clone();
+        let limiter = ProcessRateLimiter::new();
+        let monitor = TrafficMonitor::new(TrafficMonitorOptions {
+            snapshot_interval: StdDuration::from_secs(1),
+            rate_limiter: Some(limiter.clone()),
+            tick_ms: Some(Box::new(move || tick_value.load(Ordering::SeqCst))),
+            ..Default::default()
+        });
+        monitor.record_bytes(1, "app", 10_000, false, None, None, None, TrafficScope::Local, false);
+        monitor.record_bytes(1, "app", 10_000, false, None, None, None, TrafficScope::Internet, true);
+        monitor.record_bytes(1, "app", 10_000, false, None, None, None, TrafficScope::Internet, false);
+        // Only the interceptor's internet wire bytes reach the line counter.
+        monitor.record_internet_bytes(5_000, false);
+        assert_eq!(monitor.internet_bytes_moved(), (5_000, 0));
+
+        tick.fetch_add(10_000, Ordering::SeqCst);
+        let usage = monitor.take_usage();
+        assert_eq!(usage.line_download_bytes_per_second, 500);
+        assert_eq!(usage.line_upload_bytes_per_second, 0);
+
+        // A direction the whole-PC limit holds says nothing about the line's speed.
+        limiter.set_pc_limit(Some(onl_core::models::WholePcLimit {
+            download_bytes_per_second: 1_000,
+            upload_bytes_per_second: 0,
+            include_lan: false,
+            follow_line: false,
+        }));
+        monitor.record_internet_bytes(5_000, false);
+        monitor.record_internet_bytes(1_000, true);
+        tick.fetch_add(10_000, Ordering::SeqCst);
+        let usage = monitor.take_usage();
+        assert_eq!(usage.line_download_bytes_per_second, 0);
+        assert_eq!(usage.line_upload_bytes_per_second, 100);
+    }
+
 }

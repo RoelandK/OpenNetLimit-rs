@@ -37,7 +37,7 @@ use onl_engine::monitoring::{
     process_token, AutoPauseDecision, AutoPauseWatcher, ConnectionLogEntry, EtwDnsWatcher,
     NetworkWatcher, ServiceHosts, ServiceHostsSource, TrafficMonitor, TrafficUsageSource,
 };
-use onl_engine::rate_limiting::ProcessRateLimiter;
+use onl_engine::rate_limiting::{LineFollower, ProcessRateLimiter};
 use onl_engine::rules::{
     periods_started_since, AskGate, AskRules, BandwidthAlertTracker, QuotaState, QuotaTracker,
     RuleEngine, RuleReconciler,
@@ -78,6 +78,7 @@ pub struct EngineHost {
     network: Arc<NetworkWatcher>,
     interceptor: WinDivertInterceptor,
     etw_dns: EtwDnsWatcher,
+    line_follower: LineFollower,
     // Service components
     control_plane: Arc<ControlPlaneState>,
     state_store: Arc<StateFileStore>,
@@ -200,6 +201,10 @@ impl EngineHost {
             Some(country_lookup),
         );
         let etw_dns = EtwDnsWatcher::new(interceptor.shared_dns_cache());
+        let line_follower = LineFollower::new(rate_limiter.clone(), traffic_monitor.clone(), {
+            let interceptor = interceptor.clone();
+            move || interceptor.is_running()
+        });
         let api_keys = Arc::new(ApiKeySettings::new(rest_options.clone()));
         let control_plane = Arc::new(ControlPlaneState::new());
         control_plane.set_api_keys(api_keys.clone());
@@ -224,6 +229,7 @@ impl EngineHost {
             network,
             interceptor,
             etw_dns,
+            line_follower,
             control_plane,
             state_store,
             stats: Mutex::new(None),
@@ -490,7 +496,10 @@ impl EngineHost {
         let pc_limit = profiles
             .pc_limit_of(&profile)
             .unwrap_or_else(|| *self.pc_limit.read());
-        self.rate_limiter.set_pc_limit(Some(pc_limit));
+        // Against the limit as set: while it follows the line, the one in force is lower.
+        if pc_limit != self.line_follower.set().unwrap_or(WholePcLimit::OFF) {
+            self.line_follower.follow(pc_limit);
+        }
         if profile.eq_ignore_ascii_case(&self.rule_engine.active_profile()) {
             return false;
         }
@@ -873,6 +882,7 @@ impl EngineHost {
     /// Stops maintenance and the interceptor, saves state, flushes history and closes the front ends.
     pub fn shutdown(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.line_follower.stop();
         let handle = self.maintenance.lock().take();
         if let Some(handle) = handle {
             if handle.thread().id() != std::thread::current().id() {
@@ -1125,7 +1135,7 @@ impl EngineHost {
                 *self.pc_limit.write() = limit;
                 let active = self.rule_engine.active_profile();
                 if self.profiles.read().pc_limit_of(&active).is_none() {
-                    self.rate_limiter.set_pc_limit(Some(limit));
+                    self.line_follower.follow(limit);
                 }
             },
         );
@@ -1353,6 +1363,7 @@ impl ServiceBackend for EngineHost {
             stats_retention_days: self.history_retention.read().daily_days,
             stats_hourly_retention_days: self.history_retention.read().hourly_days,
             limit_overruns: self.traffic_monitor.get_limit_overruns(),
+            following_line: self.line_follower.status(),
             ..DiagnosticInfo::default()
         };
         self.virus_total_options.describe(&mut info);
@@ -1562,7 +1573,7 @@ impl ServiceBackend for EngineHost {
     fn change_pc_limit(&self, change: WholePcLimitChange) -> Result<WholePcLimit, BackendError> {
         if change.is_empty() {
             return Err(BackendError::invalid(
-                "invalid whole-PC limit change: give downloadBytesPerSecond, uploadBytesPerSecond or includeLan",
+                "invalid whole-PC limit change: give downloadBytesPerSecond, uploadBytesPerSecond, includeLan or followLine",
             ));
         }
         self.set_pc_limit_inner(|current| change.apply_to(current))
@@ -2067,7 +2078,8 @@ mod tests {
             download_bytes_per_second: 1_000_000,
             upload_bytes_per_second: 0,
             include_lan: false,
-        };
+                follow_line: false,
+};
         assert_eq!(host.set_pc_limit(limit).unwrap(), limit);
         assert_eq!(host.pc_limit(), limit);
         assert_eq!(host.rate_limiter.pc_limit(), Some(limit));
@@ -2082,7 +2094,8 @@ mod tests {
                 download_bytes_per_second: None,
                 upload_bytes_per_second: Some(250),
                 include_lan: Some(true),
-            })
+                        follow_line: None,
+})
             .unwrap();
         assert_eq!(changed.download_bytes_per_second, 1_000_000);
         assert_eq!(changed.upload_bytes_per_second, 250);
@@ -2092,7 +2105,8 @@ mod tests {
             download_bytes_per_second: -1,
             upload_bytes_per_second: 0,
             include_lan: false,
-        };
+                follow_line: false,
+};
         assert!(host.set_pc_limit(negative).unwrap_err().message.contains("negative"));
         assert_eq!(host.pc_limit(), changed);
 
@@ -2184,7 +2198,8 @@ mod tests {
             download_bytes_per_second: 4096,
             upload_bytes_per_second: 1024,
             include_lan: true,
-        };
+                follow_line: false,
+};
         host.set_pc_limit(limit).unwrap();
         host.shutdown();
 
@@ -2225,7 +2240,11 @@ mod tests {
             process_name: "steam".into(),
             bytes_received: 4096,
             bytes_sent: 1024,
-        });
+                local_bytes_received: 0,
+local_bytes_sent: 0,
+repeated_bytes_received: 0,
+repeated_bytes_sent: 0,
+});
         db.record_usage(&usage).unwrap();
         *host.stats.lock() = Some(db.clone());
         let hourly = host.stats_hourly(Some("steam"), 1).unwrap();
@@ -2440,9 +2459,9 @@ mod tests {
         assert_eq!(gaming_summary.rule_count, 1);
         assert!(host.create_profile("gaming").unwrap_err().message.contains("already exists"));
 
-        let base = WholePcLimit { download_bytes_per_second: 5_000_000, upload_bytes_per_second: 0, include_lan: false };
+        let base = WholePcLimit { download_bytes_per_second: 5_000_000, upload_bytes_per_second: 0, include_lan: false, follow_line: false };
         host.set_pc_limit(base).unwrap();
-        let profile_limit = WholePcLimit { download_bytes_per_second: 1_048_576, upload_bytes_per_second: 0, include_lan: true };
+        let profile_limit = WholePcLimit { download_bytes_per_second: 1_048_576, upload_bytes_per_second: 0, include_lan: true, follow_line: false };
         host.set_profile_pc_limit("Gaming", Some(profile_limit)).unwrap();
         assert_eq!(host.rate_limiter.pc_limit(), Some(base));
 
@@ -2455,7 +2474,7 @@ mod tests {
         assert_eq!(host.diagnostics().active_rules, 1);
 
         // Changing the usual limit behind the active profile's own keeps the profile's own in force.
-        host.set_pc_limit(WholePcLimit { download_bytes_per_second: 3_000_000, upload_bytes_per_second: 0, include_lan: false }).unwrap();
+        host.set_pc_limit(WholePcLimit { download_bytes_per_second: 3_000_000, upload_bytes_per_second: 0, include_lan: false, follow_line: false }).unwrap();
         assert_eq!(host.rate_limiter.pc_limit(), Some(profile_limit));
         host.switch_profile("Default").unwrap();
         assert_eq!(host.rate_limiter.pc_limit().unwrap().download_bytes_per_second, 3_000_000);
@@ -2600,6 +2619,54 @@ mod tests {
         *host.stats.lock() = None;
         assert_eq!(host.pc_limit_suggestion().unwrap_err().message, "stats unavailable");
         host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn follow_line_is_carried_by_global_and_profile_limits_and_reported() {
+        let dir = temp_dir("follow_line_host");
+        let host = EngineHost::with_admin(dir.clone(), true);
+        host.load_state();
+        let limit = WholePcLimit {
+            download_bytes_per_second: 1_000_000,
+            upload_bytes_per_second: 0,
+            include_lan: false,
+            follow_line: true,
+        };
+        assert_eq!(host.set_pc_limit(limit).unwrap(), limit);
+        assert_eq!(host.rate_limiter.pc_limit(), Some(limit));
+        let saved = std::fs::read_to_string(dir.join("pc-limit.json")).unwrap();
+        assert!(saved.contains("\"followLine\": true"), "{saved}");
+        let status = host.diagnostics().following_line.expect("following the line");
+        assert_eq!(status.ping_server, "1.1.1.1");
+        assert_eq!(status.download_bytes_per_second, 1_000_000);
+        assert_eq!(status.upload_bytes_per_second, 0);
+
+        host.create_profile("Gaming").unwrap();
+        let profile_limit = WholePcLimit {
+            download_bytes_per_second: 512_000,
+            upload_bytes_per_second: 64_000,
+            include_lan: true,
+            follow_line: true,
+        };
+        host.set_profile_pc_limit("Gaming", Some(profile_limit)).unwrap();
+        host.switch_profile("Gaming").unwrap();
+        assert_eq!(host.rate_limiter.pc_limit(), Some(profile_limit));
+        let status = host.diagnostics().following_line.expect("profile follows the line");
+        assert_eq!(status.download_bytes_per_second, 512_000);
+        assert_eq!(status.upload_bytes_per_second, 64_000);
+
+        host.switch_profile("Default").unwrap();
+        assert_eq!(host.rate_limiter.pc_limit(), Some(limit));
+        assert!(host.diagnostics().following_line.is_some());
+        host.shutdown();
+
+        let host2 = EngineHost::with_admin(dir.clone(), true);
+        host2.load_state();
+        assert_eq!(host2.pc_limit(), limit);
+        assert_eq!(host2.rate_limiter.pc_limit(), Some(limit));
+        assert!(host2.diagnostics().following_line.is_some());
+        host2.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

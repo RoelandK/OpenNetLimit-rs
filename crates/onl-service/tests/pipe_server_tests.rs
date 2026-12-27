@@ -372,7 +372,7 @@ fn admin_command_round_trips() {
         assert!(error_of(&reply).contains(why), "{payload}: {reply}");
     }
     for (payload, why) in [
-        ("{}", "give downloadBytesPerSecond, uploadBytesPerSecond or includeLan"),
+        ("{}", "give downloadBytesPerSecond, uploadBytesPerSecond, includeLan or followLine"),
         (r#"{"includeLan":null}"#, "be null. Leave it out"),
         (r#"{"upload":1}"#, "upload"),
         (r#"{"includeLan":true,"IncludeLan":false}"#, "more than once"),

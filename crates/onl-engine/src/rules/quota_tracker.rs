@@ -798,8 +798,16 @@ fn usage_of(rule: &BandwidthRule, processes: &[ProcessTrafficInfo], scope: Traff
         .iter()
         .filter(|p| rule.covers(&p.process_name, p.process_path.as_deref(), p.services.as_deref(), p.head.as_ref()))
         .fold(0i64, |total, p| {
-            let all = p.total_bytes_received.saturating_add(p.total_bytes_sent);
-            let local = p.local_bytes_received.saturating_add(p.local_bytes_sent).min(all);
+            let all = p
+                .total_bytes_received
+                .saturating_add(p.total_bytes_sent)
+                .saturating_sub(p.bytes_before_head);
+            let local = p
+                .local_bytes_received
+                .saturating_add(p.local_bytes_sent)
+                .saturating_add(p.repeated_local_bytes)
+                .saturating_sub(p.local_bytes_before_head)
+                .clamp(0, all);
             let amount = match scope {
                 TrafficScope::Local => local,
                 TrafficScope::Internet => all - local,
@@ -1357,4 +1365,45 @@ mod tests {
         tracker.update();
         assert_eq!(tracker.get_quota_state(rule.id).unwrap().used_bytes, 5400);
     }
+
+    #[test]
+    fn quota_scope_counts_repeated_local_bytes_and_leaves_out_bytes_before_head() {
+        let engine = Arc::new(RuleEngine::new());
+        let mut local_rule = quota_rule("steam", 1000);
+        local_rule.traffic_scope = TrafficScope::Local;
+        let local_rule = engine.add_rule(local_rule).unwrap();
+        let mut internet_rule = quota_rule("steam", 1000);
+        internet_rule.traffic_scope = TrafficScope::Internet;
+        let internet_rule = engine.add_rule(internet_rule).unwrap();
+        let mut all_rule = quota_rule("steam", 1000);
+        all_rule.traffic_scope = TrafficScope::All;
+        let all_rule = engine.add_rule(all_rule).unwrap();
+        let traffic = FakeTraffic::new();
+        let now = Arc::new(AtomicI64::new(0));
+        let clock = Arc::new(Mutex::new(local(2025, 1, 6, 10)));
+        let (tracker, _c) = make_tracker(engine.clone(), traffic.clone(), now, clock);
+        let mut p = process("steam", 800, 200);
+        p.local_bytes_received = 100;
+        p.local_bytes_sent = 50;
+        p.repeated_local_bytes = 300;
+        traffic.set(vec![p]);
+        tracker.update();
+        assert_eq!(tracker.get_quota_state(local_rule.id).unwrap().used_bytes, 450);
+        assert_eq!(tracker.get_quota_state(internet_rule.id).unwrap().used_bytes, 550);
+        assert_eq!(tracker.get_quota_state(all_rule.id).unwrap().used_bytes, 1000);
+
+        // Bytes a process moved before it followed its family head aren't the head's to count.
+        let mut p = process("steam", 800, 200);
+        p.local_bytes_received = 100;
+        p.local_bytes_sent = 50;
+        p.repeated_local_bytes = 300;
+        p.bytes_before_head = 100;
+        p.local_bytes_before_head = 20;
+        traffic.set(vec![p]);
+        tracker.update();
+        assert_eq!(tracker.get_quota_state(local_rule.id).unwrap().used_bytes, 430);
+        assert_eq!(tracker.get_quota_state(internet_rule.id).unwrap().used_bytes, 470);
+        assert_eq!(tracker.get_quota_state(all_rule.id).unwrap().used_bytes, 900);
+    }
+
 }

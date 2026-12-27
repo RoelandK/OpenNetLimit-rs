@@ -37,7 +37,11 @@ fn usage(apps: &[(&str, i64, i64)]) -> TrafficUsageDelta {
             process_name: name.to_string(),
             bytes_received: *recv,
             bytes_sent: *sent,
-        });
+                local_bytes_received: 0,
+local_bytes_sent: 0,
+repeated_bytes_received: 0,
+repeated_bytes_sent: 0,
+});
     }
     delta.total_bytes_received = apps.iter().map(|a| a.1).sum();
     delta.total_bytes_sent = apps.iter().map(|a| a.2).sum();
@@ -193,7 +197,8 @@ fn pc_limit_round_trip_and_atomic_updates() {
                 download_bytes_per_second: 1048576,
                 upload_bytes_per_second: 262144,
                 include_lan: true,
-            },
+                        follow_line: false,
+},
             |limit| applied = Some(limit),
         )
         .unwrap();
@@ -425,14 +430,22 @@ fn traffic_stats_db_clock_purge_and_reopen() {
         period: "p".into(),
         bytes_received: 1,
         bytes_sent: 2,
-    };
+        internet_bytes_received: None,
+internet_bytes_sent: None,
+local_bytes_received: None,
+local_bytes_sent: None,
+};
     let round = serde_json::from_str::<TrafficStatEntry>(&serde_json::to_string(&entry).unwrap()).unwrap();
     assert_eq!(round, entry);
     let total = ProcessTotalEntry {
         process_name: "a".into(),
         total_bytes_received: 1,
         total_bytes_sent: 2,
-    };
+        internet_bytes_received: None,
+internet_bytes_sent: None,
+local_bytes_received: None,
+local_bytes_sent: None,
+};
     let round = serde_json::from_str::<ProcessTotalEntry>(&serde_json::to_string(&total).unwrap()).unwrap();
     assert_eq!(round, total);
 }

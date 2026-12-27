@@ -450,7 +450,12 @@ impl WinDivertInterceptor {
                     connection.process_path.as_deref(),
                     Some(connection.identified_at),
                     named_at_ms,
+                    traffic.scope,
+                    traffic.repeated,
                 );
+                if traffic.is_internet {
+                    monitor.record_internet_bytes(traffic.wire_bytes, is_outbound);
+                }
             }));
         }
         Self { inner }
@@ -1112,6 +1117,7 @@ impl Inner {
                 PacketTraffic {
                     bytes: payload_length,
                     connection: None,
+                    ..Default::default()
                 },
             );
         };
@@ -1231,6 +1237,8 @@ impl Inner {
                             connection.process_path.as_deref(),
                             Some(connection.identified_at),
                             named_at_ms,
+                            TrafficScope::Internet,
+                            false,
                         );
                         if verdict == Verdict::HoldAndAsk {
                             self.connection_log.log(ConnectionLogEntry {
@@ -1266,6 +1274,8 @@ impl Inner {
                 connection.process_path.as_deref(),
                 Some(connection.identified_at),
                 named_at_ms,
+                TrafficScope::Internet,
+                false,
             );
             self.connection_log.log(ConnectionLogEntry {
                 timestamp: Utc::now(),
@@ -1322,10 +1332,16 @@ impl Inner {
             line,
             header_bytes,
         );
-        let traffic = PacketTraffic {
-            bytes: payload_length,
-            connection: Some(connection.clone()),
-        };
+        let traffic = PacketTraffic::for_packet(
+            connection.clone(),
+            payload_length,
+            header_bytes,
+            remote_addr,
+            loopback,
+            past_a_link,
+            side,
+            carries_windows_vpn,
+        );
         let sent_now = apply(
             fate,
             line,
@@ -1334,10 +1350,10 @@ impl Inner {
             delay,
             &self.scheduler,
             payload_length > 0 || closes_flow,
-            traffic,
+            traffic.clone(),
         );
         if sent_now {
-            self.count_packet(&connection, payload_length, is_outbound, named_at_ms);
+            self.count_packet(&connection, &traffic, is_outbound, named_at_ms);
             return true;
         }
         // One the limit drops isn't traffic either: the app sends or gets it again, and that one
@@ -1350,6 +1366,8 @@ impl Inner {
             connection.process_path.as_deref(),
             Some(connection.identified_at),
             named_at_ms,
+            TrafficScope::Internet,
+            false,
         );
         false
     }
@@ -1357,25 +1375,30 @@ impl Inner {
     fn count_packet(
         &self,
         connection: &ConnectionInfo,
-        byte_count: i32,
+        traffic: &PacketTraffic,
         is_outbound: bool,
         named_at_ms: Option<i64>,
     ) {
         let flow_key = connection.flow_key;
         if is_outbound {
-            self.flows.add_connection_bytes(flow_key, byte_count as i64, 0);
+            self.flows.add_connection_bytes(flow_key, traffic.bytes as i64, 0);
         } else {
-            self.flows.add_connection_bytes(flow_key, 0, byte_count as i64);
+            self.flows.add_connection_bytes(flow_key, 0, traffic.bytes as i64);
         }
         self.traffic_monitor.record_bytes(
             connection.process_id,
             &connection.process_name,
-            byte_count,
+            traffic.bytes,
             is_outbound,
             connection.process_path.as_deref(),
             Some(connection.identified_at),
             named_at_ms,
+            traffic.scope,
+            traffic.repeated,
         );
+        if traffic.is_internet {
+            self.traffic_monitor.record_internet_bytes(traffic.wire_bytes, is_outbound);
+        }
     }
 
     fn carries_a_windows_vpn(&self, process_id: u32, remote: IpAddr) -> bool {
@@ -1435,6 +1458,7 @@ impl Inner {
             PacketTraffic {
                 bytes: parsed.payload_length,
                 connection: None,
+                ..Default::default()
             },
         )
     }
@@ -1485,6 +1509,7 @@ impl Inner {
             PacketTraffic {
                 bytes: payload_length,
                 connection: None,
+                ..Default::default()
             },
         )
     }
@@ -2402,6 +2427,7 @@ mod tests {
     use super::*;
     use crate::monitoring::traffic_monitor::TrafficMonitorOptions;
     use crate::monitoring::ServiceHostsSource;
+    use crate::monitoring::TrafficUsageSource;
     use crate::rate_limiting::TokenBucket;
     use crate::rules::RuleEngine;
     use super::super::tunnel_adapters::Adapter;
@@ -2472,6 +2498,7 @@ mod tests {
             download_bytes_per_second: 10_000,
             upload_bytes_per_second: 10_000,
             include_lan,
+            ..onl_core::models::WholePcLimit::OFF
         }));
         let max_delay = Duration::from_millis(MAX_DELAY_MS);
         assert!(limiter.try_reserve_whole_pc(UNOWNED_TRAFFIC_ID, 3_028, false, max_delay).is_some());
@@ -3463,6 +3490,7 @@ mod tests {
             download_bytes_per_second: 10_000,
             upload_bytes_per_second: 0,
             include_lan: false,
+            ..onl_core::models::WholePcLimit::OFF
         }));
         let max_delay = Duration::from_millis(MAX_DELAY_MS);
         assert!(limiter.try_reserve_whole_pc(UNOWNED_TRAFFIC_ID, 3_028, false, max_delay).is_some());
@@ -3524,6 +3552,7 @@ mod tests {
             download_bytes_per_second: 0,
             upload_bytes_per_second: 10_000,
             include_lan: false,
+            follow_line: false,
         }));
         let max_delay = Duration::from_millis(MAX_DELAY_MS);
         assert!(limiter.try_reserve_whole_pc(UNOWNED_TRAFFIC_ID, 3_028, true, max_delay).is_some());
@@ -3820,4 +3849,146 @@ mod tests {
             Some(HostPrograms::program_of("launcher", Some(r"C:\Games\launcher.exe")))
         );
     }
+
+    #[test]
+    fn packet_traffic_classifies_scope_internet_and_repeated() {
+        let flows = FlowTracker::new();
+        let key = flow_key_tcp(pc(), 50123, server(), 443);
+        flows.register_flow(key, 42, "app", None, None, None);
+        let conn = flows.lookup_connection(key).unwrap();
+
+        let internet = PacketTraffic::for_packet(
+            conn.clone(), 1000, 54, server(), false, false, Side::Ordinary, false,
+        );
+        assert_eq!(internet.scope, TrafficScope::Internet);
+        assert!(internet.is_internet);
+        assert!(!internet.repeated);
+        assert_eq!(internet.wire_bytes, 1054);
+
+        let local = PacketTraffic::for_packet(
+            conn.clone(), 1000, 54, ip("192.168.1.50"), false, false, Side::Ordinary, false,
+        );
+        assert_eq!(local.scope, TrafficScope::Local);
+        assert!(!local.is_internet);
+        assert!(!local.repeated);
+
+        let same_pc = PacketTraffic::for_packet(
+            conn.clone(), 1000, 54, server(), true, false, Side::Ordinary, false,
+        );
+        assert_eq!(same_pc.scope, TrafficScope::All);
+        assert!(!same_pc.is_internet);
+
+        // Past a dial-up/VPN link a private address is out on the internet.
+        let past_link = PacketTraffic::for_packet(
+            conn.clone(), 1000, 54, ip("10.20.0.5"), false, true, Side::PastALink, false,
+        );
+        assert_eq!(past_link.scope, TrafficScope::Internet);
+        assert!(past_link.is_internet);
+
+        // The tunnel's own side repeats what its carrier side already counts.
+        let tunnel = PacketTraffic::for_packet(
+            conn.clone(), 1000, 54, server(), false, false, Side::CountedOnItsCarrier, false,
+        );
+        assert!(tunnel.repeated);
+        assert!(!tunnel.is_internet);
+        let windows_vpn = PacketTraffic::for_packet(
+            conn, 1000, 54, server(), false, false, Side::Ordinary, true,
+        );
+        assert!(windows_vpn.repeated);
+        assert!(!windows_vpn.is_internet);
+    }
+
+    #[test]
+    fn loopback_packet_shows_in_speed_and_in_no_total() {
+        let flows = Arc::new(FlowTracker::new());
+        let key = flow_key_tcp(pc(), 50123, pc(), 8080);
+        flows.register_flow(key, 42, "game", None, None, None);
+        let monitor = new_monitor();
+        let interceptor = new_interceptor_with(
+            flows,
+            ProcessRateLimiter::new(),
+            monitor.clone(),
+            Arc::new(FakeServiceHosts::new()),
+            empty_adapters(),
+        );
+        let mut addr = network_addr(true);
+        addr.set_loopback(true);
+        assert!(interceptor.process_network_packet(&ipv4_tcp(pc(), 50123, pc(), 8080, 1400), &addr));
+        monitor.sample_rates();
+
+        let usage = monitor.take_usage();
+        assert_eq!(usage.total_bytes_sent, 0);
+        assert_eq!(monitor.get_usage_totals()[0].total_bytes_sent, 0);
+        assert_eq!(monitor.get_all_processes()[0].current_upload_bytes_per_second, 1400);
+        assert_eq!(monitor.internet_bytes_moved(), (0, 0));
+    }
+
+    #[test]
+    fn tunnel_packets_are_counted_as_repeated_and_not_on_the_internet_line() {
+        let flows = Arc::new(FlowTracker::new());
+        let key = flow_key_tcp(ip("10.8.0.2"), 50123, server(), 443);
+        flows.register_flow(key, 42, "chrome", None, None, None);
+        let adapters = Arc::new(TunnelAdapters::with_sources(
+            Arc::new(|| {
+                Ok(vec![
+                    Adapter::new(5, 6, "Ethernet"),
+                    Adapter::new(70, 53, "WireGuard Tunnel"),
+                ])
+            }),
+            Arc::new(|| Ok(Vec::new())),
+            Arc::new(|| Ok(Vec::new())),
+            Arc::new(|| Ok(None)),
+            Arc::new(|| 0),
+            Arc::new(|work| work()),
+        ));
+        adapters.side_of(70);
+        let monitor = new_monitor();
+        let interceptor = new_interceptor_with(
+            flows,
+            ProcessRateLimiter::new(),
+            monitor.clone(),
+            Arc::new(FakeServiceHosts::new()),
+            adapters,
+        );
+        let mut addr = network_addr(false);
+        addr.set_network_if_index(70);
+        assert!(interceptor.process_network_packet(&ipv4_tcp(server(), 443, ip("10.8.0.2"), 50123, 1000), &addr));
+
+        let app = monitor.get_process_info(42).unwrap();
+        assert_eq!(app.total_bytes_received, 1000);
+        assert_eq!(app.local_bytes_received, 0);
+        assert_eq!(app.repeated_bytes_received, 1000);
+        monitor.sample_rates();
+        let snapshot = monitor.take_snapshot();
+        assert_eq!(snapshot.total_download_bytes_per_second, 0);
+        assert_eq!(snapshot.internet_download_bytes_per_second, 0);
+        assert_eq!(monitor.take_usage().total_bytes_received, 0);
+        assert_eq!(monitor.internet_bytes_moved(), (0, 0));
+    }
+
+    #[test]
+    fn local_network_packet_is_split_out_of_internet_bytes_and_line_speed() {
+        let flows = Arc::new(FlowTracker::new());
+        let nas = ip("192.168.1.50");
+        let key = flow_key_tcp(pc(), 50124, nas, 445);
+        flows.register_flow(key, 42, "robocopy", None, None, None);
+        let monitor = new_monitor();
+        let interceptor = new_interceptor_with(
+            flows,
+            ProcessRateLimiter::new(),
+            monitor.clone(),
+            Arc::new(FakeServiceHosts::new()),
+            empty_adapters(),
+        );
+        assert!(interceptor.process_network_packet(&ipv4_tcp(pc(), 50124, nas, 445, 1000), &network_addr(true)));
+        let app = monitor.get_process_info(42).unwrap();
+        assert_eq!(app.total_bytes_sent, 1000);
+        assert_eq!(app.local_bytes_sent, 1000);
+        monitor.sample_rates();
+        let snapshot = monitor.take_snapshot();
+        assert_eq!(snapshot.total_upload_bytes_per_second, 1000);
+        assert_eq!(snapshot.internet_upload_bytes_per_second, 0);
+        assert_eq!(monitor.internet_bytes_moved(), (0, 0));
+    }
+
 }

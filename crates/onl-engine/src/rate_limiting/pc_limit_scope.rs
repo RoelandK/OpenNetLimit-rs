@@ -1,10 +1,16 @@
-use onl_core::models::WholePcLimit;
+use onl_core::models::{TrafficScope, WholePcLimit};
 use std::net::IpAddr;
 
 /// Which packets the whole-PC limit covers.
 pub struct PcLimitScope;
 
 impl PcLimitScope {
+    /// The side of the network a packet is on: the internet or the local network, or
+    /// [`TrafficScope::All`] for one that never leaves the PC and is on neither.
+    pub fn scope_of(remote: IpAddr, loopback: bool, past_a_link: bool) -> TrafficScope {
+        crate::rules::scope_of(remote, loopback, past_a_link)
+    }
+
     /// Whether a packet with this remote end counts toward the limit in its direction. Traffic
     /// within the PC never does, and the local network only when the limit includes it.
     /// `loopback` is WinDivert saying the packet never leaves the PC, which also covers traffic
@@ -103,6 +109,7 @@ mod tests {
             download_bytes_per_second: dl,
             upload_bytes_per_second: ul,
             include_lan: lan,
+            ..WholePcLimit::OFF
         }
     }
 

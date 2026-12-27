@@ -455,6 +455,7 @@ impl ProfilePcLimitDialogState {
             download_bytes_per_second: down,
             upload_bytes_per_second: up,
             include_lan: self.include_lan,
+            follow_line: false,
         };
         if limit.problem().is_some() {
             return Err("SetLimit_InvalidMessage");
@@ -639,7 +640,7 @@ mod tests {
             r#"SET_PROFILE_TRIGGERS {"name":"Gaming","networks":["Home"],"programs":["steam"]}"#
         );
         assert_eq!(
-            set_pc_limit_command("Gaming", Some(WholePcLimit { download_bytes_per_second: 1024, upload_bytes_per_second: 0, include_lan: false })),
+            set_pc_limit_command("Gaming", Some(WholePcLimit { download_bytes_per_second: 1024, upload_bytes_per_second: 0, include_lan: false, follow_line: false })),
             r#"SET_PROFILE_PC_LIMIT {"limit":{"downloadBytesPerSecond":1024,"includeLan":false,"uploadBytesPerSecond":0},"name":"Gaming"}"#
         );
         assert_eq!(set_pc_limit_command("Gaming", None), r#"SET_PROFILE_PC_LIMIT {"limit":null,"name":"Gaming"}"#);
@@ -647,26 +648,26 @@ mod tests {
 
     #[test]
     fn profile_pc_limit_dialog_reads_speeds_and_clears_from_own_limit() {
-        let shared = WholePcLimit { download_bytes_per_second: 2 * 1024 * 1024, upload_bytes_per_second: 0, include_lan: false };
+        let shared = WholePcLimit { download_bytes_per_second: 2 * 1024 * 1024, upload_bytes_per_second: 0, include_lan: false, follow_line: false };
         let mut state = ProfilePcLimitDialogState::new("Gaming", None, shared, RateDisplayUnit::BytesPerSecond);
         assert_eq!(state.download, "2048");
         assert_eq!(state.upload, "0");
         assert!(state.own_limit.is_none());
         assert_eq!(
             state.build_limit().unwrap(),
-            WholePcLimit { download_bytes_per_second: 2 * 1024 * 1024, upload_bytes_per_second: 0, include_lan: false }
+            WholePcLimit { download_bytes_per_second: 2 * 1024 * 1024, upload_bytes_per_second: 0, include_lan: false, follow_line: false }
         );
         state.download = "10 MB/s".into();
         state.upload = "512".into();
         state.include_lan = true;
         assert_eq!(
             state.build_limit().unwrap(),
-            WholePcLimit { download_bytes_per_second: 10 * 1024 * 1024, upload_bytes_per_second: 512 * 1024, include_lan: true }
+            WholePcLimit { download_bytes_per_second: 10 * 1024 * 1024, upload_bytes_per_second: 512 * 1024, include_lan: true, follow_line: false }
         );
         state.download = "nonsense".into();
         assert_eq!(state.build_limit(), Err("SetLimit_InvalidMessage"));
 
-        let own = WholePcLimit { download_bytes_per_second: 1024, upload_bytes_per_second: 2048, include_lan: true };
+        let own = WholePcLimit { download_bytes_per_second: 1024, upload_bytes_per_second: 2048, include_lan: true, follow_line: false };
         let state = ProfilePcLimitDialogState::new("Gaming", Some(own), shared, RateDisplayUnit::BytesPerSecond);
         assert_eq!(state.own_limit, Some(own));
         assert_eq!(state.build_limit().unwrap(), own);

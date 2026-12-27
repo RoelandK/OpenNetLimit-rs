@@ -192,6 +192,7 @@ fn draw_set_limit(app: &mut OnlApp, ctx: &egui::Context) {
                         download_bytes_per_second: (state.track_edits && state.download_edited).then_some(down),
                         upload_bytes_per_second: (state.track_edits && state.upload_edited).then_some(up),
                         include_lan: (state.track_edits && state.include_lan != state.shown_include_lan).then_some(state.include_lan),
+                        follow_line: None,
                     };
                     if !change.is_empty() {
                         app.send(Job::ChangePcLimit(change));

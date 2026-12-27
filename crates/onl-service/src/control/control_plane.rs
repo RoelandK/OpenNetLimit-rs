@@ -281,6 +281,7 @@ mod tests {
             download_bytes_per_second: 10,
             upload_bytes_per_second: 20,
             include_lan: true,
+            follow_line: false,
         }));
         assert_eq!(state.get_pc_limit().download_bytes_per_second, 10);
     }

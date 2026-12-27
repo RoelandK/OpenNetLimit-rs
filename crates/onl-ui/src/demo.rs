@@ -221,6 +221,7 @@ impl DemoService {
                 download_bytes_per_second: mb(20),
                 upload_bytes_per_second: mb(3),
                 include_lan: false,
+                follow_line: false,
             },
             ask_enabled: false,
             pending,
@@ -677,6 +678,8 @@ impl DemoService {
             timestamp: Utc::now(),
             total_download_bytes_per_second: processes.iter().map(|p| p.current_download_bytes_per_second).sum(),
             total_upload_bytes_per_second: processes.iter().map(|p| p.current_upload_bytes_per_second).sum(),
+            internet_download_bytes_per_second: 0,
+            internet_upload_bytes_per_second: 0,
             processes,
         }
     }

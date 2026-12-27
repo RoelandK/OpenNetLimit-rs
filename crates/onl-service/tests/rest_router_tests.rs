@@ -564,7 +564,8 @@ fn pc_limit_put_get_patch_delete_round_trip() {
             download_bytes_per_second: 1_048_576,
             upload_bytes_per_second: 262_144,
             include_lan: false,
-        }
+                follow_line: false,
+}
     );
     assert_eq!(put.body, get.body);
     assert!(!get.body.contains("isOff"));
@@ -594,7 +595,8 @@ fn pc_limit_put_get_patch_delete_round_trip() {
             download_bytes_per_second: 0,
             upload_bytes_per_second: 0,
             include_lan: true,
-        }
+                follow_line: false,
+}
     );
 }
 
@@ -605,7 +607,8 @@ fn pc_limit_bad_bodies_are_400_and_do_not_apply() {
         download_bytes_per_second: 4096,
         upload_bytes_per_second: 0,
         include_lan: false,
-    });
+        follow_line: false,
+});
     for (body, why) in [
         (r#"{"uploadBytesPerSecond":-5}"#, "negative"),
         (r#"{"uploadBytesPerSecond""#, "invalid JSON"),
@@ -620,7 +623,7 @@ fn pc_limit_bad_bodies_are_400_and_do_not_apply() {
         assert!(response.body.contains(why), "{body}: {}", response.body);
     }
     for (body, why) in [
-        ("{}", "give downloadBytesPerSecond, uploadBytesPerSecond or includeLan"),
+        ("{}", "give downloadBytesPerSecond, uploadBytesPerSecond, includeLan or followLine"),
         (r#"{"downloadBytesPerSecond":null}"#, "be null. Leave it out"),
         (r#"{"downloadBytesPerSecond":-5}"#, "negative"),
         (r#"{"DownloadBytes":1048576}"#, "DownloadBytes"),
@@ -652,19 +655,31 @@ fn stats_endpoints_normalize_process_names_and_format_csv() {
             process_name: "steam".into(),
             bytes_received: 4096,
             bytes_sent: 100,
-        },
+                local_bytes_received: 0,
+local_bytes_sent: 0,
+repeated_bytes_received: 0,
+repeated_bytes_sent: 0,
+},
         onl_core::models::ProcessUsageDelta {
             process_id: 2,
             process_name: "=HYPERLINK(\"http://x\")".into(),
             bytes_received: 10,
             bytes_sent: 5,
-        },
+                local_bytes_received: 0,
+local_bytes_sent: 0,
+repeated_bytes_received: 0,
+repeated_bytes_sent: 0,
+},
         onl_core::models::ProcessUsageDelta {
             process_id: 3,
             process_name: "app, \"beta\"".into(),
             bytes_received: 7,
             bytes_sent: 3,
-        },
+                local_bytes_received: 0,
+local_bytes_sent: 0,
+repeated_bytes_received: 0,
+repeated_bytes_sent: 0,
+},
     ];
     stats.record_usage(&usage).unwrap();
 
@@ -693,9 +708,9 @@ fn stats_endpoints_normalize_process_names_and_format_csv() {
     assert_eq!(csv.status_code, 200);
     assert_eq!(csv.content_type, "text/csv; charset=utf-8");
     let lines: Vec<&str> = csv.body.split("\r\n").filter(|l| !l.is_empty()).collect();
-    assert_eq!(lines[0], "process_name,period,bytes_received,bytes_sent");
+    assert_eq!(lines[0], "process_name,period,bytes_received,bytes_sent,internet_received,internet_sent,local_received,local_sent");
     assert!(lines[1].starts_with("steam,"), "{}", csv.body);
-    assert!(lines[1].ends_with(",4096,100"), "{}", csv.body);
+    assert!(lines[1].contains(",4096,100,4096,100,0,0"), "{}", csv.body);
     let all = router.handle(req("GET", "/api/v1/stats/hourly", "?format=CSV", "", None));
     assert!(all.body.contains("ALL,"), "{}", all.body);
 
@@ -733,7 +748,11 @@ fn csv_helpers_match_the_original() {
         period: "2026-12-18T10".into(),
         bytes_received: 1024,
         bytes_sent: 512,
-    }]);
+        internet_bytes_received: None,
+internet_bytes_sent: None,
+local_bytes_received: None,
+local_bytes_sent: None,
+}]);
     assert!(csv.contains("process_name,period,bytes_received,bytes_sent"));
     assert!(csv.contains("\"app, \"\"beta\"\"\",2026-12-18T10,1024,512"));
 }
