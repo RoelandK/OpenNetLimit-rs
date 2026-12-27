@@ -199,7 +199,11 @@ pub fn is_error_reply(reply: &str) -> bool {
 
 pub fn reply_timeout_for(command: &str) -> Duration {
     let verb = command.split(' ').next().unwrap_or("");
-    if verb.eq_ignore_ascii_case("PAUSE") || verb.eq_ignore_ascii_case("RESUME") {
+    if verb.eq_ignore_ascii_case("PAUSE")
+        || verb.eq_ignore_ascii_case("RESUME")
+        || verb.eq_ignore_ascii_case("SET_AUTO_PAUSE")
+        || verb.eq_ignore_ascii_case("RESTORE")
+    {
         ENGINE_REPLY_TIMEOUT
     } else {
         DEFAULT_REPLY_TIMEOUT
@@ -356,6 +360,32 @@ pub fn try_map_to_pipe_command(
             if eq_path(path, "/api/v1/rules") {
                 return Some("RULES".into());
             }
+            if eq_path(path, "/api/v1/rules/explain") {
+                return match query.get("process") {
+                    Some(program) if !program.trim().is_empty() => {
+                        Some(format!("EXPLAIN_RULES {program}"))
+                    }
+                    _ => None,
+                };
+            }
+            if eq_path(path, "/api/v1/auto-pause") {
+                return Some("AUTO_PAUSE".into());
+            }
+            if eq_path(path, "/api/v1/metered-networks") {
+                return Some("METERED_NETWORKS".into());
+            }
+            if eq_path(path, "/api/v1/backup") {
+                return Some("BACKUP".into());
+            }
+            if eq_path(path, "/api/v1/profiles") {
+                return Some("PROFILES".into());
+            }
+            if eq_path(path, "/api/v1/pc-limit/suggestion") {
+                return Some("PC_LIMIT_SUGGESTION".into());
+            }
+            if eq_path(path, "/api/v1/history") {
+                return Some("HISTORY".into());
+            }
             if eq_path(path, "/api/v1/quotas") {
                 return Some("QUOTAS".into());
             }
@@ -425,6 +455,23 @@ pub fn try_map_to_pipe_command(
             if eq_path(path, "/api/v1/rules") {
                 return Some(format!("ADD_RULE {}", compact_json(json_body)));
             }
+            if eq_path(path, "/api/v1/profiles") {
+                return Some(format!("ADD_PROFILE {}", compact_json(json_body)));
+            }
+            if eq_path(path, "/api/v1/restore") {
+                let preview = query
+                    .get("preview")
+                    .map(|p| p.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
+                return Some(format!(
+                    "{} {}",
+                    if preview { "PREVIEW_RESTORE" } else { "RESTORE" },
+                    compact_json(json_body)
+                ));
+            }
+            if eq_path(path, "/api/v1/connections/close") {
+                return Some(format!("CLOSE_CONNECTION {}", compact_json(json_body)));
+            }
             if eq_path(path, "/api/v1/rules/import") {
                 if query
                     .get("replace")
@@ -443,10 +490,15 @@ pub fn try_map_to_pipe_command(
                     .get("stay")
                     .map(|s| s.eq_ignore_ascii_case("true"))
                     .unwrap_or(false);
-                return Some(format!(
-                    "PAUSE {{\"stayPaused\":{}}}",
-                    if stay { "true" } else { "false" }
-                ));
+                let for_seconds = query.get("forSeconds").and_then(|s| s.trim().parse::<u64>().ok());
+                let payload = match for_seconds {
+                    Some(seconds) => format!(
+                        "{{\"stayPaused\":{},\"forSeconds\":{seconds}}}",
+                        if stay { "true" } else { "false" }
+                    ),
+                    None => format!("{{\"stayPaused\":{}}}", if stay { "true" } else { "false" }),
+                };
+                return Some(format!("PAUSE {payload}"));
             }
             if eq_path(path, "/api/v1/engine/resume") {
                 return Some("RESUME".into());
@@ -457,8 +509,36 @@ pub fn try_map_to_pipe_command(
             if eq_path(path, "/api/v1/ask") {
                 return Some(format!("SET_ASK_MODE {}", compact_json(json_body)));
             }
+            if eq_path(path, "/api/v1/auto-pause") {
+                return Some(format!("SET_AUTO_PAUSE {}", compact_json(json_body)));
+            }
+            if eq_path(path, "/api/v1/metered-networks") {
+                return Some(format!("SET_METERED_NETWORKS {}", compact_json(json_body)));
+            }
+            if eq_path(path, "/api/v1/profiles/active") {
+                return Some(format!("USE_PROFILE {}", compact_json(json_body)));
+            }
+            if let Some(name) = profile_sub_path(path, "/triggers") {
+                let mut triggers: serde_json::Map<String, serde_json::Value> =
+                    serde_json::from_str(json_body.unwrap_or("{}")).ok()?;
+                triggers.insert("name".into(), serde_json::Value::String(name));
+                return Some(format!(
+                    "SET_PROFILE_TRIGGERS {}",
+                    serde_json::Value::Object(triggers)
+                ));
+            }
+            if let Some(name) = profile_sub_path(path, "/pc-limit") {
+                return Some(format!(
+                    "SET_PROFILE_PC_LIMIT {{\"name\":{},\"limit\":{}}}",
+                    serde_json::to_string(&name).ok()?,
+                    compact_json(json_body)
+                ));
+            }
             if eq_path(path, "/api/v1/pc-limit") {
                 return Some(format!("SET_PC_LIMIT {}", compact_json(json_body)));
+            }
+            if eq_path(path, "/api/v1/history") {
+                return Some(format!("SET_HISTORY {}", compact_json(json_body)));
             }
             None
         }
@@ -471,6 +551,23 @@ pub fn try_map_to_pipe_command(
                     Some(format!("REMOVE_RULE {id}"))
                 };
             }
+            if let Some(name) = profile_sub_path(path, "/pc-limit") {
+                return Some(format!(
+                    "SET_PROFILE_PC_LIMIT {{\"name\":{},\"limit\":null}}",
+                    serde_json::to_string(&name).ok()?
+                ));
+            }
+            if let Some(rest) = strip_prefix_ignore_case(path, "/api/v1/profiles/") {
+                let name = unescape_data_string(rest);
+                return if name.trim().is_empty() {
+                    None
+                } else {
+                    Some(format!(
+                        "DELETE_PROFILE {{\"name\":{}}}",
+                        serde_json::to_string(&name).ok()?
+                    ))
+                };
+            }
             if eq_path(path, "/api/v1/pc-limit") {
                 return Some(
                     "CHANGE_PC_LIMIT {\"downloadBytesPerSecond\":0,\"uploadBytesPerSecond\":0}".into(),
@@ -479,6 +576,18 @@ pub fn try_map_to_pipe_command(
             None
         }
     }
+}
+
+fn profile_sub_path(path: &str, suffix: &str) -> Option<String> {
+    let rest = strip_prefix_ignore_case(path, "/api/v1/profiles/")?;
+    if rest.len() <= suffix.len() || !rest[rest.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
+        return None;
+    }
+    let raw = &rest[..rest.len() - suffix.len()];
+    if raw.is_empty() || raw.contains('/') {
+        return None;
+    }
+    Some(unescape_data_string(raw))
 }
 
 fn eq_path(path: &str, expected: &str) -> bool {

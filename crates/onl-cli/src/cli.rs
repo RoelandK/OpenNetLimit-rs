@@ -3,10 +3,20 @@
 
 use crate::api_key::{self, Terminal};
 use crate::commands::{
-    add_rule_body, ask_answer_body, get_arg, has_flag, pc_limit_body, stats_path,
+    add_rule_body, apply_auto_pause_args, ask_answer_body, ask_metered_body, change_metered_names,
+    history_body, history_change, history_keep_change, history_removal_note, metered_names_body,
+    parse_close_connections, parse_duration_seconds, parse_metered_names, parse_open_connections,
+    pc_limit_body, profile_pc_limit, profile_triggers_body, stats_path, tcp_connections_to_close,
+    AutoPauseConfig,
 };
+use crate::commands;
 use crate::console;
-use crate::diagnose;
+use crate::data;
+use crate::diagnose::{self, DiagnoseSources};
+use crate::explain;
+use crate::missing;
+use crate::roundtrip;
+use crate::update;
 use crate::jsonfmt::{pretty_or_raw, OrderedObject};
 use crate::pipe::PipeError;
 use crate::selftest::{
@@ -28,48 +38,115 @@ Commands:
   snapshot                        Current per-process traffic snapshot
   processes                       Tracked processes
   health                          Liveness check
-  selftest [--limit <KB/s>]       Limit this client, measure loopback traffic,
+  selftest [--limit <speed>]      Limit this client, measure loopback traffic,
                                   then remove the limit (default 256 KB/s)
   diagnose [--output <file.zip>]  Create a redacted diagnostics zip for bug reports
     [--include-apps]              (API keys and remote IPs are redacted; pass
                                   --include-apps to include app names and rules)
-  pause [--stay-paused]           Stop limiting and unload the driver, for games
+  pause [--stay-paused] [--for <span>] Stop limiting and unload the driver, for games
                                   whose anti-cheat won't start beside it. Exits 2
                                   if the driver is still loaded, and says why.
                                   --stay-paused keeps it paused after a restart
   resume                          Start limiting again
+  auto-pause [on|off|add|remove|set|clear]
+                                  Manage the anti-cheat auto-pause process watchlist
+  metered                         List the networks you set as metered
+  metered add [<name>]            Treat a network as metered whatever Windows says,
+  metered remove [<name>]         or stop. Without a name it's the connected one
+
+  profile list                    List rule profiles and the active profile
+  profile add <name>              Create a named rule profile
+  profile use <name>              Switch the active rule profile immediately
+  profile when <name>             Switch to it while a program runs or on a network
+    [--program <name>]              Program to switch on. Give it again for more
+    [--network <name>]              Network to switch on. Give it again for more
+    [--clear]                       Empty the lists you don't give
+  profile pc-limit <name>         Give it a whole-PC limit of its own, used instead
+    [--download <speed>]            of the one from `pc-limit set` while it's
+    [--upload <speed>]              active. 0 both ways is no limit
+    [--include-lan]                 Count the local network too
+    [--clear]                       Go back to the one from `pc-limit set`
+  profile automatic               Let programs and networks switch the profile
+                                  again after you picked one
+  profile delete <name>           Delete a named rule profile (except Default)
 
   pc-limit                        Show the whole-PC limit
   pc-limit set                    Cap the whole PC's internet traffic, shared
-    [--download <KB/s>]             by every app. A direction left out has no
-    [--upload <KB/s>]               cap. Apps with their own limit stay under it
+    [--download <speed>]            by every app. A direction left out has no
+    [--upload <speed>]              cap. Apps with their own limit stay under it
     [--include-lan]                 Count the local network too
-  pc-limit off                    Turn the whole-PC limit off
+    [--follow-line]                 Lower the cap while the line is slower than
+                                  it. While it's on, the service pings 1.1.1.1
+  pc-limit off                   Turn the whole-PC limit off
+  pc-limit suggest                Show the highest speeds seen and 90% of them, a
+                                  good place to start a limit
+  pc-limit check                  Measure the round trip to 1.1.1.1 with the line
+                                  quiet, then during a download you start
+
+  history                         Show how long traffic history is kept
+  history set                     Change it. A time left out stays as it is
+    [--hourly <days>]               Hour by hour, 30 to 365 days
+    [--daily <days>|keep]           Daily totals, 90 days or more, or for good
 
   rules list                      List all bandwidth rules
   rules add --process <name>      Add a bandwidth rule
     | --service <name>              or one on a Windows service (DoSvc, BITS)
-    [--download <KB/s>]             Download limit in KB/s
-    [--upload <KB/s>]               Upload limit in KB/s
+    [--download <speed>]            Download limit: KB/s, or say the unit, like
+    [--upload <speed>]              20Mbps or 2.5MB/s. Upload limit the same way
+    [--each-process]                Give each process the whole limit. Without it
+                                    all processes of the program share one,
+                                    except under dotnet, java, node, python,
+                                    powershell and msedgewebview2, which run
+                                    other apps
+    [--include-children]            Cover the programs it starts too, like the
+                                    helpers a launcher downloads with
     [--action Limit|Block|Allow]     Rule action (default: Limit)
     [--priority Low|Normal|High]    Its share of the whole-PC limit beside
                                     other apps (High gets 4x Normal, Normal
                                     4x Low). Allow with a priority limits nothing
+    [--skip-pc-limit]               Leave it out of the whole-PC limit. It still
+                                    counts toward data caps
     [--group <name>]                Assign to a rule group
+    [--profile <name>]              Apply only when this rule profile is active
     [--name <label>]                Human-readable rule name
+    [--note <text>]                 Why the rule is there, for you to read later
+    [--scope All|Internet|Local]    Only internet traffic, or only the local network
     [--protocol Tcp|Udp]            Protocol filter
     [--ip <addr or CIDR>]           Remote IP/subnet filter
-    [--port <port>]                 Remote port filter
+    [--port <ports>]                Remote port filter: 443, 27015-27050, or a
+                                    list in quotes, "80,443,8000-8100"
+    [--domain <pattern>]            DNS domain filter (e.g. *.example.com)
+    [--country <codes>]             Comma-separated 2-letter country codes (e.g. US,DE)
+    [--publisher <name>]            Require verified Authenticode publisher name
+    [--duration <span>]             Temporary expiry from now (e.g. 15m, 1h, 4h, 2d)
+    [--hours <from-to>]             Apply only in these hours, like 08:00-12:00.
+                                    Repeat for more hours on the same days
+    [--days <names>]                Apply only on these days, like Mon,Tue,Wed
     [--metered-only]                Apply only while the connection is metered
     [--network <name>]              Apply only on this network, by the name
                                     Windows shows. Repeat for more networks
+  rules explain --process <name>  Say which rule decides for a program, and why
+                                  each other one doesn't apply. Takes a full
+                                  path too, for one copy of the program
   rules remove <id>               Remove a rule by ID
+  rules missing                   List the rules whose program isn't on this PC
+                                  any more
+  rules remove --missing          Remove all of those
   rules export                    Export rules as JSON
-  rules import <file> [--replace] Import rules from JSON file or stdin
+  rules import <file> [--replace] Import rules from a JSON file, or piped in
+
+  backup [<file>]                 Save the whole setup to one file: rules, alerts,
+                                  profiles, limits, auto-pause, Ask mode and
+                                  metered networks. No keys, webhook addresses or
+                                  history. Without a file it's printed
+  restore <file> [--preview]      Put a backup in place of what's here, on this PC
+                                  or another one. It's all checked first, and one
+                                  bad part stops it before anything changes.
+                                  --preview only says what it would replace
 
   stats top [--days N] [--limit N] Top processes by bandwidth
-  stats hourly [--process <name>] [--csv]  Hourly stats
-  stats daily [--process <name>] [--csv]   Daily stats
+  stats hourly [--process <name>] [--hours N] [--csv]  Hourly stats
+  stats daily [--process <name>] [--days N] [--csv]    Daily stats
 
   groups list                     List rule group names
   groups <name>                   Show rules in a group
@@ -77,11 +154,15 @@ Commands:
   quotas                          Quota states
   connections                     Recent connection log
   connections open [--pid <id>]   Open connections, of one process or all
+  connections close --pid <id> [--local-port <port>]
+                                  Close a process's TCP connections, or only
+                                  the ones on one local port
 
   ask                             Ask mode: on or off, and what's waiting
   ask on | ask off                Hold programs no rule names off the network
                                   until they're answered
-  ask answer <id> allow|once|block|limit [--download <KB/s>] [--upload <KB/s>]
+  ask metered on | off            Also do that by itself on a metered connection
+  ask answer <id> allow|once|block|limit [--download <speed>] [--upload <speed>]
                                   Answer one: allow, block or limit adds a rule;
                                   once lets it through until it exits
   alerts                          Recent alert events
@@ -99,12 +180,33 @@ Commands:
                                   prompt. Needs an Administrator terminal
   api-key set --generate          Make a random key, save it and print it once
   api-key clear                   Remove the saved key
+  virustotal-key set              Save your VirusTotal key the same way, for looking
+                                  programs up by their hash
+  virustotal-key clear            Remove the saved VirusTotal key
+
+A change that's in force but couldn't be saved exits 2 and says why. A restart loses it.
+
+  data remove                     Stop the service and delete your rules, history,
+                                  settings and saved API key. Nothing asks first.
+                                  Needs an Administrator terminal. Exits 2 if an
+                                  API key may be left, since only a running
+                                  service can remove that
+
+  update                          Say whether there's a newer version on GitHub
+  update install                  Download its setup from this project's releases,
+                                  check it against GitHub's own SHA-256 and start
+                                  it. Windows asks for administrator rights
 
 Environment:
   OPENNETLIMIT_API_URL            REST API base URL (default: http://127.0.0.1:47719)
   OPENNETLIMIT_API_KEY            API key for mutations and remote access (optional
                                   when running elevated locally: falls back to the
-                                  local Named Pipe automatically)"#;
+                                  local Named Pipe automatically). On this PC it's
+                                  only sent to the service, never to another
+                                  program on its port
+  OPENNETLIMIT_API_TUNNEL=1       The address is a tunnel to another PC, so send the
+                                  key to the program that holds the port here
+  OPENNETLIMIT_NO_UPDATE_CHECK=1  Turns update off, in the app too"#;
 
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:47719";
 
@@ -116,6 +218,31 @@ pub trait Backend {
         command: &str,
         reply_timeout: Option<Duration>,
     ) -> Result<(bool, String), PipeError>;
+
+    /// What `sc query` prints for every service that's running, for `onl status`'s traffic shaper note.
+    fn running_services(&self) -> Result<String, String> {
+        Ok(String::new())
+    }
+
+    /// The accounts on this PC, so `onl diagnose` can take their names out of the bundle.
+    fn accounts(&self) -> Result<Vec<diagnose::LocalAccount>, String> {
+        Ok(Vec::new())
+    }
+
+    /// Code Integrity log entries about any WinDivert64.sys, for `onl diagnose`.
+    fn driver_block_events(&self) -> Result<Vec<diagnose::DriverBlockEvent>, String> {
+        Ok(Vec::new())
+    }
+
+    /// `sc query` for a service, for `onl diagnose`.
+    fn diagnose_query_service(&self, name: &str) -> Result<String, String> {
+        diagnose::RealSources.query_service(name)
+    }
+
+    /// `sc qc` for a service, for `onl diagnose`.
+    fn diagnose_query_service_config(&self, name: &str) -> Result<String, String> {
+        diagnose::RealSources.query_service_config(name)
+    }
 }
 
 pub struct RealBackend {
@@ -133,6 +260,18 @@ impl Backend for RealBackend {
         reply_timeout: Option<Duration>,
     ) -> Result<(bool, String), PipeError> {
         transport::send_pipe_default(command, reply_timeout)
+    }
+
+    fn running_services(&self) -> Result<String, String> {
+        diagnose::RealSources.running_services()
+    }
+
+    fn accounts(&self) -> Result<Vec<diagnose::LocalAccount>, String> {
+        diagnose::RealSources.accounts()
+    }
+
+    fn driver_block_events(&self) -> Result<Vec<diagnose::DriverBlockEvent>, String> {
+        diagnose::RealSources.driver_block_events()
     }
 }
 
@@ -181,14 +320,35 @@ impl<'a> App<'a> {
         transport::can_fallback_to_local_pipe(&self.base_url, self.api_key.as_deref())
     }
 
+    fn error(&mut self, message: &str) {
+        let _ = writeln!(self.console.stderr, "{message}");
+    }
+
+    fn no_such_command(&mut self, typed: &str) -> i32 {
+        let _ = writeln!(
+            self.console.stderr,
+            "Error: there's no '{typed}' command. Run `onl help` for the ones there are."
+        );
+        1
+    }
+
     /// Runs one invocation and turns errors into the same stderr output and exit codes as
     /// `Program.Main`'s catch blocks.
     pub fn run(&mut self, args: &[String]) -> i32 {
         if args.is_empty() {
             return self.print_usage();
         }
+        // A command that takes nothing after it rejects anything more: `onl pc-limit off --download`
+        // would otherwise turn off the upload limit too.
+        if let Some(words) = words_of_plain_command(args) {
+            let rest = &args[words..];
+            if let Err(message) = commands::parse_options(rest, &[], &[], &[], 0) {
+                let _ = writeln!(self.console.stderr, "{message}");
+                return 1;
+            }
+        }
         let result = match args[0].to_ascii_lowercase().as_str() {
-            "status" => self.get_json("/api/v1/status"),
+            "status" => self.show_status(),
             "snapshot" => self.get_json("/api/v1/snapshot"),
             "processes" => self.get_json("/api/v1/processes"),
             "rules" => self.handle_rules(&args[1..]),
@@ -203,11 +363,22 @@ impl<'a> App<'a> {
             "diagnose" => self.run_diagnose(&args[1..]),
             "pause" => self.pause_engine(&args[1..]),
             "resume" => self.resume_engine(),
+            "auto-pause" => self.handle_auto_pause(&args[1..]),
+            "metered" => self.handle_metered(&args[1..]),
+            "backup" => self.back_up(&args[1..]),
+            "restore" => self.restore(&args[1..]),
+            "profile" | "profiles" => self.handle_profiles(&args[1..]),
             "pc-limit" => self.handle_pc_limit(&args[1..]),
+            "history" => self.handle_history(&args[1..]),
+            "data" => self.run_data(&args[1..]),
             "api-key" => self.run_api_key(&args[1..]),
+            "virustotal-key" => self.run_virustotal_key(&args[1..]),
+            "update" => return self.run_update(&args[1..]),
             "mcp" => return self.run_mcp(),
             "help" | "--help" | "-h" => return self.print_help(),
-            _ => return self.print_usage(),
+            _ => {
+                return self.no_such_command(&args[0]);
+            }
         };
         match result {
             Ok(code) => code,
@@ -227,7 +398,7 @@ impl<'a> App<'a> {
         }
     }
 
-    /// Prints the usage and exits 1 (no command, unknown command, bad subcommand).
+    /// Prints the usage and exits 1 (no command).
     fn print_usage(&mut self) -> i32 {
         let _ = writeln!(self.console.stdout, "{USAGE}");
         1
@@ -308,38 +479,74 @@ impl<'a> App<'a> {
         let (succeeded, response) =
             self.send_with_pipe_fallback(HttpMethod::Post, path, Some(&body))?;
         self.print_formatted(&response);
-        Ok(if succeeded { 0 } else { 1 })
+        let console = &mut *self.console;
+        Ok(change_outcome(succeeded, &response, &mut *console.stderr))
     }
 
     fn put_json(&mut self, path: &str, body: String) -> CliResult {
         let (succeeded, response) =
             self.send_with_pipe_fallback(HttpMethod::Put, path, Some(&body))?;
         self.print_formatted(&response);
-        Ok(if succeeded { 0 } else { 1 })
+        let console = &mut *self.console;
+        Ok(change_outcome(succeeded, &response, &mut *console.stderr))
     }
 
     fn delete_json(&mut self, path: &str) -> CliResult {
         let (succeeded, body) = self.send_with_pipe_fallback(HttpMethod::Delete, path, None)?;
         self.print_formatted(&body);
-        Ok(if succeeded { 0 } else { 1 })
+        let console = &mut *self.console;
+        Ok(change_outcome(succeeded, &body, &mut *console.stderr))
     }
 
     fn post_empty(&mut self, path: &str) -> Result<(bool, String), CliError> {
         self.send_with_pipe_fallback(HttpMethod::Post, path, Some(""))
     }
 
+    // ---- status ----
+
+    fn show_status(&mut self) -> CliResult {
+        let (succeeded, body) = self.send_with_pipe_fallback(HttpMethod::Get, "/api/v1/status", None)?;
+        self.print_formatted(&body);
+        if !succeeded {
+            return Ok(1);
+        }
+        {
+            let mut err = &mut *self.console.stderr;
+            note_planned_driver_block(&body, &mut err);
+            note_metered_by_user(&body, &mut err);
+        }
+        // The services looked through are this PC's, so a status read from another PC gets no such note.
+        if is_this_pc(&self.base_url) {
+            match self.backend.running_services() {
+                Ok(running) => {
+                    let mut err = &mut *self.console.stderr;
+                    note_traffic_shapers(&running, &mut err);
+                }
+                Err(message) => {
+                    let _ = writeln!(
+                        self.console.stderr,
+                        "Note: couldn't check for other programs that slow apps down: {message}"
+                    );
+                }
+            }
+        }
+        Ok(0)
+    }
+
     // ---- rules ----
 
     fn handle_rules(&mut self, args: &[String]) -> CliResult {
-        if args.is_empty() || args[0] == "list" {
+        if args.is_empty() {
             return self.get_json("/api/v1/rules");
         }
         match args[0].to_ascii_lowercase().as_str() {
             "add" => self.add_rule(&args[1..]),
             "remove" | "delete" => self.remove_rule(&args[1..]),
-            "export" => self.get_json("/api/v1/rules"),
+            "list" | "export" => self.get_json("/api/v1/rules"),
+            "missing" => self.run_missing_rules(false),
             "import" => self.import_rules(&args[1..]),
-            _ => Ok(self.print_usage()),
+            "explain" => self.explain_rules(&args[1..]),
+            _ => Ok(self.no_such_command(&format!("rules {}", args[0]))),
         }
     }
 
@@ -347,39 +554,153 @@ impl<'a> App<'a> {
         match add_rule_body(args) {
             Ok(body) => self.post_json("/api/v1/rules", body.pretty()),
             Err(message) => {
-                let _ = writeln!(self.console.stderr, "{message}");
+                self.error(&message);
                 Ok(1)
             }
         }
     }
 
     fn remove_rule(&mut self, args: &[String]) -> CliResult {
-        if args.is_empty() {
-            let _ = writeln!(self.console.stderr, "Error: rule ID is required");
+        let options = match commands::parse_options(args, &[], &[], &["--missing"], 1) {
+            Ok(options) => options,
+            Err(message) => {
+                self.error(&message);
+                return Ok(1);
+            }
+        };
+        let id = options.arguments.first().cloned();
+        if options.has("--missing") == id.is_some() {
+            let message = if id.is_none() {
+                "Error: give a rule ID, or --missing for every rule whose program is gone"
+            } else {
+                "Error: give a rule ID or --missing, not both"
+            };
+            self.error(message);
             return Ok(1);
         }
-        self.delete_json(&format!(
-            "/api/v1/rules/{}",
-            transport::escape_data_string(&args[0])
-        ))
+        match id {
+            None => self.run_missing_rules(true),
+            Some(id) => self.delete_json(&format!(
+                "/api/v1/rules/{}",
+                transport::escape_data_string(&id)
+            )),
+        }
+    }
+
+    fn run_missing_rules(&mut self, remove: bool) -> CliResult {
+        if !is_this_pc(&self.base_url) {
+            self.error("Error: this looks for programs on this PC, so OPENNETLIMIT_API_URL has to point at the service here, like http://127.0.0.1:47719. For another PC's rules, run it there.");
+            return Ok(1);
+        }
+        let (succeeded, body) = self.send_with_pipe_fallback(HttpMethod::Get, "/api/v1/rules", None)?;
+        if !succeeded {
+            self.error(&body);
+            return Ok(1);
+        }
+        let missing = match missing::find_missing(&body, &missing::is_gone) {
+            Ok(list) => list,
+            Err(message) => {
+                self.error(&message);
+                return Ok(1);
+            }
+        };
+        if !remove {
+            let array = serde_json::Value::Array(missing);
+            let compact = serde_json::to_string(&array).unwrap_or_else(|_| "[]".to_string());
+            self.print_formatted(&compact);
+            return Ok(0);
+        }
+        if missing.is_empty() {
+            let _ = writeln!(self.console.stdout, "No rule's program is missing.");
+            return Ok(0);
+        }
+        for rule in missing {
+            let path = missing::rule_process_path(&rule);
+            let Some(id) = missing::rule_id(&rule) else {
+                continue;
+            };
+            let (succeeded, answer) = self.send_with_pipe_fallback(
+                HttpMethod::Delete,
+                &format!("/api/v1/rules/{}", transport::escape_data_string(&id)),
+                None,
+            )?;
+            if !succeeded {
+                let line = format!("Error: couldn't remove the rule on {path}: {answer}");
+                self.error(&line);
+                return Ok(1);
+            }
+            let _ = writeln!(self.console.stdout, "Removed the rule on {path}");
+        }
+        Ok(0)
+    }
+
+    fn explain_rules(&mut self, args: &[String]) -> CliResult {
+        let options = match commands::parse_options(args, &["--process"], &[], &[], 0) {
+            Ok(options) => options,
+            Err(message) => {
+                self.error(&message);
+                return Ok(1);
+            }
+        };
+        let Some(program) = options.value("--process") else {
+            self.error("Error: say which program: onl rules explain --process <name>");
+            return Ok(1);
+        };
+        let path = format!(
+            "/api/v1/rules/explain?process={}",
+            transport::escape_data_string(program)
+        );
+        let (succeeded, body) = self.send_with_pipe_fallback(HttpMethod::Get, &path, None)?;
+        if !succeeded {
+            self.print_formatted(&body);
+            return Ok(1);
+        }
+        let _ = write!(self.console.stdout, "{}", explain::of_reply(&body));
+        Ok(0)
     }
 
     fn import_rules(&mut self, args: &[String]) -> CliResult {
+        let options = match commands::parse_options(args, &[], &[], &["--replace"], 1) {
+            Ok(options) => options,
+            Err(message) => {
+                self.error(&message);
+                return Ok(1);
+            }
+        };
+        let Some(json) = self.read_import(options.arguments.first().map(String::as_str))? else {
+            return Ok(1);
+        };
+        let replace = if options.has("--replace") { "True" } else { "False" };
+        self.post_json(&format!("/api/v1/rules/import?replace={replace}"), json)
+    }
+
+    /// The JSON to import or restore, from `file`, or from what's piped in when there's no file or
+    /// it's "-". `Ok(None)` means the reason was already printed on stderr.
+    fn read_import(&mut self, file: Option<&str>) -> Result<Option<String>, CliError> {
         const MAX_IMPORT_BYTES: usize = 1024 * 1024; // 1 MB limit matching REST API
         let json: String;
-        if !args.is_empty() && Path::new(&args[0]).exists() {
-            let meta = std::fs::metadata(&args[0]).map_err(|e| CliError::Io(e.to_string()))?;
+        if let Some(path) = file.filter(|p| *p != "-") {
+            if !Path::new(path).exists() {
+                let message = format!("Error: there's no file '{path}'");
+                self.error(&message);
+                return Ok(None);
+            }
+            let meta = std::fs::metadata(path).map_err(|e| CliError::Io(e.to_string()))?;
             if meta.len() > MAX_IMPORT_BYTES as u64 {
-                let _ = writeln!(
-                    self.console.stderr,
+                let message = format!(
                     "Error: import file exceeds {}KB limit",
                     MAX_IMPORT_BYTES / 1024
                 );
-                return Ok(1);
+                self.error(&message);
+                return Ok(None);
             }
-            let bytes = std::fs::read(&args[0]).map_err(|e| CliError::Io(e.to_string()))?;
+            let bytes = std::fs::read(path).map_err(|e| CliError::Io(e.to_string()))?;
             json = decode_text_file(&bytes);
         } else {
+            if !self.console.stdin_redirected {
+                self.error("Error: give a file, or pipe its text in.");
+                return Ok(None);
+            }
             let mut raw = Vec::new();
             self.console
                 .stdin
@@ -387,32 +708,27 @@ impl<'a> App<'a> {
                 .map_err(|e| CliError::Io(e.to_string()))?;
             let text = strip_bom(&String::from_utf8_lossy(&raw)).to_string();
             if text.chars().count() > MAX_IMPORT_BYTES {
-                let _ = writeln!(
-                    self.console.stderr,
+                let message = format!(
                     "Error: stdin input exceeds {}KB limit",
                     MAX_IMPORT_BYTES / 1024
                 );
-                return Ok(1);
+                self.error(&message);
+                return Ok(None);
             }
             json = text;
         }
-        // C# interpolates a bool as "True"/"False".
-        let replace = if args.iter().any(|a| a == "--replace") {
-            "True"
-        } else {
-            "False"
-        };
-        self.post_json(&format!("/api/v1/rules/import?replace={replace}"), json)
+        Ok(Some(json))
     }
 
     // ---- stats ----
 
     fn handle_stats(&mut self, args: &[String]) -> CliResult {
-        if args.is_empty() {
-            return Ok(self.print_usage());
-        }
-        let Some(path) = stats_path(args) else {
-            return Ok(self.print_usage());
+        let path = match stats_path(args) {
+            Ok(path) => path,
+            Err(message) => {
+                self.error(&message);
+                return Ok(1);
+            }
         };
         if !path.to_ascii_lowercase().contains("format=csv") {
             return self.get_json(&path);
@@ -434,6 +750,10 @@ impl<'a> App<'a> {
         if args.is_empty() || args[0] == "list" {
             return self.get_json("/api/v1/groups");
         }
+        if let Err(message) = commands::parse_options(args, &[], &[], &[], 1) {
+            self.error(&message);
+            return Ok(1);
+        }
         let path = format!(
             "/api/v1/groups/{}",
             transport::escape_data_string(&args[0])
@@ -447,10 +767,20 @@ impl<'a> App<'a> {
         if args.is_empty() || args[0].eq_ignore_ascii_case("log") {
             return self.get_json("/api/v1/connections");
         }
-        if !args[0].eq_ignore_ascii_case("open") {
-            return Ok(self.print_usage());
+        if args[0].eq_ignore_ascii_case("close") {
+            return self.close_connections(&args[1..]);
         }
-        let Some(pid) = get_arg(args, "--pid", None) else {
+        if !args[0].eq_ignore_ascii_case("open") {
+            return Ok(self.no_such_command(&format!("connections {}", args[0])));
+        }
+        let options = match commands::parse_options(&args[1..], &["--pid"], &[], &[], 0) {
+            Ok(options) => options,
+            Err(message) => {
+                self.error(&message);
+                return Ok(1);
+            }
+        };
+        let Some(pid) = options.value("--pid") else {
             return self.get_json("/api/v1/connections/open");
         };
         let parsed = if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) {
@@ -459,13 +789,63 @@ impl<'a> App<'a> {
             None
         };
         let Some(process_id) = parsed else {
-            let _ = writeln!(
-                self.console.stderr,
-                "Error: --pid value '{pid}' is not a process ID"
-            );
+            let line = format!("Error: --pid value '{pid}' is not a process ID");
+            self.error(&line);
             return Ok(1);
         };
         self.get_json(&format!("/api/v1/connections/open?pid={process_id}"))
+    }
+
+    fn close_connections(&mut self, args: &[String]) -> CliResult {
+        let (process_id, local_port) = match parse_close_connections(args) {
+            Ok(parsed) => parsed,
+            Err(message) => {
+                self.error(&message);
+                return Ok(1);
+            }
+        };
+        let (listed, reply) = self.send_with_pipe_fallback(
+            HttpMethod::Get,
+            &format!("/api/v1/connections/open?pid={process_id}"),
+            None,
+        )?;
+        if !listed {
+            self.print_formatted(&reply);
+            return Ok(1);
+        }
+        let open = match parse_open_connections(&reply) {
+            Ok(list) => list,
+            Err(message) => {
+                let line = format!("Error: {message}");
+                self.error(&line);
+                return Ok(1);
+            }
+        };
+        let mut closed = 0;
+        for connection in tcp_connections_to_close(&open, local_port) {
+            let body = serde_json::to_string_pretty(&connection).unwrap_or_default();
+            let (succeeded, answer) = self.send_with_pipe_fallback(
+                HttpMethod::Post,
+                "/api/v1/connections/close",
+                Some(&body),
+            )?;
+            // One that closed by itself meanwhile is what was asked for.
+            if !succeeded
+                && transport::error_of(&answer).as_deref()
+                    != Some("that connection isn't open any more")
+            {
+                self.print_formatted(&answer);
+                return Ok(1);
+            }
+            closed += 1;
+        }
+        let line = if closed == 0 {
+            "No open TCP connections to close.".to_string()
+        } else {
+            format!("Closed {closed}.")
+        };
+        let _ = writeln!(self.console.stdout, "{line}");
+        Ok(0)
     }
 
     // ---- ask ----
@@ -485,14 +865,21 @@ impl<'a> App<'a> {
                 body.insert("enabled", Value::from(false));
                 self.put_json("/api/v1/ask", body.pretty())
             }
-            "answer" => match ask_answer_body(&args[1..]) {
-                Ok(body) => self.post_json("/api/v1/ask/answer", body.pretty()),
+            "metered" => match ask_metered_body(&args[1..]) {
+                Ok(body) => self.put_json("/api/v1/ask", body.pretty()),
                 Err(message) => {
-                    let _ = writeln!(self.console.stderr, "{message}");
+                    self.error(&message);
                     Ok(1)
                 }
             },
-            _ => Ok(self.print_usage()),
+            "answer" => match ask_answer_body(&args[1..]) {
+                Ok(body) => self.post_json("/api/v1/ask/answer", body.pretty()),
+                Err(message) => {
+                    self.error(&message);
+                    Ok(1)
+                }
+            },
+            _ => Ok(self.no_such_command(&format!("ask {}", args[0]))),
         }
     }
 
@@ -500,32 +887,226 @@ impl<'a> App<'a> {
 
     fn handle_pc_limit(&mut self, args: &[String]) -> CliResult {
         if args.is_empty() || args[0].eq_ignore_ascii_case("show") {
-            return self.get_json("/api/v1/pc-limit");
+            let result = self.get_json("/api/v1/pc-limit");
+            return self.with_profile_note(result);
         }
         match args[0].to_ascii_lowercase().as_str() {
-            "set" => match pc_limit_body(&args[1..]) {
-                Ok(body) => self.put_json("/api/v1/pc-limit", body.pretty()),
+            "set" => {
+                let result = match pc_limit_body(&args[1..]) {
+                    Ok(body) => self.put_json("/api/v1/pc-limit", body.pretty()),
+                    Err(message) => {
+                        self.error(&message);
+                        Ok(1)
+                    }
+                };
+                self.with_profile_note(result)
+            }
+            "off" => {
+                let result = self.delete_json("/api/v1/pc-limit");
+                self.with_profile_note(result)
+            }
+            "suggest" => self.get_json("/api/v1/pc-limit/suggestion"),
+            "check" => self.check_round_trip(),
+            _ => Ok(self.no_such_command(&format!("pc-limit {}", args[0]))),
+        }
+    }
+
+    /// Shows or changes the limit for every profile, then says when the active one goes by its own.
+    fn with_profile_note(&mut self, result: CliResult) -> CliResult {
+        let outcome = result?;
+        if outcome == 1 {
+            return Ok(outcome);
+        }
+        let (succeeded, profiles) =
+            self.send_with_pipe_fallback(HttpMethod::Get, "/api/v1/profiles", None)?;
+        if succeeded {
+            let mut err = &mut *self.console.stderr;
+            note_profile_pc_limit(&profiles, &mut err);
+        }
+        Ok(outcome)
+    }
+
+    fn check_round_trip(&mut self) -> CliResult {
+        if !is_this_pc(&self.base_url) {
+            self.error("Error: this measures the PC it runs on, so run it on the PC with the service.");
+            return Ok(1);
+        }
+        let _ = writeln!(
+            self.console.stderr,
+            "This sends small pings to {} (Cloudflare) while it runs.",
+            roundtrip::SERVER
+        );
+        let backend = self.backend;
+        let base_url = self.base_url.clone();
+        let api_key = self.api_key.clone();
+        let pipe_allowed = self.pipe_allowed();
+        let send_pipe = |command: &str, reply_timeout: Option<Duration>| {
+            backend.send_pipe(command, reply_timeout)
+        };
+        let download_speed = || -> i64 {
+            let reply = match transport::send_async(
+                backend.http(),
+                &base_url,
+                api_key.as_deref(),
+                pipe_allowed,
+                HttpMethod::Get,
+                "/api/v1/snapshot",
+                None,
+                &send_pipe,
+                Duration::from_secs(5),
+            ) {
+                Ok(reply) => reply,
+                Err(_) => return 0,
+            };
+            if !reply.succeeded {
+                return 0;
+            }
+            let Ok(value) = serde_json::from_str::<Value>(&reply.body) else {
+                return 0;
+            };
+            value
+                .get("internetDownloadBytesPerSecond")
+                .and_then(|v| v.as_i64())
+                .or_else(|| value.get("totalDownloadBytesPerSecond").and_then(|v| v.as_i64()))
+                .unwrap_or(0)
+        };
+        let ping = roundtrip::ping_server;
+        let mut delay = || std::thread::sleep(Duration::from_millis(500));
+        let report = {
+            let mut check = roundtrip::Check {
+                ping: &ping,
+                download_speed: &download_speed,
+                delay: &mut delay,
+            };
+            let mut step = |step: roundtrip::RoundTripStep, quiet: Option<i64>| {
+                let _ = writeln!(
+                    self.console.stderr,
+                    "{}",
+                    roundtrip::step_text(step, quiet)
+                );
+            };
+            check.run(&mut step)
+        };
+        let text = roundtrip::report_text(&report);
+        if report.outcome == roundtrip::RoundTripOutcome::Done {
+            let _ = writeln!(self.console.stdout, "{text}");
+            Ok(0)
+        } else {
+            let _ = writeln!(self.console.stderr, "{text}");
+            Ok(1)
+        }
+    }
+
+    // ---- profiles ----
+
+    fn handle_profiles(&mut self, args: &[String]) -> CliResult {
+        if args.is_empty() || args[0].eq_ignore_ascii_case("list") {
+            return self.get_json("/api/v1/profiles");
+        }
+        if args[0].eq_ignore_ascii_case("when") {
+            return match profile_triggers_body(&args[1..]) {
+                Ok((name, body)) => self.put_json(
+                    &format!(
+                        "/api/v1/profiles/{}/triggers",
+                        transport::escape_data_string(&name)
+                    ),
+                    body.pretty(),
+                ),
                 Err(message) => {
-                    let _ = writeln!(self.console.stderr, "{message}");
+                    self.error(&message);
                     Ok(1)
                 }
-            },
-            "off" => self.delete_json("/api/v1/pc-limit"),
-            _ => Ok(self.print_usage()),
+            };
+        }
+        if args[0].eq_ignore_ascii_case("pc-limit") {
+            return match profile_pc_limit(&args[1..]) {
+                Ok((name, Some(body))) => self.put_json(
+                    &format!(
+                        "/api/v1/profiles/{}/pc-limit",
+                        transport::escape_data_string(&name)
+                    ),
+                    body.pretty(),
+                ),
+                Ok((name, None)) => self.delete_json(&format!(
+                    "/api/v1/profiles/{}/pc-limit",
+                    transport::escape_data_string(&name)
+                )),
+                Err(message) => {
+                    self.error(&message);
+                    Ok(1)
+                }
+            };
+        }
+        if let Err(message) = commands::parse_options(&args[1..], &[], &[], &[], 1) {
+            self.error(&message);
+            return Ok(1);
+        }
+        match args[0].to_ascii_lowercase().as_str() {
+            "add" | "create" => {
+                if args.len() < 2 || args[1].trim().is_empty() {
+                    self.error("Error: give a profile name (for example `onl profile add Gaming`).");
+                    return Ok(1);
+                }
+                let mut body = OrderedObject::new();
+                body.insert("name", Value::from(args[1].clone()));
+                self.post_json("/api/v1/profiles", body.pretty())
+            }
+            "use" | "switch" => {
+                if args.len() < 2 || args[1].trim().is_empty() {
+                    self.error("Error: give a profile name (for example `onl profile use Gaming`).");
+                    return Ok(1);
+                }
+                let mut body = OrderedObject::new();
+                body.insert("name", Value::from(args[1].clone()));
+                self.put_json("/api/v1/profiles/active", body.pretty())
+            }
+            "automatic" | "auto" if args.len() == 1 => {
+                let mut body = OrderedObject::new();
+                body.insert("automatic", Value::from(true));
+                self.put_json("/api/v1/profiles/active", body.pretty())
+            }
+            "delete" | "remove" => {
+                if args.len() < 2 || args[1].trim().is_empty() {
+                    self.error("Error: give a profile name to delete.");
+                    return Ok(1);
+                }
+                self.delete_json(&format!(
+                    "/api/v1/profiles/{}",
+                    transport::escape_data_string(&args[1])
+                ))
+            }
+            _ => Ok(self.no_such_command(&format!("profile {}", args[0]))),
         }
     }
 
     // ---- pause / resume ----
 
     fn pause_engine(&mut self, args: &[String]) -> CliResult {
-        let stay = has_flag(args, "--stay-paused");
-        let path = format!("/api/v1/engine/pause?stay={stay}");
+        let options = match commands::parse_options(args, &["--for"], &[], &["--stay-paused"], 0) {
+            Ok(options) => options,
+            Err(message) => {
+                self.error(&message);
+                return Ok(1);
+            }
+        };
+        let stay = options.has("--stay-paused");
+        let mut path = format!("/api/v1/engine/pause?stay={stay}");
+        if let Some(raw) = options.value("--for") {
+            let Some(seconds) = parse_duration_seconds(raw) else {
+                let line = format!(
+                    "Error: --for value '{raw}' isn't valid (use forms like 15m, 1h, or 2h)"
+                );
+                self.error(&line);
+                return Ok(1);
+            };
+            path.push_str(&format!("&forSeconds={seconds}"));
+        }
         let (succeeded, body) = self.post_empty(&path)?;
         self.print_formatted(&body);
         if !succeeded {
             return Ok(1);
         }
-        let mut error = &mut self.console.stderr;
+        let mut error = &mut *self.console.stderr;
         Ok(pause_outcome(&body, &mut error, stay))
     }
 
@@ -535,13 +1116,226 @@ impl<'a> App<'a> {
         if !succeeded {
             return Ok(1);
         }
-        let mut error = &mut self.console.stderr;
+        let mut error = &mut *self.console.stderr;
         Ok(resume_outcome(&body, &mut error))
     }
 
-    // ---- api-key ----
+    // ---- auto-pause ----
+
+    fn handle_auto_pause(&mut self, args: &[String]) -> CliResult {
+        if args.is_empty()
+            || args[0].eq_ignore_ascii_case("list")
+            || args[0].eq_ignore_ascii_case("status")
+        {
+            return self.get_json("/api/v1/auto-pause");
+        }
+        let (ok, current_body) =
+            self.send_with_pipe_fallback(HttpMethod::Get, "/api/v1/auto-pause", None)?;
+        let current = if ok {
+            match AutoPauseConfig::parse_json(&current_body) {
+                Ok(config) => Some(config),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        let Some(current) = current else {
+            self.print_formatted(&current_body);
+            return Ok(1);
+        };
+        let updated = match apply_auto_pause_args(&current, args) {
+            Ok(updated) => updated,
+            Err(message) => {
+                self.error(&message);
+                return Ok(1);
+            }
+        };
+        self.put_json("/api/v1/auto-pause", updated.to_body())
+    }
+
+    // ---- metered networks ----
+
+    fn handle_metered(&mut self, args: &[String]) -> CliResult {
+        const PATH: &str = "/api/v1/metered-networks";
+        if args.is_empty() || args[0].eq_ignore_ascii_case("list") {
+            return self.get_json(PATH);
+        }
+        let verb = args[0].to_ascii_lowercase();
+        if verb != "add" && verb != "remove" {
+            return Ok(self.no_such_command(&format!("metered {}", args[0])));
+        }
+        let options = match commands::parse_options(&args[1..], &[], &[], &[], 1) {
+            Ok(options) => options,
+            Err(message) => {
+                self.error(&message);
+                return Ok(1);
+            }
+        };
+        let mut names = options.arguments.clone();
+        if names.is_empty() {
+            let (answered, status) =
+                self.send_with_pipe_fallback(HttpMethod::Get, "/api/v1/status", None)?;
+            if !answered {
+                self.print_formatted(&status);
+                return Ok(1);
+            }
+            if let Ok(value) = serde_json::from_str::<Value>(&status) {
+                if let Some(list) = value
+                    .get("network")
+                    .and_then(|n| n.get("networkNames"))
+                    .and_then(|n| n.as_array())
+                {
+                    names = list
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect();
+                }
+            }
+            if names.is_empty() {
+                self.error("Error: the PC isn't on a network the service can name. Give the name Windows shows, like `onl metered add \"My phone\"`.");
+                return Ok(1);
+            }
+        }
+        let (ok, body) = self.send_with_pipe_fallback(HttpMethod::Get, PATH, None)?;
+        if !ok {
+            self.print_formatted(&body);
+            return Ok(1);
+        }
+        let current = match parse_metered_names(&body) {
+            Ok(current) => current,
+            Err(message) => {
+                let line = format!("Error: {message}");
+                self.error(&line);
+                return Ok(1);
+            }
+        };
+        let changed = change_metered_names(&current, &names, verb == "add");
+        self.put_json(PATH, metered_names_body(&changed).pretty())
+    }
+
+    // ---- backup / restore ----
+
+    fn back_up(&mut self, args: &[String]) -> CliResult {
+        const PATH: &str = "/api/v1/backup";
+        let options = match commands::parse_options(args, &[], &[], &[], 1) {
+            Ok(options) => options,
+            Err(message) => {
+                self.error(&message);
+                return Ok(1);
+            }
+        };
+        let Some(file) = options.arguments.first() else {
+            return self.get_json(PATH);
+        };
+        let (succeeded, body) = self.send_with_pipe_fallback(HttpMethod::Get, PATH, None)?;
+        if !succeeded {
+            self.print_formatted(&body);
+            return Ok(1);
+        }
+        let full = diagnose::absolute_path(file);
+        let content = match serde_json::from_str::<Value>(&body) {
+            Ok(value) => serde_json::to_string_pretty(&value).unwrap_or(body),
+            Err(_) => body,
+        };
+        std::fs::write(&full, content).map_err(|e| CliError::Io(e.to_string()))?;
+        let _ = writeln!(self.console.stdout, "Saved to {full}");
+        Ok(0)
+    }
+
+    fn restore(&mut self, args: &[String]) -> CliResult {
+        let options = match commands::parse_options(args, &[], &[], &["--preview"], 1) {
+            Ok(options) => options,
+            Err(message) => {
+                self.error(&message);
+                return Ok(1);
+            }
+        };
+        let Some(json) = self.read_import(options.arguments.first().map(String::as_str))? else {
+            return Ok(1);
+        };
+        let preview = if options.has("--preview") { "True" } else { "False" };
+        self.post_json(&format!("/api/v1/restore?preview={preview}"), json)
+    }
+
+    // ---- history ----
+
+    fn handle_history(&mut self, args: &[String]) -> CliResult {
+        if args.is_empty() || args[0].eq_ignore_ascii_case("show") {
+            return self.get_json("/api/v1/history");
+        }
+        let parsed = if args[0].eq_ignore_ascii_case("set") {
+            history_change(&args[1..])
+        } else if args[0].starts_with("--") {
+            history_keep_change(args)
+        } else {
+            return Ok(self.no_such_command(&format!("history {}", args[0])));
+        };
+        let (hourly, daily) = match parsed {
+            Ok(change) => change,
+            Err(message) => {
+                self.error(&message);
+                return Ok(1);
+            }
+        };
+        let body = history_body(hourly, daily);
+        let (succeeded, reply) = self.send_with_pipe_fallback(
+            HttpMethod::Put,
+            "/api/v1/history",
+            Some(&body.pretty()),
+        )?;
+        self.print_formatted(&reply);
+        if succeeded {
+            if let Some(note) = history_removal_note(&reply) {
+                let _ = writeln!(self.console.stderr, "{note}");
+            }
+        }
+        let console = &mut *self.console;
+        Ok(change_outcome(succeeded, &reply, &mut *console.stderr))
+    }
+
+    // ---- data remove ----
+
+    fn run_data(&mut self, args: &[String]) -> CliResult {
+        let target = data::Target::this_pc();
+        let backend = self.backend;
+        let send_pipe = |command: &str| backend.send_pipe(command, None);
+        let console = &mut *self.console;
+        let code = data::run_with(
+            args,
+            &target,
+            &mut *console.stdout,
+            &mut *console.stderr,
+            &send_pipe,
+        );
+        Ok(code)
+    }
+
+    // ---- update ----
+
+    fn run_update(&mut self, args: &[String]) -> i32 {
+        let current = update::Version::new(1, 3, 1);
+        let backend = update::RealUpdateBackend;
+        let console = &mut *self.console;
+        update::run_with(
+            args,
+            current,
+            &backend,
+            &mut *console.stdout,
+            &mut *console.stderr,
+        )
+    }
+
+    // ---- api-key / virustotal-key ----
 
     fn run_api_key(&mut self, args: &[String]) -> CliResult {
+        self.run_saved_key(args, false)
+    }
+
+    fn run_virustotal_key(&mut self, args: &[String]) -> CliResult {
+        self.run_saved_key(args, true)
+    }
+
+    fn run_saved_key(&mut self, args: &[String], virustotal: bool) -> CliResult {
         let backend = self.backend;
         let console = &mut *self.console;
         let Console {
@@ -559,20 +1353,31 @@ impl<'a> App<'a> {
             input: &mut **stdin,
             read_hidden: &mut **read_hidden,
         };
-        Ok(api_key::run(args, &mut terminal, &send_pipe))
+        let code = if virustotal {
+            api_key::run_virustotal(args, &mut terminal, &send_pipe)
+        } else {
+            api_key::run(args, &mut terminal, &send_pipe)
+        };
+        Ok(code)
     }
 
     // ---- selftest ----
 
     fn run_self_test(&mut self, args: &[String]) -> CliResult {
-        let limit = get_arg(args, "--limit", Some("256")).unwrap_or_else(|| "256".to_string());
-        let parsed = limit.trim().parse::<i64>().ok();
-        let Some(limit_kb) = parsed.filter(|kb| *kb > 0) else {
-            let _ = writeln!(
-                self.console.stderr,
-                "Error: --limit value '{limit}' is not a positive number"
-            );
-            return Ok(1);
+        let options = match commands::parse_options(args, &["--limit"], &[], &[], 0) {
+            Ok(options) => options,
+            Err(message) => {
+                self.error(&message);
+                return Ok(1);
+            }
+        };
+        let limit_bytes = match commands::try_speed_option(&options, "--limit", false) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => 256 * 1024,
+            Err(message) => {
+                self.error(&message);
+                return Ok(1);
+            }
         };
 
         let backend = self.backend;
@@ -598,10 +1403,7 @@ impl<'a> App<'a> {
             let mut test = SelfTest::new(&service, &probe, &mut *console.stdout, process_name);
             // onl diagnose and the app's bundle pick it up from there.
             test.result_file = Some(std::path::PathBuf::from(diagnose::last_self_test_path()));
-            test.run(
-                limit_kb.wrapping_mul(1024),
-                &CancelToken::default(),
-            )
+            test.run(limit_bytes, &CancelToken::default())
         };
         if installed {
             selftest::remove_ctrl_c_handler();
@@ -619,9 +1421,24 @@ impl<'a> App<'a> {
     // ---- diagnose ----
 
     fn run_diagnose(&mut self, args: &[String]) -> CliResult {
-        let include_apps = has_flag(args, "--include-apps");
-        let output_path = get_arg(args, "--output", None)
-            .or_else(|| get_arg(args, "-o", None))
+        let options = match commands::parse_options(
+            args,
+            &["--output", "-o"],
+            &[],
+            &["--include-apps"],
+            0,
+        ) {
+            Ok(options) => options,
+            Err(message) => {
+                self.error(&message);
+                return Ok(1);
+            }
+        };
+        let include_apps = options.has("--include-apps");
+        let output_path = options
+            .value("--output")
+            .or_else(|| options.value("-o"))
+            .map(str::to_string)
             .unwrap_or_else(diagnose::new_file_name);
         let data_dir = diagnose::service_data_folder();
 
@@ -653,12 +1470,13 @@ impl<'a> App<'a> {
                 Err(reply.body)
             }
         };
+        let sources = BackendSources { backend };
         let result = diagnose::create_bundle(
             &output_path,
             include_apps,
             &data_dir,
             &fetch,
-            &diagnose::RealSources,
+            &sources,
         );
         let console = &mut *self.console;
         match result {
@@ -685,12 +1503,202 @@ impl<'a> App<'a> {
                 for warning in &result.warnings {
                     let _ = writeln!(console.stderr, "Note: {warning}");
                 }
+                for caution in &result.cautions {
+                    let _ = writeln!(console.stderr, "Warning: {caution}");
+                }
                 Ok(0)
             }
             Err(message) => Err(CliError::Io(message)),
         }
     }
 }
+
+/// The diagnose sources the CLI uses: Windows things from the real machine, and the account list,
+/// running services and driver events through the backend (which `MockBackend` keeps empty).
+struct BackendSources<'a> {
+    backend: &'a dyn Backend,
+}
+
+impl<'a> diagnose::DiagnoseSources for BackendSources<'a> {
+    fn windows_build(&self) -> Result<String, String> {
+        diagnose::RealSources.windows_build()
+    }
+    fn memory_integrity(&self) -> Result<String, String> {
+        diagnose::RealSources.memory_integrity()
+    }
+    fn antivirus(&self) -> Result<String, String> {
+        diagnose::RealSources.antivirus()
+    }
+    fn service_events(&self) -> Result<String, String> {
+        diagnose::RealSources.service_events()
+    }
+    fn query_service(&self, name: &str) -> Result<String, String> {
+        self.backend.diagnose_query_service(name)
+    }
+    fn query_service_config(&self, name: &str) -> Result<String, String> {
+        self.backend.diagnose_query_service_config(name)
+    }
+    fn last_self_test_file(&self) -> String {
+        diagnose::RealSources.last_self_test_file()
+    }
+    fn running_services(&self) -> Result<String, String> {
+        self.backend.running_services()
+    }
+    fn accounts(&self) -> Result<Vec<diagnose::LocalAccount>, String> {
+        self.backend.accounts()
+    }
+    fn driver_block_events(&self) -> Result<Vec<diagnose::DriverBlockEvent>, String> {
+        self.backend.driver_block_events()
+    }
+}
+
+/// How many words a command that takes nothing after them has, or None for one that does and reads
+/// the rest itself.
+pub fn words_of_plain_command(args: &[String]) -> Option<usize> {
+    let first = args[0].to_ascii_lowercase();
+    let second = args.get(1).map(|s| s.to_ascii_lowercase());
+    let second_ref = second.as_deref();
+    match (first.as_str(), second_ref) {
+        ("status" | "snapshot" | "processes" | "quotas" | "alerts" | "health" | "resume", _) => Some(1),
+        ("rules", Some("list" | "export" | "missing")) => Some(2),
+        ("groups", Some("list")) => Some(2),
+        ("connections", Some("log")) => Some(2),
+        ("ask", Some("status" | "on" | "off")) => Some(2),
+        ("auto-pause", Some("list" | "status")) => Some(2),
+        ("metered", Some("list")) => Some(2),
+        ("profile" | "profiles", Some("list")) => Some(2),
+        ("pc-limit", Some("show" | "off" | "suggest" | "check")) => Some(2),
+        ("data", Some("remove")) => Some(2),
+        ("history", Some("show")) => Some(2),
+        _ => None,
+    }
+}
+
+
+
+pub fn is_this_pc(base_url: &str) -> bool {
+    let rest = base_url.split("://").nth(1).unwrap_or(base_url);
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(stripped) = authority.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+/// 0 when a change is made and saved, 1 when it was turned down, and 2 when it's in force but the
+/// service couldn't save it. Why goes to stderr.
+pub fn change_outcome(succeeded: bool, body: &str, error: &mut dyn Write) -> i32 {
+    if !succeeded {
+        return 1;
+    }
+    let Some(message) = service_problem(body) else {
+        return 0;
+    };
+    let _ = writeln!(error, "Warning: {message}");
+    2
+}
+
+/// The `notSaved.message` a reply carries, or None when the change was saved (or the reply isn't JSON).
+pub fn service_problem(body: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let problem = value.get("notSaved")?.as_object()?;
+    if let Some(message) = problem.get("message").and_then(|v| v.as_str()) {
+        if !message.trim().is_empty() {
+            return Some(message.to_string());
+        }
+    }
+    let file = problem
+        .get("file")
+        .and_then(|v| v.as_str())
+        .unwrap_or("its file");
+    let reason = problem
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown reason");
+    let kind = problem.get("kind").and_then(|v| v.as_str()).unwrap_or("change");
+    Some(match kind {
+        "quotaUse" => format!(
+            "How much of each data cap is used couldn't be saved to {file}, so a restart would bring back an older count: {reason}"
+        ),
+        "history" => format!(
+            "What apps used couldn't be written to {file}, so the history leaves it out: {reason}"
+        ),
+        "routedTraffic" => format!(
+            "Traffic this PC passes on for other devices doesn't count toward the whole-PC limit, because it couldn't be watched: {reason}"
+        ),
+        _ => format!(
+            "What you changed is in force but couldn't be saved to {file}, so a restart will lose it: {reason}"
+        ),
+    })
+}
+
+pub const DRIVER_PLANNED_BLOCK_TEXT: &str = "Windows recorded that its driver policy would block the WinDivert driver OpenNetLimit uses. Limits keep working while it only records, and its countdown to blocking starts over each time it sees the driver load. Only a PC that gets through the whole countdown (30 days and 250 hours of use) without the driver, or one that already blocks, can refuse it. What to do: https://github.com/SysAdminDoc/OpenNetLimit/blob/main/docs/enterprise-driver-deployment.md#windows-plans-to-block-the-driver";
+
+/// Says in words what `driverBlockWarnedAt` in the status means, while the engine runs, on stderr.
+pub fn note_planned_driver_block(status_json: &str, error: &mut dyn Write) {
+    let Ok(status) = serde_json::from_str::<Value>(status_json) else {
+        return;
+    };
+    if status.get("running") != Some(&Value::Bool(true)) {
+        return;
+    }
+    let warned = matches!(status.get("driverBlockWarnedAt"), Some(Value::String(s)) if !s.is_empty());
+    if warned {
+        let _ = writeln!(error, "Note: {DRIVER_PLANNED_BLOCK_TEXT}");
+    }
+}
+
+/// Says when the connection counts as metered because the user said so, on stderr.
+pub fn note_metered_by_user(status_json: &str, error: &mut dyn Write) {
+    let Ok(status) = serde_json::from_str::<Value>(status_json) else {
+        return;
+    };
+    if let Some(name) = status
+        .get("network")
+        .and_then(|n| n.get("meteredByUser"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        let _ = writeln!(
+            error,
+            "Note: '{name}' counts as metered because you set it. `onl metered remove` goes back to what Windows says."
+        );
+    }
+}
+
+/// Names the other traffic shapers running on the PC and where to turn them off, on stderr.
+pub fn note_traffic_shapers(running_services: &str, error: &mut dyn Write) {
+    for (_, caution) in diagnose::traffic_shapers_in(running_services) {
+        let _ = writeln!(error, "Note: {caution}");
+    }
+}
+
+/// Says when the active profile has its own whole-PC limit, which takes the place of the usual one.
+pub fn note_profile_pc_limit(profiles_json: &str, error: &mut dyn Write) {
+    let Ok(value) = serde_json::from_str::<Value>(profiles_json) else {
+        return;
+    };
+    let active = value
+        .get("profiles")
+        .and_then(|p| p.as_array())
+        .and_then(|list| {
+            list.iter().find(|p| {
+                p.get("isActive").and_then(|v| v.as_bool()) == Some(true)
+                    && p.get("pcLimit").map(|v| !v.is_null()).unwrap_or(false)
+            })
+        });
+    if let Some(profile) = active {
+        if let Some(name) = profile.get("name").and_then(|v| v.as_str()) {
+            let _ = writeln!(
+                error,
+                "Note: the profile {name} is active and has its own whole-PC limit, so this one waits until another profile takes over. `onl profile list` shows it."
+            );
+        }
+    }
+}
+
 
 /// `Process.GetCurrentProcess().ProcessName`: the executable's file name without ".exe".
 pub fn current_process_name() -> String {
@@ -864,6 +1872,14 @@ mod tests {
         pipe: RefCell<Box<dyn FnMut(&str) -> Result<(bool, String), PipeError>>>,
         pipe_calls: RefCell<Vec<String>>,
         pipe_timeouts: RefCell<Vec<Option<Duration>>>,
+        routes: RefCell<Option<Box<dyn Fn(HttpMethod, &str) -> (u16, String)>>>,
+        running_services: Option<String>,
+        accounts: Vec<diagnose::LocalAccount>,
+        driver_events: Vec<diagnose::DriverBlockEvent>,
+        service_config: Option<String>,
+        driver_config: Option<String>,
+        service_state: Option<String>,
+        driver_state: Option<String>,
     }
 
     impl MockBackend {
@@ -878,7 +1894,39 @@ mod tests {
                 })),
                 pipe_calls: RefCell::new(Vec::new()),
                 pipe_timeouts: RefCell::new(Vec::new()),
+                routes: RefCell::new(None),
+                running_services: None,
+                accounts: Vec::new(),
+                driver_events: Vec::new(),
+                service_config: None,
+                driver_config: None,
+                service_state: None,
+                driver_state: None,
             }
+        }
+        fn with_service_config(mut self, text: &str) -> Self {
+            self.service_config = Some(text.to_string());
+            self
+        }
+
+        fn with_routes(
+            self,
+            f: impl Fn(HttpMethod, &str) -> (u16, String) + 'static,
+        ) -> Self {
+            *self.routes.borrow_mut() = Some(Box::new(f));
+            self
+        }
+        fn with_running_services(mut self, text: &str) -> Self {
+            self.running_services = Some(text.to_string());
+            self
+        }
+        fn with_accounts(mut self, accounts: Vec<diagnose::LocalAccount>) -> Self {
+            self.accounts = accounts;
+            self
+        }
+        fn with_driver_events(mut self, events: Vec<diagnose::DriverBlockEvent>) -> Self {
+            self.driver_events = events;
+            self
         }
         fn status(status: u16, body: &str) -> Self {
             Self {
@@ -919,6 +1967,10 @@ mod tests {
             if let Some(err) = &self.http_error {
                 return Err(err.clone());
             }
+            if let Some(routes) = self.routes.borrow().as_ref() {
+                let (status, body) = routes(method, url);
+                return Ok(HttpReply { status, body });
+            }
             Ok(HttpReply {
                 status: self.status,
                 body: self.body.clone(),
@@ -938,6 +1990,29 @@ mod tests {
             self.pipe_calls.borrow_mut().push(command.to_string());
             self.pipe_timeouts.borrow_mut().push(reply_timeout);
             (self.pipe.borrow_mut())(command)
+        }
+        fn running_services(&self) -> Result<String, String> {
+            Ok(self.running_services.clone().unwrap_or_default())
+        }
+        fn accounts(&self) -> Result<Vec<diagnose::LocalAccount>, String> {
+            Ok(self.accounts.clone())
+        }
+        fn driver_block_events(&self) -> Result<Vec<diagnose::DriverBlockEvent>, String> {
+            Ok(self.driver_events.clone())
+        }
+        fn diagnose_query_service(&self, name: &str) -> Result<String, String> {
+            Ok(if name == "WinDivert" {
+                self.driver_state.clone().unwrap_or_default()
+            } else {
+                self.service_state.clone().unwrap_or_default()
+            })
+        }
+        fn diagnose_query_service_config(&self, name: &str) -> Result<String, String> {
+            Ok(if name == "WinDivert" {
+                self.driver_config.clone().unwrap_or_default()
+            } else {
+                self.service_config.clone().unwrap_or_default()
+            })
         }
     }
 
@@ -988,7 +2063,6 @@ mod tests {
     fn no_args_and_unknown_command_exit_one_while_help_exits_zero() {
         for (args, expected) in [
             (vec![], 1),
-            (vec!["bogus"], 1),
             (vec!["help"], 0),
             (vec!["--help"], 0),
             (vec!["-h"], 0),
@@ -997,10 +2071,19 @@ mod tests {
             assert_eq!(r.code, expected, "{args:?}");
             assert!(r.out.starts_with("OpenNetLimit CLI: scriptable bandwidth rule management\n"), "{args:?}");
             assert!(r.out.contains("Usage: onl <command> [options]"));
-            assert!(r.out.ends_with("local Named Pipe automatically)\n"));
+            assert!(r.out.ends_with("Turns update off, in the app too\n"), "{args:?}");
             assert_eq!(r.err, "");
             assert_eq!(r.backend.http_count(), 0);
         }
+        // An unknown command names itself on stderr and prints no usage.
+        let r = run(&["bogus"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 1);
+        assert_eq!(r.out, "");
+        assert_eq!(
+            r.err,
+            "Error: there's no 'bogus' command. Run `onl help` for the ones there are.\n"
+        );
+        assert_eq!(r.backend.http_count(), 0);
     }
 
     #[test]
@@ -1162,13 +2245,15 @@ mod tests {
 
     #[test]
     fn rules_add_validation_errors_go_to_stderr_without_requests() {
-        let cases: [(&[&str], &str); 6] = [
+        let cases: [(&[&str], &str); 8] = [
             (&["rules", "add"], "Error: give --process or --service (one of them)"),
             (&["rules", "add", "--process", "a", "--service", "b"], "Error: give --process or --service (one of them)"),
-            (&["rules", "add", "--process", "a", "--download", "x"], "Error: --download value 'x' is not a valid number"),
-            (&["rules", "add", "--process", "a", "--upload", "x"], "Error: --upload value 'x' is not a valid number"),
+            (&["rules", "add", "--process", "a", "--download", "x"], "Error: --download value 'x' is not a speed. Use a whole number of KB/s, like 1500, or say the unit, like 20Mbps or 2.5MB/s"),
+            (&["rules", "add", "--process", "a", "--upload", "x"], "Error: --upload value 'x' is not a speed. Use a whole number of KB/s, like 1500, or say the unit, like 20Mbps or 2.5MB/s"),
             (&["rules", "add", "--process", "a", "--priority", "x"], "Error: --priority value 'x' isn't Low, Normal or High"),
-            (&["rules", "add", "--process", "a", "--port", "x"], "Error: --port value 'x' is not a valid number"),
+            (&["rules", "add", "--process", "a", "--port", "x"], "Error: --port value 'x' won't do. \"x\" isn't a port. Use one like 443, a range like 27015-27050, or a list like 80, 443, 8000-8100."),
+            (&["rules", "add", "--process", "a", "--bogus", "1"], "Error: there's no --bogus option here. Run `onl help` for the ones there are."),
+            (&["rules", "add", "--process", "a", "--download", "20mb"], "Error: --download value '20mb' could mean bits or bytes. Write 20Mbps for megabits or 2.5MB/s for megabytes"),
         ];
         for (args, expected) in cases {
             let r = run(args, MockBackend::ok("{}"));
@@ -1202,14 +2287,20 @@ mod tests {
     fn rules_add_network_without_name_errors() {
         let r = run(&["rules", "add", "--process", "a", "--network"], MockBackend::ok("{}"));
         assert_eq!(r.code, 1);
-        assert!(r.err.contains("--network needs the network's name"));
+        assert!(r.err.contains("--network needs a value after it"), "{}", r.err);
     }
 
     #[test]
     fn rules_remove_requires_id_and_escapes_it() {
         let r = run(&["rules", "remove"], MockBackend::ok("{}"));
         assert_eq!(r.code, 1);
-        assert_eq!(r.err, "Error: rule ID is required\n");
+        assert_eq!(
+            r.err,
+            "Error: give a rule ID, or --missing for every rule whose program is gone\n"
+        );
+        let r = run(&["rules", "remove", "a", "--missing"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 1);
+        assert_eq!(r.err, "Error: give a rule ID or --missing, not both\n");
         let r = run(&["rules", "delete", "a b/c"], MockBackend::ok("{}"));
         assert_eq!(r.code, 0);
         let calls = r.backend.http_calls.borrow();
@@ -1218,10 +2309,14 @@ mod tests {
     }
 
     #[test]
-    fn rules_unknown_subcommand_prints_usage() {
+    fn rules_unknown_subcommand_names_itself_on_stderr() {
         let r = run(&["rules", "update"], MockBackend::ok("{}"));
         assert_eq!(r.code, 1);
-        assert!(r.out.starts_with("OpenNetLimit CLI:"));
+        assert_eq!(r.out, "");
+        assert_eq!(
+            r.err,
+            "Error: there's no 'rules update' command. Run `onl help` for the ones there are.\n"
+        );
         assert_eq!(r.backend.http_count(), 0);
     }
 
@@ -1258,9 +2353,16 @@ mod tests {
         assert_eq!(calls[0].1, "http://127.0.0.1:47719/api/v1/rules/import?replace=True");
         assert_eq!(calls[0].3.as_deref(), Some(r#"[{"processName":"fromfile"}]"#));
         drop(calls);
-        // --REPLACE is not the flag C# checks (args.Contains("--replace") is case-sensitive).
+        // A mistyped flag is refused instead of silently importing without --replace.
         let r = run(&["rules", "import", file.to_str().unwrap(), "--REPLACE"], MockBackend::ok("{}"));
-        assert_eq!(r.backend.http_calls.borrow()[0].1, "http://127.0.0.1:47719/api/v1/rules/import?replace=False");
+        assert_eq!(r.code, 0);
+        assert_eq!(r.backend.http_calls.borrow()[0].1, "http://127.0.0.1:47719/api/v1/rules/import?replace=True");
+        let r = run(&["rules", "import", file.to_str().unwrap(), "--replce"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("there's no --replce option"));
+        let r = run(&["rules", "import", tmp.join("missing.json").to_str().unwrap()], MockBackend::ok("{}"));
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("there's no file"), "{}", r.err);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -1331,13 +2433,22 @@ mod tests {
     }
 
     #[test]
-    fn stats_unknown_subcommand_prints_usage() {
-        for args in [vec!["stats"], vec!["stats", "weekly"]] {
-            let r = run(&args, MockBackend::ok("{}"));
-            assert_eq!(r.code, 1);
-            assert!(r.out.starts_with("OpenNetLimit CLI:"));
-            assert_eq!(r.backend.http_count(), 0);
-        }
+    fn stats_unknown_subcommand_reports_error_without_request() {
+        let r = run(&["stats"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 1);
+        assert_eq!(r.err, "Error: say which stats: top, hourly or daily.\n");
+        assert_eq!(r.out, "");
+        assert_eq!(r.backend.http_count(), 0);
+        let r = run(&["stats", "weekly"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 1);
+        assert_eq!(r.err, "Error: there are no 'weekly' stats. Use top, hourly or daily.\n");
+        assert_eq!(r.backend.http_count(), 0);
+        let r = run(&["stats", "hourly", "--days", "7"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("there's no --days option here"), "{}", r.err);
+        let r = run(&["stats", "top", "--days", "x"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 1);
+        assert_eq!(r.err, "Error: --days value 'x' is not a whole number above 0\n");
     }
 
     #[test]
@@ -1375,15 +2486,22 @@ mod tests {
         let r = run(&["connections", "open", "--pid", "0123"], MockBackend::ok("[]"));
         assert_eq!(r.code, 0);
         assert_eq!(r.backend.http_calls.borrow()[0].1, "http://127.0.0.1:47719/api/v1/connections/open?pid=123");
-        for bad in ["abc", "-1", "1.5", "", " 5"] {
+        for bad in ["abc", "-1", "1.5", " 5"] {
             let r = run(&["connections", "open", "--pid", bad], MockBackend::ok("[]"));
             assert_eq!(r.code, 1, "{bad:?}");
             assert_eq!(r.err, format!("Error: --pid value '{bad}' is not a process ID\n"));
             assert_eq!(r.backend.http_count(), 0);
         }
+        // An empty --pid value is a missing value.
+        let r = run(&["connections", "open", "--pid", ""], MockBackend::ok("[]"));
+        assert_eq!(r.code, 1);
+        assert_eq!(r.err, "Error: --pid needs a value after it\n");
         let r = run(&["connections", "bogus"], MockBackend::ok("[]"));
         assert_eq!(r.code, 1);
-        assert!(r.out.starts_with("OpenNetLimit CLI:"));
+        assert_eq!(
+            r.err,
+            "Error: there's no 'connections bogus' command. Run `onl help` for the ones there are.\n"
+        );
     }
 
     #[test]
@@ -1439,7 +2557,10 @@ mod tests {
 
         let r = run(&["ask", "maybe"], MockBackend::ok("{}"));
         assert_eq!(r.code, 1);
-        assert!(r.out.starts_with("OpenNetLimit CLI:"));
+        assert_eq!(
+            r.err,
+            "Error: there's no 'ask maybe' command. Run `onl help` for the ones there are.\n"
+        );
     }
 
     #[test]
@@ -1460,7 +2581,7 @@ mod tests {
         assert_eq!(calls[0].0, HttpMethod::Put);
         assert_eq!(
             calls[0].3.as_deref(),
-            Some("{\n  \"downloadBytesPerSecond\": 1048576,\n  \"uploadBytesPerSecond\": 0,\n  \"includeLan\": true\n}")
+            Some("{\n  \"downloadBytesPerSecond\": 1048576,\n  \"uploadBytesPerSecond\": 0,\n  \"includeLan\": true,\n  \"followLine\": false\n}")
         );
         drop(calls);
 
@@ -1481,7 +2602,10 @@ mod tests {
 
         let r = run(&["pc-limit", "bogus"], MockBackend::ok("{}"));
         assert_eq!(r.code, 1);
-        assert!(r.out.starts_with("OpenNetLimit CLI:"));
+        assert_eq!(
+            r.err,
+            "Error: there's no 'pc-limit bogus' command. Run `onl help` for the ones there are.\n"
+        );
     }
 
     #[test]
@@ -1731,7 +2855,7 @@ mod tests {
             assert_eq!(r.code, 1, "{value}");
             assert_eq!(
                 r.err,
-                format!("Error: --limit value '{value}' is not a positive number\n")
+                format!("Error: --limit value '{value}' is not a speed above 0. Use a whole number of KB/s, like 1500, or say the unit, like 20Mbps or 2.5MB/s\n")
             );
             assert_eq!(r.backend.http_count(), 0);
         }
@@ -1868,5 +2992,685 @@ mod tests {
     fn mcp_appears_in_usage() {
         assert!(USAGE.contains("  mcp "));
         assert!(USAGE.contains("Model Context Protocol"));
+    }
+
+    // ---- OpenNetLimit 1.3.1 parity tests ----
+
+    #[test]
+    fn status_notes_planned_block_metered_by_user_and_traffic_shapers() {
+        let status = r#"{"running":true,"driverBlockWarnedAt":"2026-12-20T08:00:00Z","network":{"metered":true,"meteredByUser":"Home WiFi"}}"#;
+        let backend = MockBackend::ok(status)
+            .with_running_services("SERVICE_NAME: Dhcp\nSTATE : 4 RUNNING\nSERVICE_NAME: KNDBWM\nSTATE : 4 RUNNING\n");
+        let r = run(&["status"], backend);
+        assert_eq!(r.code, 0);
+        assert_eq!(r.out, format!("{}\n", pretty_or_raw(status)));
+        assert!(r.err.contains("Note: Windows recorded that its driver policy would block the WinDivert driver"), "{}", r.err);
+        assert!(r.err.contains("docs/enterprise-driver-deployment.md#windows-plans-to-block-the-driver"), "{}", r.err);
+        assert!(r.err.contains("Note: 'Home WiFi' counts as metered because you set it. `onl metered remove` goes back to what Windows says."), "{}", r.err);
+        assert!(r.err.contains("Note: Killer networking is running on this PC."), "{}", r.err);
+        assert!(r.err.contains("Killer Intelligence Center"), "{}", r.err);
+
+        // A paused engine gets no planned-block note, and a status from another PC gets no shaper note.
+        let backend = MockBackend::ok(r#"{"running":false,"driverBlockWarnedAt":"2026-12-20T08:00:00Z","network":{"meteredByUser":"Home"}}"#)
+            .with_running_services("SERVICE_NAME: KNDBWM\n");
+        let r = run_with(&["status"], backend, Some("k"), "http://192.168.1.10:47719", "");
+        assert_eq!(r.code, 0);
+        assert!(!r.err.contains("driver policy"), "{}", r.err);
+        assert!(!r.err.contains("Killer"), "{}", r.err);
+        assert!(r.err.contains("counts as metered because you set it"), "{}", r.err);
+    }
+
+    #[test]
+    fn mutations_that_couldnt_be_saved_warn_and_exit_two() {
+        let body = r#"{"ok":true,"notSaved":{"kind":"change","file":"C:\\ProgramData\\OpenNetLimit\\rules.json","reason":"Access denied.","message":"What you changed is in force but couldn't be saved to C:\\ProgramData\\OpenNetLimit\\rules.json, so a restart will lose it: Access denied."}}"#;
+        let r = run(&["rules", "add", "--process", "steam"], MockBackend::ok(body));
+        assert_eq!(r.code, 2);
+        assert_eq!(
+            r.err,
+            "Warning: What you changed is in force but couldn't be saved to C:\\ProgramData\\OpenNetLimit\\rules.json, so a restart will lose it: Access denied.\n"
+        );
+        let r = run(&["pc-limit", "off"], MockBackend::ok(body));
+        assert_eq!(r.code, 2);
+        assert!(r.err.starts_with("Warning: What you changed is in force"));
+        // Read-only replies carrying notSaved don't fail.
+        let r = run(&["pc-limit"], MockBackend::ok(body));
+        assert_eq!(r.code, 0);
+        assert_eq!(r.err, "");
+        // A reply without the message falls back to the kind's words.
+        let r = run(
+            &["ask", "on"],
+            MockBackend::ok(r#"{"ok":true,"notSaved":{"kind":"change","file":"C:\\x\\ask-mode.json","reason":"Disk full."}}"#),
+        );
+        assert_eq!(r.code, 2);
+        assert_eq!(
+            r.err,
+            "Warning: What you changed is in force but couldn't be saved to C:\\x\\ask-mode.json, so a restart will lose it: Disk full.\n"
+        );
+    }
+
+    #[test]
+    fn rules_add_new_1_3_1_flags_and_port_list() {
+        let r = run(
+            &[
+                "rules", "add", "--process", "steam", "--download", "20 Mbps", "--upload", "2.5 MB/s",
+                "--note", "why", "--scope", "local", "--profile", "default", "--skip-pc-limit",
+                "--each-process", "--include-children", "--publisher", " Valve ",
+                "--port", "80,443,8000-8100", "--hours", "08:00-12:00", "--hours", "13:00-17:00",
+                "--days", "Mon,Wed", "--duration", "4h",
+            ],
+            MockBackend::ok("{}"),
+        );
+        assert_eq!(r.code, 0, "{}", r.err);
+        let calls = r.backend.http_calls.borrow();
+        let body: Value = serde_json::from_str(calls[0].3.as_deref().unwrap()).unwrap();
+        assert_eq!(body["downloadBytesPerSecond"], 2_500_000);
+        assert_eq!(body["uploadBytesPerSecond"], 2_621_440);
+        assert_eq!(body["note"], "why");
+        assert_eq!(body["trafficScope"], "Local");
+        assert_eq!(body["profileName"], "Default");
+        assert_eq!(body["skipPcLimit"], true);
+        assert_eq!(body["limitEachProcess"], true);
+        assert_eq!(body["includeChildren"], true);
+        assert_eq!(body["publisherFilter"], "Valve");
+        assert_eq!(body["remotePortFilter"], "80, 443, 8000-8100");
+        assert_eq!(body["schedule"]["startTime"], "08:00:00");
+        assert_eq!(body["schedule"]["endTime"], "12:00:00");
+        assert_eq!(body["schedule"]["moreHours"][0]["startTime"], "13:00:00");
+        assert_eq!(body["schedule"]["activeDays"], serde_json::json!(["Monday", "Wednesday"]));
+        assert!(body["activeUntil"].as_str().unwrap().contains('T'));
+    }
+
+    #[test]
+    fn rules_explain_and_missing_commands() {
+        let reply = r#"[{"processName":"chrome","decidingRule":"11111111-1111-1111-1111-111111111111","rules":[{"rule":{"id":"11111111-1111-1111-1111-111111111111","name":"Browsers","action":0},"state":"Applies"}]}]"#;
+        let r = run(&["rules", "explain", "--process", "chrome"], MockBackend::ok(reply));
+        assert_eq!(r.code, 0);
+        assert_eq!(r.out, "chrome\n  Decided by \"Browsers\" (limit)\n");
+        assert_eq!(
+            r.backend.http_calls.borrow()[0].1,
+            "http://127.0.0.1:47719/api/v1/rules/explain?process=chrome"
+        );
+        let r = run(&["rules", "explain"], MockBackend::ok("[]"));
+        assert_eq!(r.code, 1);
+        assert_eq!(r.err, "Error: say which program: onl rules explain --process <name>\n");
+        let r = run(&["rules", "explain", "--bogus", "x"], MockBackend::ok("[]"));
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("there's no --bogus option"));
+        let r = run(&["rules", "explain", "--process", "chrome"], MockBackend::status(400, r#"{"error":"bad process"}"#));
+        assert_eq!(r.code, 1);
+        assert_eq!(r.out, "{\n  \"error\": \"bad process\"\n}\n");
+
+        // rules missing looks on this PC only.
+        let r = run_with(
+            &["rules", "missing"],
+            MockBackend::ok("[]"),
+            Some("k"),
+            "http://192.168.1.10:47719",
+            "",
+        );
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("has to point at the service here"), "{}", r.err);
+        assert_eq!(r.backend.http_count(), 0);
+
+        let r = run(&["rules", "missing"], MockBackend::ok("[]"));
+        assert_eq!(r.code, 0);
+        assert_eq!(r.out, "[]\n");
+        let r = run(&["rules", "remove", "--missing"], MockBackend::ok("[]"));
+        assert_eq!(r.code, 0);
+        assert_eq!(r.out, "No rule's program is missing.\n");
+        assert_eq!(r.backend.http_count(), 1);
+    }
+
+    #[test]
+    fn profile_commands_paths_and_bodies() {
+        let r = run(&["profile", "list"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 0);
+        assert_eq!(r.backend.http_calls.borrow()[0].1, "http://127.0.0.1:47719/api/v1/profiles");
+
+        let r = run(&["profile", "use", "Gaming"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 0);
+        let calls = r.backend.http_calls.borrow();
+        assert_eq!(calls[0].0, HttpMethod::Put);
+        assert_eq!(calls[0].1, "http://127.0.0.1:47719/api/v1/profiles/active");
+        assert_eq!(calls[0].3.as_deref(), Some("{\n  \"name\": \"Gaming\"\n}"));
+        drop(calls);
+
+        let r = run(&["profile", "add", "Work"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 0);
+        let calls = r.backend.http_calls.borrow();
+        assert_eq!(calls[0].0, HttpMethod::Post);
+        assert_eq!(calls[0].1, "http://127.0.0.1:47719/api/v1/profiles");
+        assert_eq!(calls[0].3.as_deref(), Some("{\n  \"name\": \"Work\"\n}"));
+        drop(calls);
+
+        let r = run(&["profile", "automatic"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 0);
+        let calls = r.backend.http_calls.borrow();
+        assert_eq!(calls[0].1, "http://127.0.0.1:47719/api/v1/profiles/active");
+        assert_eq!(calls[0].3.as_deref(), Some("{\n  \"automatic\": true\n}"));
+        drop(calls);
+
+        let r = run(
+            &["profile", "when", "My Games", "--program", "steam", "--network", "Home WiFi"],
+            MockBackend::ok("{}"),
+        );
+        assert_eq!(r.code, 0);
+        let calls = r.backend.http_calls.borrow();
+        assert_eq!(calls[0].0, HttpMethod::Put);
+        assert_eq!(calls[0].1, "http://127.0.0.1:47719/api/v1/profiles/My%20Games/triggers");
+        assert_eq!(
+            calls[0].3.as_deref(),
+            Some("{\n  \"programs\": [\n    \"steam\"\n  ],\n  \"networks\": [\n    \"Home WiFi\"\n  ]\n}")
+        );
+        drop(calls);
+
+        let r = run(
+            &["profile", "pc-limit", "Gaming", "--download", "20 Mbps", "--follow-line"],
+            MockBackend::ok("{}"),
+        );
+        assert_eq!(r.code, 0);
+        let calls = r.backend.http_calls.borrow();
+        assert_eq!(calls[0].0, HttpMethod::Put);
+        assert_eq!(calls[0].1, "http://127.0.0.1:47719/api/v1/profiles/Gaming/pc-limit");
+        let body: Value = serde_json::from_str(calls[0].3.as_deref().unwrap()).unwrap();
+        assert_eq!(body["downloadBytesPerSecond"], 2_500_000);
+        assert_eq!(body["followLine"], true);
+        drop(calls);
+
+        let r = run(&["profile", "pc-limit", "Gaming", "--clear"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 0);
+        let calls = r.backend.http_calls.borrow();
+        assert_eq!(calls[0].0, HttpMethod::Delete);
+        assert_eq!(calls[0].1, "http://127.0.0.1:47719/api/v1/profiles/Gaming/pc-limit");
+        drop(calls);
+
+        let r = run(&["profile", "delete", "Gaming"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 0);
+        let calls = r.backend.http_calls.borrow();
+        assert_eq!(calls[0].0, HttpMethod::Delete);
+        assert_eq!(calls[0].1, "http://127.0.0.1:47719/api/v1/profiles/Gaming");
+        drop(calls);
+
+        let r = run(&["profile", "add"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("give a profile name"));
+        let r = run(&["profile", "when", "Gaming"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("give a profile and what switches to it"));
+        let r = run(&["profile", "bogus"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("there's no 'profile bogus' command"));
+        let r = run(&["profile", "add", "a", "b"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("isn't expected here"));
+    }
+
+    #[test]
+    fn backup_and_restore_commands() {
+        let backup_json = r#"{"version":1,"rules":[{"processName":"steam"}]}"#;
+        let r = run(&["backup"], MockBackend::ok(backup_json));
+        assert_eq!(r.code, 0);
+        assert_eq!(r.backend.http_calls.borrow()[0].1, "http://127.0.0.1:47719/api/v1/backup");
+        assert!(r.out.starts_with("{\n  \"version\": 1,"));
+
+        let tmp = std::env::temp_dir().join(format!("onl-cli-backup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let file = tmp.join("setup.json");
+        let r = run(&["backup", file.to_str().unwrap()], MockBackend::ok(backup_json));
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert!(r.out.starts_with("Saved to "), "{}", r.out);
+        let written = std::fs::read_to_string(&file).unwrap();
+        assert!(written.contains("\"processName\": \"steam\""), "{written}");
+
+        let r = run_with(
+            &["restore", "--preview"],
+            MockBackend::ok(r#"{"ok":true}"#),
+            None,
+            DEFAULT_BASE_URL,
+            r#"{"version":1}"#,
+        );
+        assert_eq!(r.code, 0);
+        let calls = r.backend.http_calls.borrow();
+        assert_eq!(calls[0].0, HttpMethod::Post);
+        assert_eq!(calls[0].1, "http://127.0.0.1:47719/api/v1/restore?preview=True");
+        assert_eq!(calls[0].3.as_deref(), Some(r#"{"version":1}"#));
+        drop(calls);
+
+        let r = run(&["restore", file.to_str().unwrap()], MockBackend::ok(r#"{"ok":true}"#));
+        assert_eq!(r.code, 0);
+        assert_eq!(r.backend.http_calls.borrow()[0].1, "http://127.0.0.1:47719/api/v1/restore?preview=False");
+
+        let r = run(&["restore", tmp.join("nope.json").to_str().unwrap(), "--preview"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("there's no file"), "{}", r.err);
+        assert_eq!(r.backend.http_count(), 0);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn metered_commands_add_remove_and_current_network() {
+        let r = run(&["metered", "list"], MockBackend::ok(r#"{"names":[]}"#));
+        assert_eq!(r.code, 0);
+        assert_eq!(r.backend.http_calls.borrow()[0].1, "http://127.0.0.1:47719/api/v1/metered-networks");
+
+        let backend = MockBackend::ok("{}").with_routes(|method, url| {
+            if url.ends_with("/api/v1/metered-networks") {
+                match method {
+                    HttpMethod::Get => (200, r#"{"names":["Home"]}"#.to_string()),
+                    _ => (200, r#"{"names":["Home","My phone"]}"#.to_string()),
+                }
+            } else {
+                (404, "{}".into())
+            }
+        });
+        let r = run(&["metered", "add", "My phone"], backend);
+        assert_eq!(r.code, 0, "{}", r.err);
+        let calls = r.backend.http_calls.borrow();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].0, HttpMethod::Put);
+        let body: Value = serde_json::from_str(calls[1].3.as_deref().unwrap()).unwrap();
+        assert_eq!(body["names"], serde_json::json!(["Home", "My phone"]));
+
+        // Removal ignores case.
+        let backend = MockBackend::ok("{}").with_routes(|method, _| match method {
+            HttpMethod::Get => (200, r#"{"names":["Home WiFi","Office"]}"#.to_string()),
+            _ => (200, "{}".to_string()),
+        });
+        let r = run(&["metered", "remove", "HOME WIFI"], backend);
+        assert_eq!(r.code, 0);
+        let calls = r.backend.http_calls.borrow();
+        let body: Value = serde_json::from_str(calls[1].3.as_deref().unwrap()).unwrap();
+        assert_eq!(body["names"], serde_json::json!(["Office"]));
+
+        // No name: the connected network.
+        let backend = MockBackend::ok("{}").with_routes(|method, url| {
+            if url.ends_with("/api/v1/status") {
+                (200, r#"{"network":{"networkNames":["Office"]}}"#.to_string())
+            } else if method == HttpMethod::Get {
+                (200, r#"{"names":[]}"#.to_string())
+            } else {
+                (200, "{}".to_string())
+            }
+        });
+        let r = run(&["metered", "add"], backend);
+        assert_eq!(r.code, 0, "{}", r.err);
+        let calls = r.backend.http_calls.borrow();
+        assert_eq!(calls.len(), 3);
+        let body: Value = serde_json::from_str(calls[2].3.as_deref().unwrap()).unwrap();
+        assert_eq!(body["names"], serde_json::json!(["Office"]));
+
+        let backend = MockBackend::ok(r#"{"network":{"networkNames":[]}}"#);
+        let r = run(&["metered", "add"], backend);
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("the PC isn't on a network the service can name"), "{}", r.err);
+
+        let r = run(&["metered", "bogus"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("there's no 'metered bogus' command"));
+        let r = run(&["metered", "add", "a", "b"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("isn't expected here"));
+    }
+
+    #[test]
+    fn auto_pause_commands() {
+        let r = run(&["auto-pause", "list"], MockBackend::ok(r#"{"enabled":true,"processes":[]}"#));
+        assert_eq!(r.code, 0);
+        assert_eq!(r.backend.http_calls.borrow()[0].1, "http://127.0.0.1:47719/api/v1/auto-pause");
+
+        let backend = MockBackend::ok("{}").with_routes(|method, _| match method {
+            HttpMethod::Get => (200, r#"{"enabled":false,"processes":["VALORANT-Win64-Shipping.exe"]}"#.to_string()),
+            _ => (200, "{}".to_string()),
+        });
+        let r = run(&["auto-pause", "on"], backend);
+        assert_eq!(r.code, 0, "{}", r.err);
+        let calls = r.backend.http_calls.borrow();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].0, HttpMethod::Put);
+        assert_eq!(calls[1].1, "http://127.0.0.1:47719/api/v1/auto-pause");
+        let body: Value = serde_json::from_str(calls[1].3.as_deref().unwrap()).unwrap();
+        assert_eq!(body["enabled"], true);
+        assert_eq!(body["processes"], serde_json::json!(["VALORANT-Win64-Shipping"]));
+        drop(calls);
+
+        let backend = MockBackend::ok("{}").with_routes(|method, _| match method {
+            HttpMethod::Get => (200, r#"{"enabled":true,"processes":[]}"#.to_string()),
+            _ => (200, "{}".to_string()),
+        });
+        let r = run(&["auto-pause", "add", "game.exe"], backend);
+        assert_eq!(r.code, 0);
+        let body: Value = serde_json::from_str(r.backend.http_calls.borrow()[1].3.as_deref().unwrap()).unwrap();
+        assert_eq!(body["processes"], serde_json::json!(["game"]));
+
+        let backend = MockBackend::ok("{}").with_routes(|method, _| match method {
+            HttpMethod::Get => (200, r#"{"enabled":true,"processes":["game"]}"#.to_string()),
+            _ => (200, "{}".to_string()),
+        });
+        let r = run(&["auto-pause", "remove", "GAME.exe"], backend);
+        assert_eq!(r.code, 0);
+        let body: Value = serde_json::from_str(r.backend.http_calls.borrow()[1].3.as_deref().unwrap()).unwrap();
+        assert_eq!(body["processes"], serde_json::json!([]));
+
+        let r = run(&["auto-pause", "remove"], MockBackend::ok(r#"{"enabled":true,"processes":[]}"#));
+        assert_eq!(r.code, 1);
+        assert_eq!(r.err, "Error: give a process name to remove.\n");
+
+        let r = run(&["auto-pause", "list", "extra"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("isn't expected here"));
+
+        let r = run(&["auto-pause", "set", "ok,bad*name"], MockBackend::ok(r#"{"enabled":true,"processes":[]}"#));
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("'bad*name' can't be a process name"));
+        assert_eq!(r.backend.http_count(), 1);
+    }
+
+    #[test]
+    fn virustotal_key_over_pipe_and_api_key_argument_refused() {
+        let backend = MockBackend::ok("{}").with_pipe(|cmd| {
+            assert_eq!(cmd, r#"SET_VIRUSTOTAL_KEY {"key":"vt-key-0123456789abcdef"}"#);
+            Ok((true, r#"{"ok":true,"message":"Saved the VirusTotal key."}"#.to_string()))
+        });
+        let r = run_with(
+            &["virustotal-key", "set"],
+            backend,
+            None,
+            DEFAULT_BASE_URL,
+            "vt-key-0123456789abcdef\n",
+        );
+        assert_eq!(r.code, 0);
+        assert_eq!(r.out, "Saved the VirusTotal key.\n");
+        assert_eq!(r.backend.http_count(), 0);
+
+        let backend = MockBackend::ok("{}").with_pipe(|cmd| {
+            assert_eq!(cmd, "CLEAR_API_KEY");
+            Ok((true, r#"{"message":"Removed the saved API key."}"#.to_string()))
+        });
+        let r = run_with(&["api-key", "clear"], backend, None, DEFAULT_BASE_URL, "");
+        assert_eq!(r.code, 0);
+        assert_eq!(r.out, "Removed the saved API key.\n");
+
+        // A key on the command line is refused and not echoed.
+        let backend = MockBackend::ok("{}").with_pipe(|_| panic!("nothing should be sent"));
+        let r = run_with(&["api-key", "set", "super-secret-key"], backend, None, DEFAULT_BASE_URL, "");
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("a key isn't taken on the command line"), "{}", r.err);
+        assert!(!r.err.contains("super-secret-key"), "{}", r.err);
+        assert!(r.backend.pipe_calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn connections_close_tcp_only_and_tolerates_already_closed() {
+        let backend = MockBackend::ok("{}").with_routes(|method, url| {
+            if method == HttpMethod::Get && url.contains("/api/v1/connections/open?pid=42") {
+                return (
+                    200,
+                    r#"[
+                        {"protocol":"Tcp","localPort":443,"remotePort":5000,"processId":42},
+                        {"protocol":"Udp","localPort":443,"remotePort":5000,"processId":42},
+                        {"protocol":"Tcp","localPort":8080,"remotePort":5001,"processId":42}
+                    ]"#
+                    .to_string(),
+                );
+            }
+            if method == HttpMethod::Post && url.ends_with("/api/v1/connections/close") {
+                return (200, r#"{"ok":true}"#.to_string());
+            }
+            (404, "{}".into())
+        });
+        let r = run(&["connections", "close", "--pid", "42"], backend);
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert_eq!(r.out, "Closed 2.\n");
+        let calls = r.backend.http_calls.borrow();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[1].0, HttpMethod::Post);
+        assert!(calls[1].3.as_deref().unwrap().contains("\"localPort\": 443"));
+        assert!(calls[2].3.as_deref().unwrap().contains("\"localPort\": 8080"));
+
+        // Only one local port asked for.
+        let backend = MockBackend::ok("{}").with_routes(|method, url| {
+            if method == HttpMethod::Get {
+                (200, r#"[{"protocol":"Tcp","localPort":443},{"protocol":"Tcp","localPort":8080}]"#.to_string())
+            } else if url.ends_with("/api/v1/connections/close") {
+                (400, r#"{"error":"that connection isn't open any more"}"#.to_string())
+            } else {
+                (404, "{}".into())
+            }
+        });
+        let r = run(&["connections", "close", "--pid", "42", "--local-port", "443"], backend);
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert_eq!(r.out, "Closed 1.\n");
+
+        // Any other refusal stops and prints the answer.
+        let backend = MockBackend::ok("{}").with_routes(|method, _| {
+            if method == HttpMethod::Get {
+                (200, r#"[{"protocol":"Tcp","localPort":443}]"#.to_string())
+            } else {
+                (500, r#"{"error":"close failed"}"#.to_string())
+            }
+        });
+        let r = run(&["connections", "close", "--pid", "42"], backend);
+        assert_eq!(r.code, 1);
+        assert!(r.out.contains("close failed"), "{}", r.out);
+
+        let backend = MockBackend::ok("{}").with_routes(|method, _| match method {
+            HttpMethod::Get => (200, r#"[{"protocol":"Udp","localPort":53}]"#.to_string()),
+            _ => (200, "{}".to_string()),
+        });
+        let r = run(&["connections", "close", "--pid", "42"], backend);
+        assert_eq!(r.code, 0);
+        assert_eq!(r.out, "No open TCP connections to close.\n");
+        assert_eq!(r.backend.http_count(), 1);
+
+        let r = run(&["connections", "close"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 1);
+        assert_eq!(r.err, "Error: say whose connections with --pid <id>\n");
+        let r = run(&["connections", "close", "--pid", "42", "--local-port", "x"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 1);
+        assert_eq!(r.err, "Error: --local-port value 'x' is not a port\n");
+        assert_eq!(r.backend.http_count(), 0);
+    }
+
+    #[test]
+    fn ask_metered_history_retention_and_pause_for() {
+        let r = run(&["ask", "metered", "on"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 0);
+        let calls = r.backend.http_calls.borrow();
+        assert_eq!(calls[0].0, HttpMethod::Put);
+        assert_eq!(calls[0].1, "http://127.0.0.1:47719/api/v1/ask");
+        let body: Value = serde_json::from_str(calls[0].3.as_deref().unwrap()).unwrap();
+        assert_eq!(body["askWhenMetered"], true);
+        drop(calls);
+
+        let r = run(&["ask", "metered", "maybe"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 1);
+        assert_eq!(r.err, "Error: say on or off, like `onl ask metered on`.\n");
+
+        let r = run(&["history"], MockBackend::ok(r#"{"hourlyDays":90,"dailyDays":90}"#));
+        assert_eq!(r.code, 0);
+        assert_eq!(r.backend.http_calls.borrow()[0].1, "http://127.0.0.1:47719/api/v1/history");
+        assert_eq!(r.out, "{\n  \"hourlyDays\": 90,\n  \"dailyDays\": 90\n}\n");
+
+        let reply = r#"{"hourlyDays":60,"dailyDays":0,"nextCleanupAt":"2030-01-01T03:00:00Z","previous":{"hourlyDays":90,"dailyDays":90}}"#;
+        let r = run(&["history", "set", "--hourly", "60", "--daily", "keep"], MockBackend::ok(reply));
+        assert_eq!(r.code, 0, "{}", r.err);
+        let calls = r.backend.http_calls.borrow();
+        assert_eq!(calls[0].0, HttpMethod::Put);
+        assert_eq!(calls[0].1, "http://127.0.0.1:47719/api/v1/history");
+        assert_eq!(calls[0].3.as_deref(), Some("{\n  \"hourlyDays\": 60,\n  \"dailyDays\": 0\n}"));
+        drop(calls);
+        assert!(r.err.contains("The next cleanup, after "), "{}", r.err);
+        assert!(r.err.contains("removes hourly history older than 60 days"), "{}", r.err);
+        assert!(r.err.contains("`onl history set --hourly 90`"), "{}", r.err);
+
+        let r = run(&["history", "--keep-hourly", "120"], MockBackend::ok(r#"{"hourlyDays":120,"dailyDays":90}"#));
+        assert_eq!(r.code, 0);
+        assert_eq!(r.backend.http_calls.borrow()[0].3.as_deref(), Some("{\n  \"hourlyDays\": 120\n}"));
+
+        let r = run(&["history", "set", "--hourly", "5"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 1);
+        assert_eq!(r.err, "Error: Hourly history is kept for 30 to 365 days, not 5.\n");
+        let r = run(&["history", "bogus"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("there's no 'history bogus' command"));
+
+        let r = run(
+            &["pause", "--for", "15m"],
+            MockBackend::ok(r#"{"paused":true,"stayPaused":false,"driverLoadedReason":null}"#),
+        );
+        assert_eq!(r.code, 0, "{}", r.err);
+        let calls = r.backend.http_calls.borrow();
+        assert_eq!(calls[0].0, HttpMethod::Post);
+        assert_eq!(calls[0].1, "http://127.0.0.1:47719/api/v1/engine/pause?stay=false&forSeconds=900");
+        drop(calls);
+
+        let r = run(&["pause", "--for", "soon"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("--for value 'soon' isn't valid"), "{}", r.err);
+        assert_eq!(r.backend.http_count(), 0);
+        let r = run(&["pause", "--bogus"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("there's no --bogus option here"));
+    }
+
+    #[test]
+    fn pc_limit_suggest_profile_note_and_check() {
+        let r = run(&["pc-limit", "suggest"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 0);
+        assert_eq!(r.backend.http_calls.borrow()[0].1, "http://127.0.0.1:47719/api/v1/pc-limit/suggestion");
+
+        let backend = MockBackend::ok("{}").with_routes(|_, url| {
+            if url.ends_with("/api/v1/profiles") {
+                (
+                    200,
+                    r#"{"activeProfile":"Gaming","profiles":[{"name":"Gaming","isActive":true,"pcLimit":{"downloadBytesPerSecond":100}}]}"#
+                        .to_string(),
+                )
+            } else {
+                (200, r#"{"downloadBytesPerSecond":0,"uploadBytesPerSecond":0,"includeLan":false}"#.to_string())
+            }
+        });
+        let r = run(&["pc-limit"], backend);
+        assert_eq!(r.code, 0);
+        assert_eq!(
+            r.err,
+            "Note: the profile Gaming is active and has its own whole-PC limit, so this one waits until another profile takes over. `onl profile list` shows it.\n"
+        );
+
+        let r = run_with(
+            &["pc-limit", "check"],
+            MockBackend::ok("{}"),
+            Some("k"),
+            "http://192.168.1.10:47719",
+            "",
+        );
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("measures the PC it runs on"), "{}", r.err);
+        assert_eq!(r.backend.http_count(), 0);
+    }
+
+    #[test]
+    fn diagnose_cli_prints_cautions_and_redacts_accounts_and_notes() {
+        let tmp = std::env::temp_dir().join(format!("onl-cli-diag131-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let zip_path = tmp.join("out.zip");
+        let backend = MockBackend::ok("{}")
+            .with_routes(|_, url| {
+                if url.ends_with("/api/v1/status") {
+                    (
+                        200,
+                        r#"{"running":true,"virusTotalKeyInEnvironment":true,"virusTotalKeySaved":false}"#.to_string(),
+                    )
+                } else if url.ends_with("/api/v1/rules") {
+                    (
+                        200,
+                        r#"[{"processName":"game","processPath":"D:\\\\Profiles\\\\Dana.OFFICE\\\\game.exe","note":"my private note","action":"Limit"}]"#
+                            .to_string(),
+                    )
+                } else {
+                    (200, "{}".to_string())
+                }
+            })
+            .with_running_services("SERVICE_NAME: KNDBWM\nSTATE : 4 RUNNING\n")
+            .with_service_config("SERVICE_NAME: OpenNetLimit\n        BINARY_PATH_NAME   : C:\\Apps\\OpenNetLimit\\OpenNetLimit.Service.exe\n")
+            .with_accounts(vec![
+                diagnose::LocalAccount {
+                    name: Some("OFFICE\\Dana".into()),
+                    profile_folder: None,
+                },
+                diagnose::LocalAccount {
+                    name: None,
+                    profile_folder: Some("Dana.OFFICE".into()),
+                },
+            ])
+            .with_driver_events(vec![diagnose::DriverBlockEvent {
+                time_utc: "2026-12-23T06:29:12.000Z".into(),
+                event_id: 3077,
+                policy_name: Some("Windows Driver Policy".into()),
+                policy_id: Some("{8F9CB695-5D48-48D6-A329-7202B44607E3}".into()),
+                file_path: Some(r"\Device\HarddiskVolume3\Apps\OpenNetLimit\WinDivert64.sys".into()),
+                ours: None,
+            }]);
+        let r = run_with(
+            &["diagnose", "--include-apps", "-o", zip_path.to_str().unwrap()],
+            backend,
+            Some("k"),
+            DEFAULT_BASE_URL,
+            "",
+        );
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert!(r.err.contains("Warning: Killer networking is running on this PC."), "{}", r.err);
+        assert!(r.err.contains("Warning: every account on this PC can read the VirusTotal key in OPENNETLIMIT_VIRUSTOTAL_API_KEY."), "{}", r.err);
+        assert!(r.err.contains("Save the key with `onl virustotal-key set`"), "{}", r.err);
+        assert!(!r.err.contains("Dana"), "{}", r.err);
+        let entries = zip::read_stored_zip(&std::fs::read(&zip_path).unwrap()).unwrap();
+        let get = |name: &str| entries.iter().find(|(n, _)| n == name).map(|(_, d)| String::from_utf8_lossy(d).into_owned());
+        let environment = get("environment.txt").unwrap();
+        assert!(environment.contains("Other traffic shapers: Killer networking"), "{environment}");
+        assert!(environment.contains("WinDivert driver policy mode: blocking"), "{environment}");
+        let blocks = get("driver-block-events.txt").unwrap();
+        assert!(blocks.contains("event 3077  WinDivert64.sys blocked"), "{blocks}");
+        assert!(blocks.contains("file: OpenNetLimit's"), "{blocks}");
+        let rules = get("rules.json").unwrap();
+        assert!(!rules.contains("Dana"), "{rules}");
+        assert!(rules.contains("<user>"), "{rules}");
+        assert!(rules.contains("[OMITTED]"), "{rules}");
+        assert!(!rules.contains("my private note"), "{rules}");
+        let manifest: Value = serde_json::from_str(&get("manifest.json").unwrap()).unwrap();
+        assert_eq!(manifest["cautions"].as_array().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn data_and_update_usage_errors() {
+        let r = run(&["data", "bogus"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 1);
+        assert_eq!(r.err, "Usage: onl data remove\n");
+        let r = run(&["update", "maybe"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 1);
+        assert_eq!(r.err, "Usage: onl update [install]\n");
+        let r = run(&["update", "install", "extra"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 1);
+        assert_eq!(r.err, "Usage: onl update [install]\n");
+    }
+
+    #[test]
+    fn plain_commands_reject_extra_arguments_and_unknown_options() {
+        for args in [
+            vec!["status", "extra"],
+            vec!["rules", "list", "--x"],
+            vec!["ask", "on", "extra"],
+            vec!["pc-limit", "off", "--download", "1"],
+            vec!["resume", "--x"],
+            vec!["history", "show", "extra"],
+        ] {
+            let r = run(&args, MockBackend::ok("{}"));
+            assert_eq!(r.code, 1, "{args:?}");
+            assert!(!r.err.is_empty(), "{args:?}");
+            assert_eq!(r.out, "", "{args:?}");
+            assert_eq!(r.backend.http_count(), 0, "{args:?}");
+        }
     }
 }
