@@ -815,6 +815,7 @@ fn ask_mode_and_answers() {
     backend.set_ask_status(AskStatus {
         enabled: false,
         pending: vec![prompt],
+        ..Default::default()
     });
 
     let read = router.handle(req("GET", "/api/v1/ask", "", "", None));

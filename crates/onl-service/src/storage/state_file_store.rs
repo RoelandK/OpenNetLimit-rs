@@ -628,10 +628,20 @@ impl StateFileStore {
         })
     }
 
+    /// Saves "Also ask on metered connections" alone (1.3.1), keeping the on/off switch as it is.
+    pub fn save_ask_when_metered(&self, gate: &AskGate, on: bool) -> AskStatus {
+        let enabled = self.saved_ask_mode.lock().enabled;
+        self.save_ask_mode_file(gate, AskModeFile {
+            enabled,
+            ask_when_metered: on,
+        })
+    }
+
     /// Saves both Ask mode settings, turning the gate on or off as `enabled` says.
     pub fn save_ask_mode_file(&self, gate: &AskGate, file: AskModeFile) -> AskStatus {
         let _save_guard = self.save_lock.lock();
         gate.set_enabled(file.enabled);
+        gate.set_ask_when_metered(file.ask_when_metered);
         let temp = with_suffix(&self.ask_mode_path, ".tmp");
         let result = (|| -> io::Result<()> {
             if let Some(dir) = self.ask_mode_path.parent() {
@@ -1042,11 +1052,25 @@ struct QuotaEntry {
     #[serde(serialize_with = "serialize_quota_period", deserialize_with = "deserialize_quota_period")]
     period: QuotaPeriod,
     period_start: NaiveDate,
+    /// The rule's reset day when the period started (1.3.1); older files count as the 1st.
+    #[serde(default = "default_quota_reset_day")]
+    reset_day: i32,
+    /// When the count began, in local time; older files start now.
+    #[serde(default = "default_quota_counting_since")]
+    counting_since: chrono::DateTime<chrono::Local>,
     used_bytes: i64,
     is_exceeded: bool,
     used_up_at_limit_bytes: i64,
     warning_notified: bool,
     exceeded_notified: bool,
+}
+
+fn default_quota_reset_day() -> i32 {
+    1
+}
+
+fn default_quota_counting_since() -> chrono::DateTime<chrono::Local> {
+    chrono::Local::now()
 }
 
 impl Default for QuotaEntry {
@@ -1058,6 +1082,8 @@ impl Default for QuotaEntry {
             service_name: None,
             period: QuotaPeriod::Daily,
             period_start: NaiveDate::default(),
+            reset_day: 1,
+            counting_since: chrono::Local::now(),
             used_bytes: 0,
             is_exceeded: false,
             used_up_at_limit_bytes: 0,
@@ -1076,6 +1102,8 @@ impl QuotaEntry {
             service_name: saved.service_name,
             period: saved.period,
             period_start: saved.period_start,
+            reset_day: saved.reset_day,
+            counting_since: saved.counting_since,
             used_bytes: saved.used_bytes,
             is_exceeded: saved.is_exceeded,
             used_up_at_limit_bytes: saved.used_up_at_limit_bytes,
@@ -1092,6 +1120,8 @@ impl QuotaEntry {
             service_name: self.service_name,
             period: self.period,
             period_start: self.period_start,
+            reset_day: self.reset_day,
+            counting_since: self.counting_since,
             used_bytes: self.used_bytes,
             is_exceeded: self.is_exceeded,
             used_up_at_limit_bytes: self.used_up_at_limit_bytes,

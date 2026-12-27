@@ -876,6 +876,7 @@ pub fn ask_limit_answer_unit(
         choice: onl_core::models::AskChoice::Limit,
         download_bytes_per_second: down,
         upload_bytes_per_second: up,
+        ..onl_core::models::AskAnswer::default()
     })
 }
 

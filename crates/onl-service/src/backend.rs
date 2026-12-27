@@ -205,6 +205,10 @@ pub trait ServiceBackend: Send + Sync {
     fn set_ask_mode(&self, _enabled: bool) -> Result<AskStatus, BackendError> {
         Err(BackendError::unavailable("engine control unavailable"))
     }
+    /// Turns "Also ask on metered connections" on or off (OpenNetLimit 1.3.1).
+    fn set_ask_when_metered(&self, _on: bool) -> Result<AskStatus, BackendError> {
+        Err(BackendError::unavailable("engine control unavailable"))
+    }
     fn answer_ask(&self, _answer: AskAnswer) -> Result<AskStatus, BackendError> {
         Err(BackendError::unavailable("engine control unavailable"))
     }
@@ -518,15 +522,20 @@ pub trait ServiceBackend: Send + Sync {
             }
             "ASK" => to_json(&self.ask_status()),
             "SET_ASK_MODE" => {
-                let enabled = match parse_ask_mode_request(payload).map_err(BackendError::invalid)? {
-                    Some(enabled) => enabled,
-                    None => {
-                        return Err(BackendError::invalid(
-                            "say whether Ask mode is on: {\"enabled\": true} or {\"enabled\": false}",
-                        ))
-                    }
-                };
-                to_json(&self.set_ask_mode(enabled)?)
+                let request = parse_ask_mode_request(payload).map_err(BackendError::invalid)?;
+                if request.enabled.is_none() && request.ask_when_metered.is_none() {
+                    return Err(BackendError::invalid(
+                        "say whether Ask mode is on: {\"enabled\": true} or {\"enabled\": false}",
+                    ));
+                }
+                if let Some(enabled) = request.enabled {
+                    self.set_ask_mode(enabled)?;
+                }
+                if let Some(on) = request.ask_when_metered {
+                    to_json(&self.set_ask_when_metered(on)?)
+                } else {
+                    to_json(&self.ask_status())
+                }
             }
             "ASK_ANSWER" => {
                 let answer = match parse_ask_answer(payload).map_err(BackendError::invalid)? {
@@ -641,22 +650,36 @@ pub(crate) fn parse_api_key_request(payload: &str) -> Result<Option<String>, Str
 }
 
 /// Parses `{"enabled": bool}` with field names in any case (as `AskModeRequest` uses AnyCase).
-pub(crate) fn parse_ask_mode_request(payload: &str) -> Result<Option<bool>, String> {
+/// The fields of a `PUT /api/v1/ask` or `SET_ASK_MODE` body. 1.3.1 adds `askWhenMetered` beside
+/// `enabled`; either may be sent alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AskModeRequest {
+    pub enabled: Option<bool>,
+    pub ask_when_metered: Option<bool>,
+}
+
+pub(crate) fn parse_ask_mode_request(payload: &str) -> Result<AskModeRequest, String> {
     let value: serde_json::Value = serde_json::from_str(payload).map_err(|e| serde_json_error(&e))?;
     let map = match value {
-        serde_json::Value::Null => return Ok(None),
+        serde_json::Value::Null => return Ok(AskModeRequest::default()),
         serde_json::Value::Object(map) => map,
         _ => return Err("invalid JSON: expected a JSON object".to_string()),
     };
-    let field = map
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case("enabled"))
-        .map(|(_, value)| value);
-    match field {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(serde_json::Value::Bool(value)) => Ok(Some(*value)),
-        Some(_) => Err("invalid JSON: enabled must be true or false".to_string()),
-    }
+    let flag = |name: &str| -> Result<Option<bool>, String> {
+        match map
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value)
+        {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::Bool(value)) => Ok(Some(*value)),
+            Some(_) => Err(format!("invalid JSON: {name} must be true or false")),
+        }
+    };
+    Ok(AskModeRequest {
+        enabled: flag("enabled")?,
+        ask_when_metered: flag("askWhenMetered")?,
+    })
 }
 
 /// Parses an `AskAnswer` with field names in any case.
@@ -855,6 +878,7 @@ impl InMemoryBackend {
         *self.open_connections.write() = connections;
     }
     pub fn set_ask_status(&self, status: AskStatus) {
+        self.ask_when_metered.store(status.ask_when_metered, Ordering::SeqCst);
         *self.ask_status.write() = status;
     }
     pub fn set_pc_limit_value(&self, limit: WholePcLimit) {
@@ -1086,6 +1110,17 @@ impl ServiceBackend for InMemoryBackend {
         }
         let mut status = self.ask_status.write();
         status.enabled = enabled;
+        Ok(status.clone())
+    }
+
+    fn set_ask_when_metered(&self, on: bool) -> Result<AskStatus, BackendError> {
+        if !self.engine_control.load(Ordering::SeqCst) {
+            return Err(BackendError::unavailable("engine control unavailable"));
+        }
+        self.ask_when_metered.store(on, Ordering::SeqCst);
+        let mut status = self.ask_status.write();
+        status.ask_when_metered = on;
+        status.on_for_metered = on && status.enabled;
         Ok(status.clone())
     }
 

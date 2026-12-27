@@ -419,6 +419,7 @@ impl RuleDraft {
             on_exceeded: self.quota_action,
             throttle_bytes_per_second: throttle,
             warning_percent: old_quota.map(|q| q.warning_percent).unwrap_or(DEFAULT_WARNING_PERCENT),
+            reset_day: old_quota.map(|q| q.reset_day).unwrap_or(1),
         });
         Ok(rule)
     }
@@ -1187,6 +1188,7 @@ mod tests {
             on_exceeded: QuotaAction::Block,
             throttle_bytes_per_second: 4096,
             warning_percent: 90,
+            reset_day: 1,
         });
         rule.metered_only = true;
         rule.network_names = Some(vec!["Home WiFi".into(), "Cafe".into()]);
@@ -1488,7 +1490,7 @@ mod tests {
             }]),
             active_days: None,
         });
-        rule.quota = Some(QuotaConfig { limit_bytes: 2_000_000_000, period: QuotaPeriod::Monthly, on_exceeded: QuotaAction::Throttle, throttle_bytes_per_second: 10 * 1024, warning_percent: 80 });
+        rule.quota = Some(QuotaConfig { limit_bytes: 2_000_000_000, period: QuotaPeriod::Monthly, on_exceeded: QuotaAction::Throttle, throttle_bytes_per_second: 10 * 1024, warning_percent: 80, reset_day: 1 });
         let draft = RuleDraft::from_rule(&rule);
         assert_eq!(draft.note, "Keep downloads after five");
         assert_eq!(draft.traffic_scope, TrafficScope::Internet);

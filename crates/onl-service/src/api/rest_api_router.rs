@@ -389,20 +389,27 @@ impl RestApiRouter {
     }
 
     fn set_ask_mode(&self, body: &str) -> RestApiResponse {
-        let enabled = match parse_ask_mode_request(body) {
-            Ok(Some(enabled)) => enabled,
-            Ok(None) => {
-                return RestApiResponse::error(
-                    400,
-                    "say whether Ask mode is on: {\"enabled\": true} or {\"enabled\": false}",
-                )
-            }
+        let request = match parse_ask_mode_request(body) {
+            Ok(request) => request,
             Err(message) => return RestApiResponse::error(400, message),
         };
-        match self.backend.set_ask_mode(enabled) {
-            Ok(status) => RestApiResponse::json(200, &status),
-            Err(e) => error_response(e),
+        if request.enabled.is_none() && request.ask_when_metered.is_none() {
+            return RestApiResponse::error(
+                400,
+                "say whether Ask mode is on: {\"enabled\": true} or {\"enabled\": false}",
+            );
         }
+        if let Some(enabled) = request.enabled {
+            if let Err(e) = self.backend.set_ask_mode(enabled) {
+                return error_response(e);
+            }
+        }
+        if let Some(on) = request.ask_when_metered {
+            if let Err(e) = self.backend.set_ask_when_metered(on) {
+                return error_response(e);
+            }
+        }
+        RestApiResponse::json(200, &self.backend.ask_status())
     }
 
     fn answer_ask(&self, body: &str) -> RestApiResponse {

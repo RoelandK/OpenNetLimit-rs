@@ -401,7 +401,10 @@ fn admin_command_round_trips() {
     }
     assert_eq!(client.call("QUOTAS"), "[]");
     assert_eq!(client.call("CONNECTION_LOG"), "[]");
-    assert_eq!(client.call("ASK"), r#"{"enabled":false,"pending":[]}"#);
+    assert_eq!(
+        client.call("ASK"),
+        r#"{"enabled":false,"askWhenMetered":false,"onForMetered":false,"pending":[]}"#
+    );
     assert_eq!(client.call("CONNECTIONS"), "[]");
     assert_eq!(client.call("CONNECTIONS chrome"), r#"{"error":"give a process ID, or nothing for every process"}"#);
     assert_eq!(client.call("PLUGINS"), "[]");
@@ -415,6 +418,7 @@ fn admin_command_round_trips() {
     backend.set_ask_status(AskStatus {
         enabled: false,
         pending: vec![prompt],
+        ..Default::default()
     });
     let reply = client.call(r#"SET_ASK_MODE {"Enabled":true}"#);
     let value: serde_json::Value = serde_json::from_str(&reply).unwrap();

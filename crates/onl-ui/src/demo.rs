@@ -114,7 +114,7 @@ impl DemoService {
                 name: "Backups".into(),
                 process_name: Some("OneDrive".into()),
                 upload_bytes_per_second: kb(512),
-                quota: Some(QuotaConfig { limit_bytes: gb(2), period: QuotaPeriod::Daily, on_exceeded: QuotaAction::Throttle, throttle_bytes_per_second: kb(64), warning_percent: 80 }),
+                quota: Some(QuotaConfig { limit_bytes: gb(2), period: QuotaPeriod::Daily, on_exceeded: QuotaAction::Throttle, throttle_bytes_per_second: kb(64), warning_percent: 80, reset_day: 1 }),
                 id: onedrive_id,
                 ..BandwidthRule::default()
             },
@@ -353,6 +353,9 @@ impl DemoService {
             packets_sent: 9_000_000,
             packets_blocked: 1204,
             started_at: self.started_at,
+            problem: None,
+            stats_retention_days: 90,
+            stats_hourly_retention_days: 90,
         }
     }
 
@@ -565,7 +568,11 @@ impl DemoService {
     }
 
     fn ask_status(&self) -> AskStatus {
-        AskStatus { enabled: self.ask_enabled, pending: self.pending.clone() }
+        AskStatus {
+            enabled: self.ask_enabled,
+            pending: self.pending.clone(),
+            ..AskStatus::default()
+        }
     }
 
     fn order_above(&self, process_name: &str, process_path: Option<&str>) -> i32 {
@@ -946,7 +953,13 @@ mod tests {
 
         let ask: AskStatus = serde_json::from_str(&demo.execute("ASK")).unwrap();
         let prompt = &ask.pending[0];
-        let answer = AskAnswer { id: prompt.id, choice: AskChoice::Limit, download_bytes_per_second: 2048, upload_bytes_per_second: 0 };
+        let answer = AskAnswer {
+            id: prompt.id,
+            choice: AskChoice::Limit,
+            download_bytes_per_second: 2048,
+            upload_bytes_per_second: 0,
+            ..AskAnswer::default()
+        };
         let after: AskStatus = serde_json::from_str(&demo.execute(&format!("ASK_ANSWER {}", serde_json::to_string(&answer).unwrap()))).unwrap();
         assert!(after.pending.is_empty());
         let rules: Vec<BandwidthRule> = serde_json::from_str(&demo.execute("RULES")).unwrap();

@@ -407,10 +407,13 @@ impl EngineHost {
 
     fn on_network_changed(&self) {
         let network = self.network.current();
+        let metered = network.as_ref().is_some_and(|n| n.metered);
+        // "Also ask on metered connections" follows the connection's metered flag (1.3.1).
+        self.ask_gate.set_metered(metered);
         eprintln!(
             "The network changed: {} connected, metered {}",
             network.as_ref().map_or(0, |n| n.network_names.len()),
-            network.as_ref().is_some_and(|n| n.metered)
+            metered
         );
         self.rule_engine.set_network(network);
         self.reconciler.reconcile_after_rule_change();
@@ -480,7 +483,10 @@ impl EngineHost {
         if let Some(metered) = self.state_store.load_json_section("metered-networks.json", "metered-networks") {
             *self.raw_metered_networks.write() = metered;
         }
-        self.rule_engine.set_network(self.network.current());
+        let network = self.network.current();
+        self.ask_gate
+            .set_metered(network.as_ref().is_some_and(|n| n.metered));
+        self.rule_engine.set_network(network);
         self.state_store.load_ask_mode(Some(&self.ask_gate));
         let plugins = self.plugin_manager.reload();
         eprintln!("Loaded {} plugins", plugins.len());
@@ -1077,6 +1083,11 @@ impl ServiceBackend for EngineHost {
         Ok(self.state_store.save_ask_mode(&self.ask_gate, enabled))
     }
 
+    fn set_ask_when_metered(&self, on: bool) -> Result<AskStatus, BackendError> {
+        self.ask_gate.set_ask_when_metered(on);
+        Ok(self.state_store.save_ask_when_metered(&self.ask_gate, on))
+    }
+
     fn answer_ask(&self, answer: AskAnswer) -> Result<AskStatus, BackendError> {
         // One answer at a time: two clients answering the same prompt both found it waiting.
         let _guard = self.ask_answer_lock.lock();
@@ -1094,6 +1105,11 @@ impl ServiceBackend for EngineHost {
         let rule = AskRules::rule_for(&prompt, &answer).map_err(BackendError::invalid)?;
         self.rule_engine.add_rule(rule).map_err(|e| BackendError::invalid(e.0))?;
         self.ask_gate.resolve(answer.id, false);
+        // Other waiting prompts the new rule already covers (a publisher's other updaters, a
+        // wildcard folder...) are answered by it too, instead of waiting on (1.3.1).
+        let rule_engine = &self.rule_engine;
+        self.ask_gate
+            .resolve_covered(|name, path| rule_engine.has_rule_for_family(name, path, None, None));
         eprintln!("Ask mode: {} answered {:?}", prompt.process_name, answer.choice);
         Ok(self.ask_gate.status())
     }

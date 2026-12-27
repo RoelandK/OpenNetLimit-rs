@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 pub type TokenCheckFn = Arc<dyn Fn(u32) -> TokenCheck + Send + Sync>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Policy {
     download: i64,
     upload: i64,
@@ -22,6 +22,10 @@ struct Policy {
     each_process: bool,
     /// The rule leaves the process out of the whole-PC limit.
     skip_pc_limit: bool,
+    /// Key of the budget the processes of one app share (`None` = this process alone).
+    shared_by: Option<String>,
+    /// Slowdown from a used-up data cap, kept apart from the app's own rates (0 = none).
+    quota_throttle: i64,
 }
 
 impl Policy {
@@ -33,6 +37,22 @@ impl Policy {
             priority: TrafficPriority::Normal,
             each_process: false,
             skip_pc_limit: false,
+            shared_by: None,
+            quota_throttle: 0,
+        }
+    }
+
+    /// Only a used-up data cap's slowdown applies (no rate rule for the process).
+    fn throttle_only(bytes_per_second: i64, shared_by: Option<String>) -> Self {
+        Self {
+            download: 0,
+            upload: 0,
+            drop: false,
+            priority: TrafficPriority::Normal,
+            each_process: false,
+            skip_pc_limit: false,
+            shared_by,
+            quota_throttle: bytes_per_second.max(0),
         }
     }
 }
@@ -147,7 +167,7 @@ impl RuleReconciler {
                 continue;
             }
             if let Some(policy) = self.policy_for(process_id, &name, path.as_deref(), &inner.used_up_quotas) {
-                Self::enforce(&self.rate_limiter, process_id, policy);
+                Self::enforce(&self.rate_limiter, process_id, &policy);
             } else {
                 self.rate_limiter.remove_limit(process_id);
                 inner.applied.remove(&process_id);
@@ -230,19 +250,34 @@ impl RuleReconciler {
         process_path: Option<&str>,
         policy: Policy,
     ) {
-        Self::enforce(rate_limiter, process_id, policy);
+        Self::enforce(rate_limiter, process_id, &policy);
         inner
             .applied
             .insert(process_id, (process_name.to_string(), process_path.map(str::to_string)));
     }
 
-    fn enforce(rate_limiter: &ProcessRateLimiter, process_id: u32, policy: Policy) {
+    fn enforce(rate_limiter: &ProcessRateLimiter, process_id: u32, policy: &Policy) {
         if policy.drop {
             rate_limiter.block(process_id);
-        } else {
-            rate_limiter.set_limit(process_id, policy.download, policy.upload);
-            rate_limiter.set_priority(process_id, policy.priority);
+            return;
         }
+        // An app's processes share its rate limit and one whole-PC share (`shared_by`); rules
+        // that give each process the whole limit, host programs and services pass `None`.
+        rate_limiter.set_limit_shared(
+            process_id,
+            policy.download,
+            policy.upload,
+            policy.shared_by.as_deref(),
+        );
+        rate_limiter.set_priority(process_id, policy.priority);
+        rate_limiter.set_skips_pc_limit(process_id, policy.skip_pc_limit);
+        // A used-up data cap's slowdown is charged on top of the app's own rates, in its own
+        // shared budget, so raising the cap or a new period lifts it without touching them.
+        rate_limiter.set_quota_throttle_shared(
+            process_id,
+            policy.quota_throttle,
+            policy.shared_by.as_deref(),
+        );
     }
 
     /// What the process gets: a used-up quota that blocks wins, then the tighter of its limit
@@ -273,6 +308,12 @@ impl RuleReconciler {
         }
         let head = self.head_of(process_id);
         let mut policy = self.rule_limit_for(process_id, process_name, process_path, services.as_deref(), head.as_ref());
+        // A child program that follows its parent's rule shares the parent's app budget.
+        let app_key = head
+            .as_ref()
+            .map(|h| h.name.to_ascii_lowercase())
+            .unwrap_or_else(|| process_name.to_ascii_lowercase());
+        let mut quota_throttle = 0_i64;
         for rule in used_up_quotas {
             if !rule.covers(process_name, process_path, services.as_deref(), head.as_ref()) {
                 continue;
@@ -281,7 +322,19 @@ impl RuleReconciler {
             if quota.on_exceeded == QuotaAction::Block {
                 return Some(Policy::blocked());
             }
-            policy = throttle(policy, quota.throttle_bytes_per_second);
+            if quota.throttle_bytes_per_second > 0 {
+                quota_throttle = if quota_throttle > 0 {
+                    quota_throttle.min(quota.throttle_bytes_per_second)
+                } else {
+                    quota.throttle_bytes_per_second
+                };
+            }
+        }
+        if quota_throttle > 0 {
+            match &mut policy {
+                Some(current) => current.quota_throttle = quota_throttle,
+                None => policy = Some(Policy::throttle_only(quota_throttle, Some(app_key))),
+            }
         }
         policy
     }
@@ -316,6 +369,12 @@ impl RuleReconciler {
         };
         let each_process = rule.limit_each_process
             || crate::rules::rule_engine::is_host_program(process_name, process_path);
+        // Processes of one app share a budget keyed by the app's name (a child program shares
+        // its parent's), except where each process gets the whole limit to itself.
+        let shared_by = (!each_process).then(|| {
+            head.map(|h| h.name.to_ascii_lowercase())
+                .unwrap_or_else(|| process_name.to_ascii_lowercase())
+        });
         if download > 0
             || upload > 0
             || rule.traffic_priority != TrafficPriority::Normal
@@ -328,6 +387,8 @@ impl RuleReconciler {
                 priority: rule.traffic_priority,
                 each_process,
                 skip_pc_limit: rule.skip_pc_limit,
+                shared_by,
+                quota_throttle: 0,
             })
         } else {
             None
@@ -373,34 +434,8 @@ fn inputs(
         .collect()
 }
 
-fn throttle(policy: Option<Policy>, bytes_per_second: i64) -> Option<Policy> {
-    if bytes_per_second <= 0 {
-        return policy;
-    }
-    match policy {
-        None => Some(Policy {
-            download: bytes_per_second,
-            upload: bytes_per_second,
-            drop: false,
-            priority: TrafficPriority::Normal,
-            each_process: false,
-            skip_pc_limit: false,
-        }),
-        Some(current) => Some(Policy {
-            download: tighter(current.download, bytes_per_second),
-            upload: tighter(current.upload, bytes_per_second),
-            ..current
-        }),
-    }
-}
-
-fn tighter(limit: i64, throttle: i64) -> i64 {
-    if limit > 0 {
-        limit.min(throttle)
-    } else {
-        throttle
-    }
-}
+// (Quota throttles are carried in `Policy::quota_throttle` and applied as a separate shared
+// budget by `enforce`, so they no longer fold into an app's own rates.)
 
 fn is_same_process(holder: &(String, Option<String>), process_name: &str, process_path: Option<&str>) -> bool {
     holder.0.eq_ignore_ascii_case(process_name)

@@ -307,6 +307,7 @@ fn quotas_file_accepts_csharp_format_and_saves_string_enums() {
         on_exceeded: QuotaAction::Block,
         throttle_bytes_per_second: 0,
         warning_percent: 80,
+        reset_day: 1,
     });
     engine.add_rule(rule).unwrap();
     tracker.update();

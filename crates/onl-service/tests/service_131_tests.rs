@@ -128,7 +128,7 @@ fn backup_contains_the_setup_and_no_secrets_or_history() {
             upload_bytes_per_second: 0,
             include_lan: false,
         });
-    backend.set_ask_status(AskStatus { enabled: true, pending: vec![] });
+    backend.set_ask_status(AskStatus { enabled: true, pending: vec![], ..Default::default() });
     backend.set_history_retention_value(onl_core::models::HistoryRetention {
         hourly_days: 30,
         daily_days: 0,
