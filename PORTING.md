@@ -32,7 +32,7 @@ cargo build --release --workspace
 | `crates/onl-ui` | `OpenNetLimit.UI` | Complete desktop app on eframe/egui 0.38 + egui_plot + rfd: real-time table with inline limits/Block/priority, connections, Ask mode, whole-PC limit card, rules editor + alerts, history charts + CSV export, settings (pause for games, diagnose, update toggle, language, theme), first-run wizard, demo fallback, pinned ("sticky") processes that stay at the top in pin order plus a whole-overview "Pin list" freeze (saved in `process-pins.txt` / `process-list-pin.txt`; explicit column sorts still apply and keep pinned apps on top), notification-area icon (the original OpenNetLimit.ico, also set as the window/taskbar icon) with minimize-to-tray, Show / Pause / Resume / Stay paused / Exit menu and live tooltips; tests cover the pure view-model logic |
 | `crates/onl-mcp` | (new) | MCP server for AI agents: 26 tools, 5 resources, 4 prompts; legacy handshake revisions `2024-11-05`..`2025-11-25` and stateless `2026-07-28` (`server/discover`, per-request `_meta`, `resultType`, HTTP header validation `-32020`/`-32022`). Served over stdio by `onl mcp` (proxies to the service's `/mcp`, falling back to the CLI's REST/pipe transport for services without `/mcp`) and over Streamable HTTP by the service's `POST /mcp`. Security: loopback (`127.0.0.1`/`::1`) requests need no token; all other clients must send the API key token (Bearer or `X-OpenNetLimit-Key`) on every call; 401 carries `WWW-Authenticate: Bearer`, 403 when no key is configured. See `docs/mcp.md` |
 
-Tests: **695 passing** (`cargo test --workspace`).
+Tests: **698 passing** (`cargo test --workspace`).
 
 ## Compatibility notes
 
@@ -57,8 +57,10 @@ Tests: **695 passing** (`cargo test --workspace`).
   `netsh http add sslcert` TLS termination); plain HTTP loopback and remote HTTP work.
 - **UI:** tray balloon notifications and single-instance guard are not implemented (the tray
   icon itself, minimize-to-tray, tooltips and the Show/Pause/Resume/Stay paused/Exit menu are);
-  diagnostics bundle is a JSON file rather than a zip; update check shells out to PowerShell and
-  is manual/6-hourly; the tray icon uses the generic Windows application icon.
+  diagnostics bundle is a JSON file rather than a zip; the update check asks this repository's
+  GitHub releases (`RoelandK/OpenNetLimit-rs`, not the original project's) through PowerShell
+  once a day and only offers a newer tag (cached answers from the original repository are
+  ignored); the tray icon uses the generic Windows application icon.
 - **Service:** the C# `RunPipeServer` crash-restart backoff and the driver signature-expiry
   check are not ported (WinDivert preflight covers driver/signing failures); maintenance runs
   even if the interceptor fails to start (keeps stats/quotas/alerts alive); logging uses
