@@ -71,7 +71,7 @@
         </div>
         <div class="fact">
           <dt>Tests &amp; languages</dt>
-          <dd>921 automated tests; UI in English, Español and 简体中文</dd>
+          <dd>1108 automated tests; UI in English, Español and 简体中文</dd>
         </div>
       </dl>
     </div>
@@ -122,11 +122,15 @@
         </article>
         <article class="feature">
           <h3>Shared app limits and fair pacing</h3>
-          <p>Processes of one program share its limit, its whole-PC share and any used-up data cap's slowdown; a rule can also include the programs a program starts. Per-process limits stay separate for host programs such as Java, and the packet scheduler paces flows fairly with wire-size whole-PC accounting. Domain rules follow TLS SNI names as well as DNS.</p>
+          <p>Processes of one program share its limit, its whole-PC share and any used-up data cap's slowdown; a rule can also include the programs a program starts. Per-process limits stay separate for host programs such as Java, and the packet scheduler paces flows fairly with wire-size whole-PC accounting. Domain rules follow DNS, TLS SNI and ETW DNS names, and internet/local/repeated bytes are tracked separately.</p>
+        </article>
+        <article class="feature">
+          <h3>Whole-PC follow-line and publisher rules</h3>
+          <p>The whole-PC cap can follow the line with latency probes, or use a suggested value from the highest line speed in history. Ask mode checks Authenticode publishers, offers publisher-wide rules and suggested updater wildcard paths, and notifies when a limit stays exceeded for 10 seconds.</p>
         </article>
         <article class="feature">
           <h3>1.3.1 conveniences</h3>
-          <p>Bytes or bits per second, KB/MB or KiB/MiB data caps, per-app icons and names, undo toasts, text size, a topmost speed window, tray balloons and a single-instance guard. Profiles, an anti-cheat auto-pause watchlist, user-marked metered networks, backup and restore, a whole-PC limit suggestion from history, and a VirusTotal key stored in Windows Credential Manager round out the 1.3.1 backport.</p>
+          <p>Bytes or bits per second, KB/MB or KiB/MiB data caps, per-app icons and names, undo toasts, text size, a topmost speed window, tray balloons and a single-instance guard. A connection-log tab, in-app editors for profiles, anti-cheat auto-pause, metered networks, backup/restore, history retention and updates, power watch, zip diagnostics, HTTPS REST prefixes, Event Log output, a signature-expiry check and an Inno Setup installer round out the backport.</p>
         </article>
       </div>
     </div>
@@ -145,8 +149,12 @@
         <figcaption>History tab (sample data): internet and local totals, 24 hours to 12 months, a bar per hour or day, and the Top apps table for the selected range.</figcaption>
       </figure>
       <figure class="wide-shot shot-gap">
+        <img src="assets/connection-log.png" width="1392" height="1063" loading="lazy" alt="OpenNetLimit Connection log tab: table of recent connections with time, process, action, protocol, remote host, and rule, plus filter box and All/Blocked/Waiting filters.">
+        <figcaption>Connection log tab (sample data): recent allowed, blocked and Ask-mode waiting connections, filterable and copyable.</figcaption>
+      </figure>
+      <figure class="wide-shot shot-gap">
         <img src="assets/settings.png" width="1392" height="1063" loading="lazy" alt="OpenNetLimit Settings tab: section list on the left, Display card with theme, language, speed units and text size, Engine card with Pause for games and Resume, Updates, and History retention.">
-        <figcaption>Settings tab: theme, language, speed units (bytes or bits per second) and text size, next to engine pause/resume, update checks and history retention.</figcaption>
+        <figcaption>Settings tab: theme, language, speed units (bytes or bits per second) and text size, next to engine pause/resume, updates, history retention, auto-pause, metered networks and backup/restore.</figcaption>
       </figure>
     </div>
   </section>
@@ -176,11 +184,11 @@
           </thead>
           <tbody>
             <tr><td>onl-core</td><td>Models, JSON enums, rule matching, whole-PC limit, IPC command names.</td></tr>
-            <tr><td>onl-engine</td><td>Token buckets, fair share, per-process and shared app limiter, packet scheduler, rule engine with profiles and TLS-SNI scopes, quotas with reset days and forecasts, alerts, Ask mode, process families, auto-pause watcher, flow tracking, DNS, socket owners, tunnels, WinDivert FFI and packet loop.</td></tr>
-            <tr><td>onl-service</td><td>Service host and console mode, ACL-locked state files, SQLite history with retention, named-pipe server, Host-checked REST API, API key and VirusTotal key storage, backup/restore, profiles, auto-pause, metered networks, plugins, GeoIP and VirusTotal lookups.</td></tr>
+            <tr><td>onl-engine</td><td>Token buckets, fair share, per-process and shared app limiter, line follower, packet scheduler, rule engine with profiles/publisher filters/scopes, quota periods and forecasts, alerts, Ask mode with Authenticode verification, ETW DNS watcher, auto-pause watcher, process families, ServiceHosts exit watches, NLM COM events, flow tracking, socket owners, tunnels, WinDivert FFI and packet loop.</td></tr>
+            <tr><td>onl-service</td><td>Service host and console mode, Event Log writer, ACL-locked state files, SQLite history with retention and scope split, named-pipe server with restart backoff, Host-checked HTTP/HTTPS REST API, API key and VirusTotal key storage, backup/restore, profiles, auto-pause, metered networks, plugins, GeoIP and VirusTotal lookups.</td></tr>
             <tr><td>onl-cli</td><td><code>onl</code> commands (including profiles, auto-pause, metered, backup/restore, explain, missing, history, update), WinHTTP and pipe transport, diagnostics, and the MCP stdio bridge.</td></tr>
             <tr><td>onl-mcp</td><td>MCP protocol (legacy handshake revisions and 2026-07-28), 26 tools, 5 resources and 4 prompts.</td></tr>
-            <tr><td>onl-ui</td><td>Desktop dashboard, notification-area icon with balloons, single-instance guard, inline table editing with per-app icons, rules and history tabs, redesigned settings, undo toasts, topmost speed window, three UI languages.</td></tr>
+            <tr><td>onl-ui</td><td>Desktop dashboard with real-time, rules, history, settings and connection-log tabs, profile toolbar/dialogs, auto-pause/metered/backup-restore/retention/updater editors, power watch, overrun notices, zip diagnostics, notification-area icon with balloons, single-instance guard, topmost speed window, undo toasts, three UI languages.</td></tr>
           </tbody>
         </table>
       </div>
@@ -232,12 +240,12 @@ onl snapshot</code></pre>
     <div class="wrap">
       <p class="kicker">Download</p>
       <h2>Get a build from GitHub Releases</h2>
-      <p class="section-lead">New builds are published as GitHub Releases. Each release attaches a Windows x64 zip of the packaged <code>dist</code> folder, built by the release workflow from the tagged commit.</p>
+      <p class="section-lead">New builds are published as GitHub Releases. Each release attaches a Windows x64 zip of the packaged <code>dist</code> folder and an Inno Setup installer, built by the release workflow from the tagged commit.</p>
 
       <div class="release-box">
         <div>
           <h3>Latest release</h3>
-          <p>One zip with everything needed to run it: <code>onl.exe</code>, <code>OpenNetLimit.UI.exe</code>, <code>service\OpenNetLimit.Service.exe</code>, <code>WinDivert.dll</code>, <code>WinDivert64.sys</code>, the install and uninstall scripts, <code>mcp.md</code>, README, PORTING notes and license files.</p>
+          <p>The installer <code>OpenNetLimit-rs-&lt;tag&gt;-setup.exe</code>, or one zip with everything needed to run it: <code>onl.exe</code>, <code>OpenNetLimit.UI.exe</code>, <code>service\OpenNetLimit.Service.exe</code>, <code>WinDivert.dll</code>, <code>WinDivert64.sys</code>, the install and uninstall scripts, <code>mcp.md</code>, README, PORTING notes and license files.</p>
           <div class="actions">
             <a class="button primary" href="https://github.com/RoelandK/OpenNetLimit-rs/releases/latest">Open the latest release</a>
             <a class="button" href="https://github.com/RoelandK/OpenNetLimit-rs/releases">All releases</a>
@@ -268,9 +276,9 @@ cargo build --release --workspace
       <p class="kicker">Project status</p>
       <h2 id="status-title">What works, and what is still missing</h2>
       <ul class="plain-list">
-        <li>The port is versioned with upstream: this release is 1.3.1. The 1.3.1 backport covers the rule model and its enforcement, shared app limits, packet pacing and wire-size accounting, TLS-SNI domains, service security hardening, CLI parity and most UI additions. Rules, alerts, quotas, profiles, the pipe protocol and REST routes follow the original, so existing data files keep working.</li>
-        <li>Automated tests cover rule matching, the limiter and scheduler, state files, SQLite history, backup/restore, profiles, auto-pause, metered networks, the pipe and REST servers, CLI and MCP behaviour, and the UI's view logic. Live WinDivert interception, data-folder ACL locking and Service Control Manager installation need an elevated machine and are not part of the automated suite.</li>
-        <li>Known gaps: the desktop app has no in-app editors yet for profiles, auto-pause, metered networks or backup/restore, and no connection-log tab; the REST API serves plain HTTP only (HTTPS prefixes are accepted but not served); DNS-over-HTTPS-only names are not seen (TLS-SNI covers encrypted DNS for domain rules); there is no installer executable yet (the PowerShell script installs the service). Builds are unsigned.</li>
+        <li>The port is versioned with upstream: this release is 1.3.1. The 1.3.1 backport covers the rule model and its enforcement, shared app limits, packet pacing and wire-size/scope-split accounting, follow-line PC limits, DNS/TLS-SNI/ETW domain names, signed-publisher verification, service security hardening (ACLs, Event Log, HTTPS REST, pipe backoff, driver signature status, backup/restore), CLI parity, the new UI tabs/editors/notices/updater and an Inno Setup installer. Rules, alerts, quotas, profiles, the pipe protocol and REST routes follow the original, so existing data files keep working.</li>
+        <li>Automated tests cover rule matching, the limiter, line follower and scheduler, state files, SQLite history/migration, backup/restore, profiles, auto-pause, metered networks, publisher verification, ETW DNS event parsing, ServiceHosts/NLM event logic, the HTTP/HTTPS REST servers, CLI and MCP behaviour, and the UI's view logic. Live WinDivert interception, ETW session delivery, Event Log writes, data-folder ACL locking, certificate-store TLS and Service Control Manager installation need an elevated machine and are not part of the automated suite.</li>
+        <li>Known gaps: ARM64 packages are blocked because WinDivert 2.2.2 ships no ARM64 driver (build scaffolding is ready for when it does); the installer is x64-only; a few behaviours are approximated (see PORTING.md). Builds are unsigned.</li>
       </ul>
       <p class="fineprint">The detailed checklist lives in <a href="https://github.com/RoelandK/OpenNetLimit-rs/blob/master/PORTING.md">PORTING.md</a>.</p>
     </div>
