@@ -163,6 +163,10 @@ impl EngineHost {
             Some(service_hosts.clone() as Arc<dyn ServiceHostsSource>),
             Some(Arc::new(process_token::check_cached)),
         );
+        // Rules that include the programs a program starts cover the family's processes too.
+        if let Some(families) = traffic_monitor.families() {
+            reconciler.set_families(families);
+        }
         let geoip = Arc::new(FreeIpApiGeoIpResolver::new(GeoIpOptions::from_env()));
         let geoip_for_lookup = geoip.clone();
         let country_lookup = Arc::new(move |ip: IpAddr| {
@@ -867,9 +871,10 @@ fn maintenance_loop(weak: Weak<EngineHost>, stats: Option<Arc<TrafficStatsDb>>) 
             let today = chrono::Local::now().date_naive();
             let mut last_day = host.last_quota_reset_day.lock();
             if today > *last_day {
-                for period in periods_started_since(*last_day, today) {
-                    host.quota_tracker.reset_period(period);
-                    eprintln!("{period:?} quota period reset");
+                // Each quota resets on its own period with its rule's reset day and scope.
+                let reset = host.quota_tracker.reset_ended_periods();
+                if reset > 0 {
+                    eprintln!("{reset} quota period(s) reset");
                 }
                 host.reconciler.reconcile();
                 host.save_quotas(false);
@@ -1241,6 +1246,8 @@ impl ServiceBackend for EngineHost {
         if !open.iter().any(|candidate| same_connection(candidate, connection)) {
             return Ok(false);
         }
+        // Close it for real (Windows closes its TCB so both ends stop); the flow is forgotten.
+        self.interceptor.close_connection(connection);
         let mut closed = self.closed_connections.lock();
         if !closed.iter().any(|existing| same_connection(existing, connection)) {
             closed.push(connection.clone());

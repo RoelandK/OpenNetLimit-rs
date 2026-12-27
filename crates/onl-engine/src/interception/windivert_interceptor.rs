@@ -35,9 +35,11 @@ use crate::rate_limiting::{HostPrograms, ProcessRateLimiter};
 use crate::rules::{AskGate, RuleEngine, Verdict};
 use chrono::Utc;
 use onl_core::models::{
-    BandwidthRule, ConnectionInfo, FlowKey, OpenConnection, RuleAction, RuleDirection, TransportProtocol,
+    BandwidthRule, ConnectionInfo, FamilyHead, FlowKey, OpenConnection, RuleAction, RuleDirection, TrafficScope,
+    TransportProtocol,
 };
 use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
@@ -123,6 +125,10 @@ pub struct ParsedPacket {
     pub payload_start: usize,
     pub payload_end: usize,
     pub closes_flow: bool,
+    /// The TCP sequence number, for reading a TLS ClientHello across segments; None for UDP.
+    pub tcp_sequence: Option<u32>,
+    /// TCP SYN (the connection's opening packet).
+    pub tcp_syn: bool,
 }
 
 impl ParsedPacket {
@@ -212,6 +218,8 @@ struct Inner {
     opened: AtomicBool,
     is_running: AtomicBool,
     total_blocked: AtomicI64,
+    /// When each blocked TCP flow last had its connection closed, so it is done once, not per packet.
+    closed_blocked: Mutex<HashMap<FlowKey, Instant>>,
     cancel: Mutex<Option<CancelToken>>,
     handles: Mutex<Option<OpenHandles>>,
     threads: Mutex<Option<ThreadHandles>>,
@@ -231,6 +239,11 @@ pub trait PacketInterceptor: Send + Sync {
     fn status(&self) -> InterceptorStatus;
     fn get_recent_connection_log(&self, max_count: usize) -> Vec<ConnectionLogEntry>;
     fn get_open_connections(&self, process_id: Option<u32>) -> Vec<OpenConnection>;
+    /// Closes one open TCP connection now. False when the interceptor can't (not running, or the
+    /// connection isn't open under that process).
+    fn close_connection(&self, _connection: &OpenConnection) -> bool {
+        false
+    }
 }
 
 /// The WinDivert packet interceptor. Cheap to clone (`Arc` inside); all clones share state.
@@ -275,6 +288,9 @@ impl PacketInterceptor for WinDivertInterceptor {
     }
     fn get_open_connections(&self, process_id: Option<u32>) -> Vec<OpenConnection> {
         WinDivertInterceptor::get_open_connections(self, process_id)
+    }
+    fn close_connection(&self, connection: &OpenConnection) -> bool {
+        WinDivertInterceptor::close_connection(self, connection)
     }
 }
 
@@ -390,6 +406,7 @@ impl WinDivertInterceptor {
             opened: AtomicBool::new(false),
             is_running: AtomicBool::new(false),
             total_blocked: AtomicI64::new(0),
+            closed_blocked: Mutex::new(HashMap::new()),
             cancel: Mutex::new(None),
             handles: Mutex::new(None),
             threads: Mutex::new(None),
@@ -558,6 +575,41 @@ impl WinDivertInterceptor {
         };
         open_connections(connections, &self.inner.dns_cache)
     }
+
+    /// Closes one open TCP connection now (1.3.1): Windows closes its TCB so both the app and the
+    /// far end hear it is over, and the flow is forgotten so the open list drops it at once.
+    pub fn close_connection(&self, connection: &OpenConnection) -> bool {
+        if !self.is_running() {
+            return false;
+        }
+        let (Ok(local), Ok(remote)) = (
+            connection.local_address.parse::<IpAddr>(),
+            connection.remote_address.parse::<IpAddr>(),
+        ) else {
+            return false;
+        };
+        if !connection.protocol.eq_ignore_ascii_case("Tcp") {
+            return false;
+        }
+        let flow = FlowKey {
+            protocol: TransportProtocol::Tcp,
+            local_address: local,
+            local_port: connection.local_port as u16,
+            remote_address: remote,
+            remote_port: connection.remote_port as u16,
+        };
+        let Some(open) = self.inner.flows.lookup_connection(flow) else {
+            return false;
+        };
+        if !open.is_active() || open.process_id != connection.process_id {
+            return false;
+        }
+        close_in_windows(&open.flow_key);
+        self.inner.flows.unregister_flow(open.flow_key);
+        true
+    }
+
+
 
     /// Processes one captured network packet. Returns true if the packet should be reinjected
     /// immediately in the current SendEx batch, or false if it was dropped or queued for delay.
@@ -996,6 +1048,8 @@ impl Inner {
                     payload_start: 0,
                     payload_end: 0,
                     closes_flow: false,
+                    tcp_sequence: None,
+                    tcp_syn: false,
                 });
             }
         }
@@ -1063,14 +1117,35 @@ impl Inner {
         let remote_addr = endpoints.remote_address;
         let remote_port = endpoints.remote_port as i32;
         let protocol_str = protocol_name(flow_key.protocol);
-        let resolved_domain = self.dns_cache.lookup_domain(remote_addr);
-        let resolved_domains = self.dns_cache.lookup_domains(remote_addr);
+        let loopback = addr.loopback();
+        let side = self.tunnel_adapters.side_of(addr.network_if_index());
+        let past_a_link = side == Side::PastALink;
+        // The first data from the app may be a TLS ClientHello; read its host name before
+        // attribution so a domain rule covers the packet that says the name (1.3.1).
+        if is_outbound && payload_length > 0 {
+            if let Some(sequence) = parsed.tcp_sequence {
+                self.flows.read_tls_hello(&flow_key, sequence, parsed.payload(packet));
+            }
+        }
+        // Names the flow keeps from when it opened, plus what DNS knows now; a TLS name is
+        // used when no lookup names the address.
+        let dns_domains = self.dns_cache.lookup_domains(remote_addr);
+        let flow_names = self.flows.names_of(&flow_key, &self.dns_cache, remote_addr);
+        let resolved_domains = merge_names(flow_names, dns_domains);
+        let resolved_domain = resolved_domains
+            .as_ref()
+            .and_then(|names| names.first().cloned())
+            .or_else(|| self.dns_cache.lookup_domain(remote_addr));
         let country_code = self.country_lookup.as_ref().and_then(|lookup| lookup(remote_addr));
         let token_check = if ProtectedProcesses::may_be_protected(process_name) {
             process_token::check_cached(process_id)
         } else {
             TokenCheck::NotChecked
         };
+        let head = self
+            .traffic_monitor
+            .families()
+            .and_then(|families| families.head_of(process_id));
         let (matching_rule, protection) = attribute(
             &self.rule_engine,
             self.service_hosts.as_ref(),
@@ -1084,15 +1159,50 @@ impl Inner {
             country_code.as_deref(),
             token_check,
             resolved_domains.as_deref(),
+            loopback,
+            past_a_link,
+            head.as_ref(),
         );
+        // A rule counts the connections that fall under it, once each, and nothing for a
+        // process rules may not touch.
+        if let Some(rule) = &matching_rule {
+            if protection == ProcessProtection::None && self.flows.is_first_under(&flow_key, rule.id) {
+                self.rule_engine.count_match(rule.id);
+            }
+        }
+        // Only one whose opening was seen: a lookup for a connection already open went by unseen.
+        if parsed.tcp_syn && connection.flow_key == flow_key {
+            self.flows.mark_name_unchecked(&flow_key);
+        } else if resolved_domain.is_none()
+            && protection == ProcessProtection::None
+            && self.flows.take_name_unchecked_settled(&flow_key)
+        {
+            let services = self.service_hosts.services_in(process_id);
+            if RuleEngine::scope_of(remote_addr, loopback, past_a_link) == TrafficScope::Internet {
+                self.rule_engine.count_unnamed(
+                    process_name,
+                    connection.process_path.as_deref(),
+                    Some(&remote_addr),
+                    Some(remote_port),
+                    Some(protocol_str),
+                    country_code.as_deref(),
+                    services.as_deref(),
+                    past_a_link,
+                );
+            }
+        }
         let blocked_by_rule = matching_rule.as_ref().is_some_and(|rule| rule.action == RuleAction::Block);
         if matching_rule.is_none() {
             if let Some(ask_gate) = &self.ask_gate {
                 if ask_gate.enabled() {
                     let has_rule = || {
                         let services = self.service_hosts.services_in(process_id);
-                        self.rule_engine
-                            .has_rule_for(process_name, connection.process_path.as_deref(), services.as_deref())
+                        self.rule_engine.has_rule_for_family(
+                            process_name,
+                            connection.process_path.as_deref(),
+                            services.as_deref(),
+                            head.as_ref(),
+                        )
                     };
                     let verdict = ask_gate.check(
                         process_id,
@@ -1136,6 +1246,11 @@ impl Inner {
         }
         if drops(protection, matching_rule.as_ref(), self.rate_limiter.is_blocked(process_id)) {
             self.total_blocked.fetch_add(1, Ordering::SeqCst);
+            // A blocked TCP connection is closed rather than left hanging: the app stops at once
+            // instead of waiting for a reply that never comes (1.3.1).
+            if connection.flow_key.protocol == TransportProtocol::Tcp {
+                close_blocked_connection(self, &connection.flow_key);
+            }
             // Dropped bytes never reached the app, so they don't count as its traffic or fill
             // its quota. Recording zero still lists the app.
             self.traffic_monitor.record_bytes(
@@ -1166,7 +1281,13 @@ impl Inner {
 
         // Let all processes of a program share one limit and one whole-PC share, unless the
         // program only runs other apps or the rule asks for each process to get its own.
-        let app = app_for_process(process_name, connection.process_path.as_deref(), matching_rule.as_ref());
+        let app = app_for_process(
+            process_id,
+            process_name,
+            connection.process_path.as_deref(),
+            matching_rule.as_ref(),
+            head.as_ref(),
+        );
         self.rate_limiter.set_app(process_id, app.as_deref());
         let line = line_of(&self.rate_limiter, process_id, matching_rule.as_ref(), is_outbound, flow_id);
 
@@ -1453,12 +1574,19 @@ fn caps_direction(rule: &BandwidthRule, is_outbound: bool) -> bool {
 /// The app whose whole-PC share and shared limit a process uses, or None when each process
 /// gets its own (host programs like Java or Python, svchost, and rules that limit each process).
 fn app_for_process(
+    process_id: u32,
     process_name: &str,
     process_path: Option<&str>,
     matching_rule: Option<&BandwidthRule>,
+    head: Option<&FamilyHead>,
 ) -> Option<String> {
-    if HostPrograms::contains(process_name, process_path) || BandwidthRule::is_service_host(process_name, process_path)
-    {
+    // A program started by another whose rule includes the programs it starts shares the head's
+    // app budget, so its traffic counts against the same limit and whole-PC share.
+    let (name, path) = match head {
+        Some(head) if head.process_id != process_id => (head.name.as_str(), head.path.as_deref()),
+        _ => (process_name, process_path),
+    };
+    if HostPrograms::contains(name, path) || BandwidthRule::is_service_host(name, path) {
         return None;
     }
     if let Some(rule) = matching_rule {
@@ -1466,7 +1594,7 @@ fn app_for_process(
             return None;
         }
     }
-    Some(HostPrograms::program_of(process_name, process_path))
+    Some(HostPrograms::program_of(name, path))
 }
 
 /// Where a packet waits. Processes that share a limit share its line, so their connections take
@@ -1831,9 +1959,12 @@ pub fn attribute(
     country_code: Option<&str>,
     token_check: TokenCheck,
     resolved_domains: Option<&[String]>,
+    loopback: bool,
+    past_a_link: bool,
+    head: Option<&FamilyHead>,
 ) -> (Option<BandwidthRule>, ProcessProtection) {
     let services = service_hosts.services_in(process_id);
-    let rule = rule_engine.find_matching_rule_with_connection(
+    let rule = rule_engine.find_matching_rule_full(
         process_name,
         process_path,
         Some(&remote_address),
@@ -1843,10 +1974,80 @@ pub fn attribute(
         resolved_domain,
         services.as_deref(),
         resolved_domains,
+        loopback,
+        past_a_link,
+        head,
     );
     let protection = ProtectedProcesses::of(process_name, services.as_deref(), process_path, token_check);
     (rule, protection)
 }
+
+/// Closes a blocked TCP flow's connection once per half second rather than on every packet.
+fn close_blocked_connection(inner: &Inner, flow: &FlowKey) {
+    let now = Instant::now();
+    {
+        let mut recent = inner.closed_blocked.lock();
+        if recent
+            .get(flow)
+            .is_some_and(|at| now.duration_since(*at) < Duration::from_millis(500))
+        {
+            return;
+        }
+        if recent.len() > 4096 {
+            recent.retain(|_, at| now.duration_since(*at) < Duration::from_secs(5));
+        }
+        recent.insert(*flow, now);
+    }
+    close_in_windows(flow);
+}
+
+/// All the names a flow goes by: the ones it keeps (or its TLS hello's) plus what DNS knows now,
+/// without duplicates.
+pub(crate) fn merge_names(first: Option<Vec<String>>, second: Option<Vec<String>>) -> Option<Vec<String>> {
+    let mut merged: Vec<String> = Vec::new();
+    for name in first.into_iter().flatten().chain(second.into_iter().flatten()) {
+        if !name.is_empty() && !merged.iter().any(|existing| existing.eq_ignore_ascii_case(&name)) {
+            merged.push(name);
+        }
+    }
+    (!merged.is_empty()).then_some(merged)
+}
+
+/// Closes a TCP connection through Windows (IPv4 only; `SetTcpEntry` with state DELETE_TCB=12).
+/// The next packet on an IPv6 connection, which Windows offers nothing for, is left alone.
+#[cfg(windows)]
+fn close_in_windows(flow: &FlowKey) {
+    let (IpAddr::V4(local), IpAddr::V4(remote)) = (flow.local_address, flow.remote_address) else {
+        return;
+    };
+    #[repr(C)]
+    struct TcpRow {
+        state: u32,
+        local_address: u32,
+        local_port: u32,
+        remote_address: u32,
+        remote_port: u32,
+    }
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn SetTcpEntry(row: *mut TcpRow) -> u32;
+    }
+    let mut row = TcpRow {
+        state: 12,
+        local_address: u32::from_ne_bytes(local.octets()),
+        // Ports in network byte order, as MIB_TCPROW has them.
+        local_port: u32::from(flow.local_port.swap_bytes()),
+        remote_address: u32::from_ne_bytes(remote.octets()),
+        remote_port: u32::from(flow.remote_port.swap_bytes()),
+    };
+    // ERR: a connection already gone (317) or not ours is not an error worth reporting.
+    unsafe {
+        let _ = SetTcpEntry(&mut row);
+    }
+}
+
+#[cfg(not(windows))]
+fn close_in_windows(_flow: &FlowKey) {}
 
 /// Whether a packet is dropped: a Block rule or a used-up quota that blocks, on a process rules
 /// may touch. Dropping what a protected process sends could take the PC offline.
@@ -1983,8 +2184,15 @@ pub fn parse_packet(packet: &[u8]) -> Option<ParsedPacket> {
         if data_offset < 20 || data_offset > transport_len {
             return None;
         }
-        // The flags are the TCP header's 14th byte: FIN is 0x01, RST 0x04.
+        // The flags are the TCP header's 14th byte: FIN is 0x01, SYN 0x02, RST 0x04.
         let closes_flow = packet[transport_offset + 13] & 0x05 != 0;
+        let tcp_syn = packet[transport_offset + 13] & 0x02 != 0;
+        let tcp_sequence = Some(u32::from_be_bytes([
+            packet[transport_offset + 4],
+            packet[transport_offset + 5],
+            packet[transport_offset + 6],
+            packet[transport_offset + 7],
+        ]));
         let payload_length = transport_len - data_offset;
         let payload_start = transport_offset + data_offset;
         let payload_end = payload_start + payload_length;
@@ -2000,6 +2208,8 @@ pub fn parse_packet(packet: &[u8]) -> Option<ParsedPacket> {
             payload_start,
             payload_end,
             closes_flow,
+            tcp_sequence,
+            tcp_syn,
         });
     }
     if proto == 17 {
@@ -2029,6 +2239,8 @@ pub fn parse_packet(packet: &[u8]) -> Option<ParsedPacket> {
             payload_start,
             payload_end,
             closes_flow: false,
+            tcp_sequence: None,
+            tcp_syn: false,
         });
     }
     None
@@ -3572,5 +3784,35 @@ mod tests {
             false,
         );
         assert!(limits.whole_pc && limits.app);
+    }
+
+    #[test]
+    fn merge_names_keeps_each_name_once() {
+        assert_eq!(
+            merge_names(Some(vec!["Example.com".into()]), Some(vec!["example.com".into(), "cdn.example.com".into()])),
+            Some(vec!["Example.com".into(), "cdn.example.com".into()])
+        );
+        assert_eq!(merge_names(None, None), None);
+        assert_eq!(merge_names(Some(vec![]), Some(vec!["a.test".into()])), Some(vec!["a.test".into()]));
+    }
+
+    #[test]
+    fn app_key_follows_the_family_head_for_children() {
+        use crate::rate_limiting::HostPrograms;
+        let head = FamilyHead {
+            process_id: 10,
+            started_at: 1,
+            name: "launcher".into(),
+            path: Some(r"C:\Games\launcher.exe".into()),
+        };
+        // A child follows the head's program, so it shares the head's budget; the head keeps its own.
+        assert_eq!(
+            app_for_process(11, "helper", Some(r"C:\Temp\helper.exe"), None, Some(&head)),
+            Some(HostPrograms::program_of("launcher", Some(r"C:\Games\launcher.exe")))
+        );
+        assert_eq!(
+            app_for_process(10, "launcher", Some(r"C:\Games\launcher.exe"), None, Some(&head)),
+            Some(HostPrograms::program_of("launcher", Some(r"C:\Games\launcher.exe")))
+        );
     }
 }

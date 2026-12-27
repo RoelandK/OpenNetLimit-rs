@@ -18,11 +18,10 @@ struct Policy {
     upload: i64,
     drop: bool,
     priority: TrafficPriority,
-    /// Each process of the program gets the whole limit rather than sharing one.
-    each_process: bool,
     /// The rule leaves the process out of the whole-PC limit.
     skip_pc_limit: bool,
-    /// Key of the budget the processes of one app share (`None` = this process alone).
+    /// Key of the budget the processes of one app share a used-up cap's slowdown by
+    /// (`None` = this process alone).
     shared_by: Option<String>,
     /// Slowdown from a used-up data cap, kept apart from the app's own rates (0 = none).
     quota_throttle: i64,
@@ -35,7 +34,6 @@ impl Policy {
             upload: 0,
             drop: true,
             priority: TrafficPriority::Normal,
-            each_process: false,
             skip_pc_limit: false,
             shared_by: None,
             quota_throttle: 0,
@@ -49,7 +47,6 @@ impl Policy {
             upload: 0,
             drop: false,
             priority: TrafficPriority::Normal,
-            each_process: false,
             skip_pc_limit: false,
             shared_by,
             quota_throttle: bytes_per_second.max(0),
@@ -261,14 +258,10 @@ impl RuleReconciler {
             rate_limiter.block(process_id);
             return;
         }
-        // An app's processes share its rate limit and one whole-PC share (`shared_by`); rules
-        // that give each process the whole limit, host programs and services pass `None`.
-        rate_limiter.set_limit_shared(
-            process_id,
-            policy.download,
-            policy.upload,
-            policy.shared_by.as_deref(),
-        );
+        // The process's own rates; processes of one app share them through the app key the packet
+        // path sets (`set_app`, keyed by the program or the family head). Host programs, services
+        // and rules that limit each process get no app key there, so each has its limit to itself.
+        rate_limiter.set_limit(process_id, policy.download, policy.upload);
         rate_limiter.set_priority(process_id, policy.priority);
         rate_limiter.set_skips_pc_limit(process_id, policy.skip_pc_limit);
         // A used-up data cap's slowdown is charged on top of the app's own rates, in its own
@@ -369,8 +362,8 @@ impl RuleReconciler {
         };
         let each_process = rule.limit_each_process
             || crate::rules::rule_engine::is_host_program(process_name, process_path);
-        // Processes of one app share a budget keyed by the app's name (a child program shares
-        // its parent's), except where each process gets the whole limit to itself.
+        // Processes of one app share a quota slowdown keyed by the app's name (a child program
+        // shares its parent's), except where each process gets its own.
         let shared_by = (!each_process).then(|| {
             head.map(|h| h.name.to_ascii_lowercase())
                 .unwrap_or_else(|| process_name.to_ascii_lowercase())
@@ -385,7 +378,6 @@ impl RuleReconciler {
                 upload,
                 drop: false,
                 priority: rule.traffic_priority,
-                each_process,
                 skip_pc_limit: rule.skip_pc_limit,
                 shared_by,
                 quota_throttle: 0,

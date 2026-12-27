@@ -59,6 +59,9 @@ struct Tracked {
     tls_hello: Option<TlsHello>,
     /// The rule the connection was last counted for, so a rule counts connections not packets.
     counted_for: Option<Uuid>,
+    /// The engine saw the connection open (a SYN), so with no name once names settle it's
+    /// counted against the domain rules it fits apart from the name.
+    name_unchecked: bool,
 }
 
 impl Tracked {
@@ -264,6 +267,29 @@ impl FlowTracker {
         first
     }
 
+    /// Marks a flow whose opening the engine saw (a SYN), so when its names settle without a
+    /// name it can be counted against the domain rules it fits apart from the name.
+    pub fn mark_name_unchecked(&self, flow_key: &FlowKey) {
+        let mut flows = self.flows.lock();
+        if let Some(tracked) = Self::find_tracked(&mut flows, flow_key) {
+            tracked.name_unchecked = true;
+        }
+    }
+
+    /// Whether this flow was marked unchecked and its names have settled; clears the mark so it
+    /// is counted once.
+    pub fn take_name_unchecked_settled(&self, flow_key: &FlowKey) -> bool {
+        let tick = (self.tick_ms)();
+        let mut flows = self.flows.lock();
+        match Self::find_tracked(&mut flows, flow_key) {
+            Some(tracked) if tracked.name_unchecked && tick >= tracked.names_settle_at_ms => {
+                tracked.name_unchecked = false;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Drops every flow (engine pause), keeping what open flows were named so one still open
     /// afterwards keeps its rule. A flow that comes back within `KEPT_FOR_MS` takes back its names.
     pub fn clear(&self) {
@@ -369,27 +395,30 @@ impl FlowTracker {
                         && (existing.conn.process_id == process_id
                             || matches!(existing.conn.process_id, 0 | 4))
                 });
-            let (remote_names, names_settle_at_ms, hello_names, tls_hello, counted_for) = if same_connection {
-                let earlier = existing.as_ref().unwrap();
-                (
-                    earlier.remote_names.clone(),
-                    earlier.names_settle_at_ms,
-                    earlier.hello_names.clone(),
-                    earlier.tls_hello.clone(),
-                    earlier.counted_for,
-                )
-            } else {
-                let kept_names = kept.as_ref().and_then(|k| k.remote_names.clone());
-                let kept_hello = kept.as_ref().and_then(|k| k.hello_names.clone());
-                let kept_counted = kept.as_ref().and_then(|k| k.counted_for);
-                (
-                    kept_names,
-                    settle_at_ms,
-                    kept_hello,
-                    (flow_key.protocol == TransportProtocol::Tcp).then(TlsHello::new),
-                    kept_counted,
-                )
-            };
+            let (remote_names, names_settle_at_ms, hello_names, tls_hello, counted_for, name_unchecked) =
+                if same_connection {
+                    let earlier = existing.as_ref().unwrap();
+                    (
+                        earlier.remote_names.clone(),
+                        earlier.names_settle_at_ms,
+                        earlier.hello_names.clone(),
+                        earlier.tls_hello.clone(),
+                        earlier.counted_for,
+                        earlier.name_unchecked,
+                    )
+                } else {
+                    let kept_names = kept.as_ref().and_then(|k| k.remote_names.clone());
+                    let kept_hello = kept.as_ref().and_then(|k| k.hello_names.clone());
+                    let kept_counted = kept.as_ref().and_then(|k| k.counted_for);
+                    (
+                        kept_names,
+                        settle_at_ms,
+                        kept_hello,
+                        (flow_key.protocol == TransportProtocol::Tcp).then(TlsHello::new),
+                        kept_counted,
+                        false,
+                    )
+                };
             let tracked = Tracked {
                 conn: ConnectionInfo {
                     flow_key,
@@ -409,6 +438,7 @@ impl FlowTracker {
                 hello_names,
                 tls_hello,
                 counted_for,
+                name_unchecked,
             };
             flows.insert(flow_key, tracked.clone());
             tracked
@@ -980,6 +1010,22 @@ mod tests {
         assert!(flows.is_first_under(&key(1, 443), rule));
         assert!(!flows.is_first_under(&key(1, 443), rule));
         assert!(flows.is_first_under(&key(1, 443), uuid::Uuid::new_v4()));
+    }
+
+    #[test]
+    fn name_unchecked_is_taken_once_names_settle() {
+        let clock = Clock::new();
+        let flows = clock.tracker();
+        flows.register_flow(key(1, 443), 7, "browser", None, None, None);
+        flows.mark_name_unchecked(&key(1, 443));
+        assert!(!flows.take_name_unchecked_settled(&key(1, 443)));
+        clock.advance_ms(NAMES_SETTLE_AFTER_MS + 1);
+        assert!(flows.take_name_unchecked_settled(&key(1, 443)));
+        assert!(!flows.take_name_unchecked_settled(&key(1, 443)));
+        // A flow whose opening wasn't seen is never counted this way.
+        flows.register_flow(key(2, 443), 7, "browser", None, None, None);
+        clock.advance_ms(NAMES_SETTLE_AFTER_MS + 1);
+        assert!(!flows.take_name_unchecked_settled(&key(2, 443)));
     }
 
     #[test]
