@@ -194,6 +194,8 @@ pub struct DiagnosticInfo {
     pub stats_retention_days: i32,
     /// Days the history keeps an app's traffic hour by hour.
     pub stats_hourly_retention_days: i32,
+    /// Recent times a limit didn't hold: an app moved data well past it for 10 seconds or more.
+    pub limit_overruns: Vec<crate::models::LimitOverrun>,
 }
 
 impl Default for DiagnosticInfo {
@@ -223,6 +225,7 @@ impl Default for DiagnosticInfo {
             virus_total_key_in_environment: false,
             stats_retention_days: crate::models::HistoryRetention::DEFAULT.daily_days,
             stats_hourly_retention_days: crate::models::HistoryRetention::DEFAULT.hourly_days,
+            limit_overruns: Vec::new(),
         }
     }
 }

@@ -1293,6 +1293,7 @@ impl ServiceBackend for EngineHost {
             problem: self.control_plane.save_problems().newest(),
             stats_retention_days: self.history_retention.read().daily_days,
             stats_hourly_retention_days: self.history_retention.read().hourly_days,
+            limit_overruns: self.traffic_monitor.get_limit_overruns(),
         };
         self.virus_total_options.describe(&mut info);
         info
