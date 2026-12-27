@@ -4,7 +4,7 @@ use super::{
 use crate::{
     impl_json_enum, normalize_process_name, wildcard_match, windows_folders::WindowsFolders,
 };
-use chrono::{DateTime, Datelike, Local, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Days, Local, NaiveDate, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::net::IpAddr;
 use std::str::FromStr;
@@ -426,6 +426,22 @@ impl BandwidthRule {
         false
     }
 
+    /// Whether the rule covers the process: it matches it, or it includes the programs a program
+    /// starts and matches `head`.
+    pub fn covers(
+        &self,
+        process_name: &str,
+        process_path: Option<&str>,
+        services: Option<&[String]>,
+        head: Option<&super::FamilyHead>,
+    ) -> bool {
+        self.matches_process_services(process_name, process_path, services)
+            || (self.include_children
+                && head.is_some_and(|head| {
+                    self.matches_process_services(&head.name, head.path.as_deref(), None)
+                }))
+    }
+
     pub fn matches_connection(
         &self,
         remote_address: Option<&IpAddr>,
@@ -709,6 +725,9 @@ fn matches_cidr(address: &IpAddr, cidr: &str) -> bool {
 pub struct QuotaConfig {
     pub limit_bytes: i64,
     pub period: QuotaPeriod,
+    /// The day of the month a monthly quota starts over on, 1 to 31. A month without that day
+    /// has it on its last. Daily and weekly quotas don't use it. The 1st unless set.
+    pub reset_day: i32,
     pub on_exceeded: QuotaAction,
     pub throttle_bytes_per_second: i64,
     pub warning_percent: i32,
@@ -719,11 +738,75 @@ impl Default for QuotaConfig {
         Self {
             limit_bytes: 0,
             period: QuotaPeriod::Daily,
+            reset_day: 1,
             on_exceeded: QuotaAction::Throttle,
             throttle_bytes_per_second: 10 * 1024,
             warning_percent: 80,
         }
     }
+}
+
+impl QuotaConfig {
+    /// The first day of the quota's period that `today` falls in.
+    pub fn period_start_on(&self, today: NaiveDate) -> NaiveDate {
+        QuotaConfig::period_start_on_with(self.period, self.reset_day, today)
+    }
+
+    /// The first day of the period `today` falls in: that day, that week's Monday, or the last
+    /// `reset_day` of the month to come round. Periods start at midnight.
+    pub fn period_start_on_with(period: QuotaPeriod, reset_day: i32, today: NaiveDate) -> NaiveDate {
+        match period {
+            QuotaPeriod::Weekly => {
+                let back = (today.weekday().num_days_from_sunday() + 6) % 7;
+                today.checked_sub_days(Days::new(back as u64)).unwrap_or(today)
+            }
+            QuotaPeriod::Monthly => {
+                let start = reset_day_in(today, reset_day);
+                if start <= today {
+                    start
+                } else {
+                    let previous = if today.month() == 1 {
+                        NaiveDate::from_ymd_opt(today.year() - 1, 12, 1)
+                    } else {
+                        NaiveDate::from_ymd_opt(today.year(), today.month() - 1, 1)
+                    }
+                    .unwrap_or(today);
+                    reset_day_in(previous, reset_day)
+                }
+            }
+            QuotaPeriod::Daily => today,
+        }
+    }
+
+    /// The first day of the period after the one that began on `start`.
+    pub fn next_period_start(period: QuotaPeriod, reset_day: i32, start: NaiveDate) -> NaiveDate {
+        match period {
+            QuotaPeriod::Weekly => start + Days::new(7),
+            QuotaPeriod::Monthly => {
+                let next = if start.month() == 12 {
+                    NaiveDate::from_ymd_opt(start.year() + 1, 1, 1)
+                } else {
+                    NaiveDate::from_ymd_opt(start.year(), start.month() + 1, 1)
+                }
+                .unwrap_or(start);
+                reset_day_in(next, reset_day)
+            }
+            QuotaPeriod::Daily => start + Days::new(1),
+        }
+    }
+}
+
+/// The reset day in the month `day` is in, or that month's last day when it hasn't got one.
+fn reset_day_in(day: NaiveDate, reset_day: i32) -> NaiveDate {
+    let next_month = if day.month() == 12 {
+        NaiveDate::from_ymd_opt(day.year() + 1, 1, 1)
+    } else {
+        NaiveDate::from_ymd_opt(day.year(), day.month() + 1, 1)
+    }
+    .unwrap_or(day);
+    let last = next_month - Days::new(1);
+    let clipped = reset_day.clamp(1, last.day() as i32);
+    NaiveDate::from_ymd_opt(day.year(), day.month(), clipped as u32).unwrap_or(day)
 }
 
 /// One stretch of a day. An end before the start is on the next day.
@@ -835,6 +918,7 @@ pub fn to_local(utc: DateTime<Utc>) -> DateTime<Local> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::FamilyHead;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     fn rule() -> BandwidthRule {
@@ -1130,6 +1214,49 @@ mod tests {
         assert!(listed.remote_port_filter.as_ref().unwrap().contains(8050));
         let value = serde_json::to_value(&listed).unwrap();
         assert_eq!(value["remotePortFilter"], "80, 443, 8000-8100");
+    }
+
+    #[test]
+    fn covers_child_when_include_children_is_set() {
+        let mut r = rule();
+        r.process_name = Some("launcher".into());
+        let head = FamilyHead {
+            process_id: 10,
+            started_at: 123,
+            name: "launcher".into(),
+            path: Some(r"C:\Games\launcher.exe".into()),
+        };
+        assert!(!r.covers("helper", Some(r"C:\Temp\helper.exe"), None, Some(&head)));
+        r.include_children = true;
+        assert!(r.covers("helper", Some(r"C:\Temp\helper.exe"), None, Some(&head)));
+        assert!(r.covers("launcher", None, None, Some(&head)));
+        let other = FamilyHead { name: "other".into(), ..head };
+        assert!(!r.covers("helper", None, None, Some(&other)));
+        assert!(!r.covers("helper", None, None, None));
+    }
+
+    #[test]
+    fn monthly_reset_day_handles_short_months() {
+        let cfg = |reset_day| QuotaConfig { period: QuotaPeriod::Monthly, reset_day, ..Default::default() };
+        let date = |y, m, d| NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        // Reset on the 15th: before the 15th belongs to last month's period.
+        assert_eq!(cfg(15).period_start_on(date(2025, 3, 10)), date(2025, 2, 15));
+        assert_eq!(cfg(15).period_start_on(date(2025, 3, 15)), date(2025, 3, 15));
+        assert_eq!(cfg(15).period_start_on(date(2025, 3, 20)), date(2025, 3, 15));
+        // Days 29..31 mean the last day of a shorter month.
+        assert_eq!(cfg(31).period_start_on(date(2025, 3, 15)), date(2025, 2, 28));
+        assert_eq!(cfg(31).period_start_on(date(2025, 3, 31)), date(2025, 3, 31));
+        assert_eq!(cfg(30).period_start_on(date(2024, 3, 15)), date(2024, 2, 29));
+        assert_eq!(cfg(1).period_start_on(date(2025, 3, 10)), date(2025, 3, 1));
+        // Next period start wraps the year and clamps again.
+        assert_eq!(QuotaConfig::next_period_start(QuotaPeriod::Monthly, 31, date(2025, 1, 31)), date(2025, 2, 28));
+        assert_eq!(QuotaConfig::next_period_start(QuotaPeriod::Monthly, 31, date(2025, 2, 28)), date(2025, 3, 31));
+        assert_eq!(QuotaConfig::next_period_start(QuotaPeriod::Monthly, 15, date(2025, 12, 15)), date(2026, 1, 15));
+        // Default is the 1st; old files without resetDay read as 1.
+        let old: QuotaConfig = serde_json::from_str(r#"{"limitBytes":10}"#).unwrap();
+        assert_eq!(old.reset_day, 1);
+        let round = serde_json::to_value(&cfg(20)).unwrap();
+        assert_eq!(round["resetDay"], 20);
     }
 
     #[test]

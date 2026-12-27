@@ -1,8 +1,9 @@
 use super::quota_tracker;
+use super::traffic_scope;
 use crate::monitoring::ProtectedProcesses;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use chrono::{DateTime, Utc};
-use onl_core::models::{BandwidthRule, NetworkState};
+use onl_core::models::{BandwidthRule, FamilyHead, NetworkState, TrafficScope};
 use parking_lot::{Mutex, RwLock};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -63,12 +64,70 @@ pub const REMOVED_KEPT_ACROSS_RESTART_MINUTES: i64 = 10;
 
 type ChangeHandler = Arc<dyn Fn() + Send + Sync>;
 
+/// How many connections a rule decided about, and when the newest of them came up.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleMatches {
+    #[serde(default)]
+    pub rule_id: Uuid,
+    #[serde(default)]
+    pub connections: i64,
+    #[serde(default = "Utc::now")]
+    pub last_utc: DateTime<Utc>,
+}
+
+/// Programs that do nothing of their own: each process runs whatever app or script it was started
+/// for, so their processes don't share a limit. File names without ".exe".
+const HOST_PROGRAMS: &[&str] = &[
+    "dotnet",
+    "java",
+    "javaw",
+    "msedgewebview2",
+    "node",
+    "powershell",
+    "pwsh",
+    "python",
+    "pythonw",
+];
+
+/// Whether the process is one of the programs that only run other apps (Java, Python, Node.js,
+/// .NET, PowerShell, WebView2), whose processes never share a limit.
+pub fn is_host_program(process_name: &str, process_path: Option<&str>) -> bool {
+    let source = match process_path {
+        Some(path) if !path.trim().is_empty() => {
+            onl_core::windows_folders::file_name(path).unwrap_or_default()
+        }
+        _ => process_name.to_string(),
+    };
+    let Some(name) = onl_core::normalize_process_name(Some(&source)) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if HOST_PROGRAMS.contains(&lower.as_str()) {
+        return true;
+    }
+    // Python from the Microsoft Store runs as python3.12, and python.org's free-threaded build
+    // as python3.14t.
+    let versioned = lower
+        .strip_prefix("python")
+        .or_else(|| lower.strip_prefix("pythonw"));
+    versioned.is_some_and(|rest| {
+        let rest = rest.strip_suffix('t').unwrap_or(rest);
+        !rest.is_empty()
+            && rest
+                .split('.')
+                .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+    })
+}
+
 pub struct RuleEngine {
     inner: RwLock<Inner>,
     snapshot: ArcSwap<Vec<BandwidthRule>>,
     network: ArcSwapOption<NetworkState>,
     utc_now: Box<dyn Fn() -> DateTime<Utc> + Send + Sync>,
     rules_changed: Mutex<Vec<ChangeHandler>>,
+    matches: Mutex<HashMap<Uuid, RuleMatches>>,
+    unnamed: Mutex<HashMap<Uuid, i64>>,
 }
 
 impl Default for RuleEngine {
@@ -97,7 +156,85 @@ impl RuleEngine {
             network: ArcSwapOption::empty(),
             utc_now,
             rules_changed: Mutex::new(Vec::new()),
+            matches: Mutex::new(HashMap::new()),
+            unnamed: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Counts a connection for the rule that decides it. Once a connection, never once a packet.
+    pub fn count_match(&self, rule_id: Uuid) {
+        let now = (self.utc_now)();
+        let mut matches = self.matches.lock();
+        let entry = matches.entry(rule_id).or_insert_with(|| RuleMatches {
+            rule_id,
+            connections: 0,
+            last_utc: now,
+        });
+        entry.connections = entry.connections.saturating_add(1);
+        entry.last_utc = now;
+    }
+
+    /// What the rule matched so far, or None when no connection has fallen under it yet.
+    pub fn matches_of(&self, rule_id: Uuid) -> Option<RuleMatches> {
+        self.matches.lock().get(&rule_id).cloned()
+    }
+
+    /// What the rules in the list matched, to be kept across a restart.
+    pub fn save_matches(&self) -> Vec<RuleMatches> {
+        let rules = self.snapshot.load();
+        let matches = self.matches.lock();
+        rules
+            .iter()
+            .filter_map(|rule| matches.get(&rule.id).cloned())
+            .collect()
+    }
+
+    /// Puts back what `save_matches` gave before a restart.
+    pub fn restore_matches(&self, saved: &[RuleMatches]) {
+        let mut matches = self.matches.lock();
+        for entry in saved {
+            if entry.connections > 0 && !entry.rule_id.is_nil() {
+                matches.insert(entry.rule_id, entry.clone());
+            }
+        }
+    }
+
+    /// Counts a connection nobody saw a name for, under every active domain rule in force that it
+    /// fits apart from the name. An app that looks names up itself over HTTPS leaves nothing to
+    /// match.
+    #[allow(clippy::too_many_arguments)]
+    pub fn count_unnamed(
+        &self,
+        process_name: &str,
+        process_path: Option<&str>,
+        remote_address: Option<&IpAddr>,
+        remote_port: Option<i32>,
+        protocol: Option<&str>,
+        country_code: Option<&str>,
+        services: Option<&[String]>,
+        past_a_link: bool,
+    ) {
+        let rules = self.snapshot.load();
+        let network = self.network_arc();
+        let now = (self.utc_now)();
+        let scope = remote_address.map(|address| traffic_scope::scope_of(*address, false, past_a_link));
+        let mut unnamed = self.unnamed.lock();
+        for rule in rules.iter() {
+            if rule.dns_domain_filter.is_some()
+                && rule.is_active_at(now, network.as_deref())
+                && rule.matches_process_services(process_name, process_path, services)
+                && rule.matches_connection_in_scope(remote_address, remote_port, protocol, scope)
+                && rule.matches_country(country_code)
+            {
+                let entry = unnamed.entry(rule.id).or_insert(0);
+                *entry = entry.saturating_add(1);
+            }
+        }
+    }
+
+    /// How many connections a domain rule couldn't go by since the engine started, for want of a name.
+    pub fn unnamed_of(&self, rule_id: Uuid) -> i64 {
+        self.unnamed.lock().get(&rule_id).copied().unwrap_or(0)
     }
 
     pub fn subscribe_rules_changed(&self, handler: ChangeHandler) {
@@ -301,10 +438,73 @@ impl RuleEngine {
     /// Whether a rule that's turned on names the program, whatever its hours and connections.
     /// Ask mode leaves such a program alone: someone already decided about it.
     pub fn has_rule_for(&self, process_name: &str, process_path: Option<&str>, services: Option<&[String]>) -> bool {
+        self.has_rule_for_family(process_name, process_path, services, None)
+    }
+
+    /// `has_rule_for`, and whether the program is covered by a rule that includes its children
+    /// through `head`.
+    pub fn has_rule_for_family(
+        &self,
+        process_name: &str,
+        process_path: Option<&str>,
+        services: Option<&[String]>,
+        head: Option<&FamilyHead>,
+    ) -> bool {
         let rules = self.snapshot.load();
-        rules
-            .iter()
-            .any(|rule| rule.enabled && rule.matches_process_services(process_name, process_path, services))
+        rules.iter().any(|rule| {
+            rule.enabled
+                && (rule.matches_process_services(process_name, process_path, services)
+                    || (rule.include_children
+                        && rule.covers(process_name, process_path, services, head)))
+        })
+    }
+
+    /// First active rule covering all of the process's connections, following `head` when a rule
+    /// includes the programs it starts.
+    pub fn find_process_wide_rule_for(
+        &self,
+        process_name: &str,
+        process_path: Option<&str>,
+        services: Option<&[String]>,
+        head: Option<&FamilyHead>,
+    ) -> Option<BandwidthRule> {
+        let rules = self.snapshot.load();
+        let network = self.network_arc();
+        let now = (self.utc_now)();
+        for rule in rules.iter() {
+            if !rule.has_connection_filters()
+                && rule.is_active_at(now, network.as_deref())
+                && rule.covers(process_name, process_path, services, head)
+            {
+                return Some(rule.clone());
+            }
+        }
+        None
+    }
+
+    /// Whether the rule deciding the whole process gives each process the whole limit. A rule with
+    /// a connection filter always has one limit for all it matches, and so do host programs.
+    pub fn limits_each_process_for(
+        &self,
+        process_name: &str,
+        process_path: Option<&str>,
+        services: Option<&[String]>,
+        head: Option<&FamilyHead>,
+    ) -> Option<bool> {
+        self.find_process_wide_rule_for(process_name, process_path, services, head)
+            .map(|rule| rule.limit_each_process || is_host_program(process_name, process_path))
+    }
+
+    /// Whether the rule deciding the whole process leaves it out of the whole-PC limit.
+    pub fn skips_pc_limit_for(
+        &self,
+        process_name: &str,
+        process_path: Option<&str>,
+        services: Option<&[String]>,
+        head: Option<&FamilyHead>,
+    ) -> Option<bool> {
+        self.find_process_wide_rule_for(process_name, process_path, services, head)
+            .map(|rule| rule.skip_pc_limit)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -320,13 +520,49 @@ impl RuleEngine {
         services: Option<&[String]>,
         resolved_domains: Option<&[String]>,
     ) -> Option<BandwidthRule> {
+        self.find_matching_rule_full(
+            process_name,
+            process_path,
+            remote_address,
+            remote_port,
+            protocol,
+            country_code,
+            resolved_domain,
+            services,
+            resolved_domains,
+            false,
+            false,
+            None,
+        )
+    }
+
+    /// Like `find_matching_rule_with_connection`, and with the packet's loopback and past-a-link
+    /// flags for the traffic scope, and the family head for rules that include the programs a
+    /// program starts. The rule returned is the deciding rule.
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_matching_rule_full(
+        &self,
+        process_name: &str,
+        process_path: Option<&str>,
+        remote_address: Option<&IpAddr>,
+        remote_port: Option<i32>,
+        protocol: Option<&str>,
+        country_code: Option<&str>,
+        resolved_domain: Option<&str>,
+        services: Option<&[String]>,
+        resolved_domains: Option<&[String]>,
+        loopback: bool,
+        past_a_link: bool,
+        head: Option<&FamilyHead>,
+    ) -> Option<BandwidthRule> {
         let rules = self.snapshot.load();
         let network = self.network_arc();
         let now = (self.utc_now)();
+        let scope = remote_address.map(|address| traffic_scope::scope_of(*address, loopback, past_a_link));
         for rule in rules.iter() {
             if rule.is_active_at(now, network.as_deref())
-                && rule.matches_process_services(process_name, process_path, services)
-                && rule.matches_connection(remote_address, remote_port, protocol)
+                && rule.covers(process_name, process_path, services, head)
+                && rule.matches_connection_in_scope(remote_address, remote_port, protocol, scope)
                 && rule.matches_country(country_code)
                 && rule.matches_domain_aliases(resolved_domain, resolved_domains)
             {
@@ -334,6 +570,11 @@ impl RuleEngine {
             }
         }
         None
+    }
+
+    /// The side of the network a remote address is on, for callers that classify before matching.
+    pub fn scope_of(remote: IpAddr, loopback: bool, past_a_link: bool) -> TrafficScope {
+        traffic_scope::scope_of(remote, loopback, past_a_link)
     }
 
     pub fn get_rules_by_group(&self, group_name: &str) -> Vec<BandwidthRule> {
@@ -597,6 +838,14 @@ fn validate_rule(rule: &BandwidthRule, existing: Option<&BandwidthRule>) -> Resu
         return Err(RuleError("Quota limit cannot be negative.".to_string()));
     }
     if let Some(quota) = &rule.quota {
+        if !(1..=31).contains(&quota.reset_day)
+            && existing.and_then(|e| e.quota.as_ref()).map(|q| q.reset_day) != Some(quota.reset_day)
+        {
+            return Err(RuleError(format!(
+                "Quota resetDay {} must be a day of the month, from 1 to 31.",
+                quota.reset_day
+            )));
+        }
         use onl_core::models::QuotaAction;
         if quota.on_exceeded == QuotaAction::Throttle
             && quota.throttle_bytes_per_second <= 0
@@ -1148,6 +1397,126 @@ mod tests {
         RuleEngine::with_clock(Box::new(move || {
             DateTime::<Utc>::from_timestamp(now.load(Ordering::SeqCst), 0).unwrap()
         }))
+    }
+
+    #[test]
+    fn traffic_scope_filters_by_side_of_network() {
+        use onl_core::models::TrafficScope;
+        let engine = RuleEngine::new();
+        let mut rule = rule("steam");
+        rule.traffic_scope = TrafficScope::Internet;
+        engine.add_rule(rule).unwrap();
+        let remote: IpAddr = "93.184.216.34".parse().unwrap();
+        let local: IpAddr = "192.168.1.20".parse().unwrap();
+        let found = engine.find_matching_rule_with_connection(
+            "steam", None, Some(&remote), Some(443), Some("TCP"), None, None, None, None,
+        );
+        assert!(found.is_some(), "internet traffic matches an Internet-scope rule");
+        let local_found = engine.find_matching_rule_with_connection(
+            "steam", None, Some(&local), Some(443), Some("TCP"), None, None, None, None,
+        );
+        assert!(local_found.is_none(), "local traffic skips an Internet-scope rule");
+        // Loopback is neither side, so only an All-scope rule takes it in.
+        assert!(engine
+            .find_matching_rule_full("steam", None, Some(&remote), Some(443), Some("TCP"), None, None, None, None, true, false, None)
+            .is_none());
+        // Past a link, a private remote is internet traffic.
+        assert!(engine
+            .find_matching_rule_full("steam", None, Some(&local), Some(443), Some("TCP"), None, None, None, None, false, true, None)
+            .is_some());
+        // Without a remote address the scope filter isn't applied.
+        assert!(engine
+            .find_matching_rule_with_connection("steam", None, None, None, None, None, None, None, None)
+            .is_some());
+    }
+
+    #[test]
+    fn include_children_matches_family_head_and_exposes_flags() {
+        let engine = RuleEngine::new();
+        let mut launcher = rule("launcher");
+        launcher.include_children = true;
+        launcher.limit_each_process = false;
+        launcher.skip_pc_limit = true;
+        engine.add_rule(launcher).unwrap();
+        let head = FamilyHead {
+            process_id: 10,
+            started_at: 5,
+            name: "launcher".into(),
+            path: Some(r"C:\Games\launcher.exe".into()),
+        };
+        let found = engine.find_matching_rule_full(
+            "helper", Some(r"C:\Temp\helper.exe"), Some(&"93.184.216.34".parse().unwrap()), Some(443), Some("TCP"),
+            None, None, None, None, false, false, Some(&head),
+        );
+        assert_eq!(found.unwrap().process_name.as_deref(), Some("launcher"));
+        assert!(engine.has_rule_for_family("helper", None, None, Some(&head)));
+        // Child with a rule of its own doesn't use the launcher's rule.
+        let mut own = rule("helper");
+        own.action = RuleAction::Allow;
+        own.priority = 5;
+        engine.add_rule(own).unwrap();
+        let found = engine.find_matching_rule_full(
+            "helper", None, None, None, None, None, None, None, None, false, false, Some(&head),
+        );
+        assert_eq!(found.unwrap().action, RuleAction::Allow);
+        assert_eq!(engine.skips_pc_limit_for("helper", None, None, Some(&head)), Some(false));
+        assert_eq!(engine.skips_pc_limit_for("launcher", None, None, None), Some(true));
+        assert_eq!(engine.limits_each_process_for("launcher", None, None, None), Some(false));
+        // Host programs never share a limit.
+        assert!(is_host_program("python3.12", None));
+        assert!(is_host_program("java.exe", None));
+        assert!(!is_host_program("steam", None));
+        let py = rule("python");
+        engine.add_rule(py).unwrap();
+        assert_eq!(engine.limits_each_process_for("python", None, None, None), Some(true));
+    }
+
+    #[test]
+    fn match_counters_and_unnamed_connections() {
+        let engine = RuleEngine::new();
+        let mut rule = rule("browser");
+        rule.dns_domain_filter = Some("*.example.com".into());
+        let mut rule = engine.add_rule(rule).unwrap();
+        assert!(engine.matches_of(rule.id).is_none());
+        assert_eq!(engine.unnamed_of(rule.id), 0);
+        engine.count_match(rule.id);
+        engine.count_match(rule.id);
+        let matches = engine.matches_of(rule.id).unwrap();
+        assert_eq!(matches.connections, 2);
+        assert_eq!(matches.rule_id, rule.id);
+        // Unnamed counts only active domain rules the connection fits apart from the name.
+        let remote: IpAddr = "93.184.216.34".parse().unwrap();
+        let local: IpAddr = "192.168.1.2".parse().unwrap();
+        engine.count_unnamed("browser", None, Some(&remote), Some(443), Some("TCP"), None, None, false);
+        engine.count_unnamed("other", None, Some(&remote), Some(443), Some("TCP"), None, None, false);
+        assert_eq!(engine.unnamed_of(rule.id), 1);
+        // Scope counts too.
+        rule.traffic_scope = TrafficScope::Internet;
+        engine.update_rule(rule.clone()).unwrap();
+        engine.count_unnamed("browser", None, Some(&local), Some(443), Some("TCP"), None, None, false);
+        assert_eq!(engine.unnamed_of(rule.id), 1);
+        // Save/restore keeps the counters.
+        let saved = engine.save_matches();
+        let other = RuleEngine::new();
+        other.add_rule(rule).unwrap();
+        other.restore_matches(&saved);
+        assert_eq!(other.matches_of(rule_id_of(&other)).unwrap().connections, 2);
+    }
+
+    fn rule_id_of(engine: &RuleEngine) -> Uuid {
+        engine.get_all_rules()[0].id
+    }
+
+    #[test]
+    fn reset_day_is_validated_like_the_original() {
+        let engine = RuleEngine::new();
+        let mut rule = rule("steam");
+        rule.quota = Some(QuotaConfig { limit_bytes: 1000, reset_day: 0, ..Default::default() });
+        assert!(engine.add_rule(rule.clone()).unwrap_err().0.contains("from 1 to 31"));
+        rule.quota.as_mut().unwrap().reset_day = 32;
+        assert!(engine.add_rule(rule.clone()).unwrap_err().0.contains("from 1 to 31"));
+        rule.quota.as_mut().unwrap().reset_day = 31;
+        assert!(engine.add_rule(rule).is_ok());
     }
 
     #[test]

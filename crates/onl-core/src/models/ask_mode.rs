@@ -89,6 +89,13 @@ pub struct AskAnswer {
     /// For `AskChoice::Limit`: 0 leaves that direction unlimited.
     pub download_bytes_per_second: i64,
     pub upload_bytes_per_second: i64,
+    /// Use the suggested wildcard path for the rule (a versioned folder, or a signed updater's
+    /// temp folder when a publisher is known).
+    #[serde(default)]
+    pub use_wildcard_path: bool,
+    /// The verified publisher of the program, needed before a whole temp folder can be covered.
+    #[serde(default)]
+    pub publisher_filter: Option<String>,
 }
 
 impl Default for AskAnswer {
@@ -98,6 +105,8 @@ impl Default for AskAnswer {
             choice: AskChoice::Allow,
             download_bytes_per_second: 0,
             upload_bytes_per_second: 0,
+            use_wildcard_path: false,
+            publisher_filter: None,
         }
     }
 }
@@ -107,6 +116,12 @@ impl Default for AskAnswer {
 #[serde(rename_all = "camelCase")]
 pub struct AskStatus {
     pub enabled: bool,
+    /// Whether Ask mode also comes on by itself while the connection is metered.
+    #[serde(default)]
+    pub ask_when_metered: bool,
+    /// It's on only because the connection is metered, and goes off again when that ends.
+    #[serde(default)]
+    pub on_for_metered: bool,
     #[serde(default)]
     pub pending: Vec<AskPrompt>,
 }

@@ -1,11 +1,11 @@
 use super::quota_tracker::QuotaTracker;
 use super::rule_engine::RuleEngine;
 use crate::interception::FlowTracker;
-use crate::monitoring::{ProcessProtection, ProtectedProcesses, ServiceHostsSource, TokenCheck};
+use crate::monitoring::{ProcessFamilies, ProcessProtection, ProtectedProcesses, ServiceHostsSource, TokenCheck};
 use crate::rate_limiting::ProcessRateLimiter;
 use chrono::Utc;
 use onl_core::models::{BandwidthRule, NetworkState, QuotaAction, RuleAction, RuleDirection, TrafficPriority};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use uuid::Uuid;
@@ -18,6 +18,10 @@ struct Policy {
     upload: i64,
     drop: bool,
     priority: TrafficPriority,
+    /// Each process of the program gets the whole limit rather than sharing one.
+    each_process: bool,
+    /// The rule leaves the process out of the whole-PC limit.
+    skip_pc_limit: bool,
 }
 
 impl Policy {
@@ -27,6 +31,8 @@ impl Policy {
             upload: 0,
             drop: true,
             priority: TrafficPriority::Normal,
+            each_process: false,
+            skip_pc_limit: false,
         }
     }
 }
@@ -52,6 +58,7 @@ pub struct RuleReconciler {
     service_hosts: Option<Arc<dyn ServiceHostsSource>>,
     token_check: Option<TokenCheckFn>,
     inner: Mutex<ReconcilerInner>,
+    families: RwLock<Option<Arc<ProcessFamilies>>>,
 }
 
 impl RuleReconciler {
@@ -76,6 +83,7 @@ impl RuleReconciler {
                 used_up_quotas: Vec::new(),
                 inputs: HashSet::new(),
             }),
+            families: RwLock::new(None),
         });
         let weak: Weak<RuleReconciler> = Arc::downgrade(&reconciler);
         flow_tracker.on_flow_registered(Arc::new(move |process_id, process_name, process_path| {
@@ -84,6 +92,16 @@ impl RuleReconciler {
             }
         }));
         reconciler
+    }
+
+    /// Gives the reconciler the process families, so a rule that includes the programs its
+    /// program starts covers and limits them too.
+    pub fn set_families(&self, families: Arc<ProcessFamilies>) {
+        *self.families.write() = Some(families);
+    }
+
+    fn head_of(&self, process_id: u32) -> Option<onl_core::models::FamilyHead> {
+        self.families.read().as_ref().and_then(|f| f.head_of(process_id))
     }
 
     pub fn reconcile(&self) {
@@ -253,11 +271,10 @@ impl RuleReconciler {
         {
             return None;
         }
-        let mut policy = self.rule_limit_for(process_name, process_path, services.as_deref());
+        let head = self.head_of(process_id);
+        let mut policy = self.rule_limit_for(process_id, process_name, process_path, services.as_deref(), head.as_ref());
         for rule in used_up_quotas {
-            if !rule
-                .matches_process_services(process_name, process_path, services.as_deref())
-            {
+            if !rule.covers(process_name, process_path, services.as_deref(), head.as_ref()) {
                 continue;
             }
             let Some(quota) = &rule.quota else { continue };
@@ -271,14 +288,17 @@ impl RuleReconciler {
 
     fn rule_limit_for(
         &self,
+        process_id: u32,
         process_name: &str,
         process_path: Option<&str>,
         services: Option<&[String]>,
+        head: Option<&onl_core::models::FamilyHead>,
     ) -> Option<Policy> {
+        let _ = process_id;
         let network = self.rule_engine.network();
         let rule = self
             .rule_engine
-            .find_process_wide_rule(process_name, process_path, services)?;
+            .find_process_wide_rule_for(process_name, process_path, services, head)?;
         if rule.action == RuleAction::Block || !rule.is_active_now_on(network.as_ref()) {
             return None;
         }
@@ -294,12 +314,20 @@ impl RuleReconciler {
         } else {
             0
         };
-        if download > 0 || upload > 0 || rule.traffic_priority != TrafficPriority::Normal {
+        let each_process = rule.limit_each_process
+            || crate::rules::rule_engine::is_host_program(process_name, process_path);
+        if download > 0
+            || upload > 0
+            || rule.traffic_priority != TrafficPriority::Normal
+            || rule.skip_pc_limit
+        {
             Some(Policy {
                 download,
                 upload,
                 drop: false,
                 priority: rule.traffic_priority,
+                each_process,
+                skip_pc_limit: rule.skip_pc_limit,
             })
         } else {
             None
@@ -355,6 +383,8 @@ fn throttle(policy: Option<Policy>, bytes_per_second: i64) -> Option<Policy> {
             upload: bytes_per_second,
             drop: false,
             priority: TrafficPriority::Normal,
+            each_process: false,
+            skip_pc_limit: false,
         }),
         Some(current) => Some(Policy {
             download: tighter(current.download, bytes_per_second),
@@ -557,6 +587,7 @@ mod tests {
         rule.quota = Some(QuotaConfig {
             limit_bytes: 1000,
             period: QuotaPeriod::Daily,
+            reset_day: 1,
             on_exceeded: QuotaAction::Block,
             throttle_bytes_per_second: 0,
             warning_percent: 80,
@@ -589,6 +620,32 @@ mod tests {
         assert!(!h.limiter.is_blocked(600));
         assert_eq!(h.limiter.try_get_limit(600), Some((20_000, 20_000)));
         assert!(h.limiter.try_reserve(600, 10, false, Duration::from_secs(1)).is_some());
+    }
+
+    #[test]
+    fn include_children_rule_limits_the_programs_its_program_started() {
+        use crate::monitoring::running_processes::RunningProcess;
+        use crate::monitoring::{HeldState, ProcessFamilies};
+        let h = harness();
+        let mut rule = limit_rule("launcher", 5000, 0);
+        rule.include_children = true;
+        h.engine.add_rule(rule).unwrap();
+        let families = ProcessFamilies::new(
+            h.engine.clone(),
+            || {
+                Ok(vec![
+                    RunningProcess { process_id: 800, parent_id: 1, started_at: 100, name: "launcher".into() },
+                    RunningProcess { process_id: 801, parent_id: 800, started_at: 120, name: "helper".into() },
+                ])
+            },
+            |_| None,
+            |_, _| Some(HeldState::Unheld),
+        );
+        families.refresh_at(1000);
+        h.reconciler.set_families(families);
+        h.reconciler.reconcile_after_rule_change();
+        h.flows.register_flow(flow(50000), 801, "helper", Some(r"C:\Temp\helper.exe"), None, None);
+        assert_eq!(h.limiter.try_get_limit(801), Some((5000, 0)));
     }
 
     #[test]

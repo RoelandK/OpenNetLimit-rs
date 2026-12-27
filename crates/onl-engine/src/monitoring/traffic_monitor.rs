@@ -1,4 +1,6 @@
 use super::held_process::{self, HeldState};
+use super::limit_watch::{LimitWatch, Limited};
+use super::process_families::ProcessFamilies;
 use super::process_image;
 use super::process_token::{self, TokenCheckCacheFn};
 use super::protected_processes::{ProcessProtection, ProtectedProcesses, TokenCheck};
@@ -9,11 +11,12 @@ use crate::rate_limiting::ProcessRateLimiter;
 use crate::rules::RuleEngine;
 use chrono::{DateTime, Duration, Utc};
 use onl_core::models::{
-    BandwidthRule, PortFilter, ProcessTrafficInfo, ProcessUsageDelta, RuleAction, TrafficPriority,
-    TrafficSnapshot, TrafficUsageDelta,
+    BandwidthRule, LimitOverrun, NetworkState, PortFilter, ProcessTrafficInfo, ProcessUsageDelta, RuleAction,
+    RuleDirection, TrafficPriority, TrafficSnapshot, TrafficUsageDelta,
 };
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
@@ -21,6 +24,10 @@ use std::time::Duration as StdDuration;
 
 pub type HoldFn = Arc<dyn Fn(u32, DateTime<Utc>, Option<i64>) -> Option<HeldState> + Send + Sync>;
 pub type SnapshotHandler = Arc<dyn Fn(&TrafficSnapshot) + Send + Sync>;
+pub type AdapterOfFn = Arc<dyn Fn(IpAddr) -> Option<String> + Send + Sync>;
+
+/// The last times a limit didn't hold, kept at most.
+pub const OVERRUNS_KEPT: usize = 20;
 
 /// How long an exited process is kept on its own before its bytes join its program's total.
 pub const EXITED_KEPT_MINUTES: i64 = 10;
@@ -82,6 +89,10 @@ pub struct TrafficMonitorOptions {
     pub sample_on_timer: bool,
     pub utc_now: Option<Box<dyn Fn() -> DateTime<Utc> + Send + Sync>>,
     pub tick_ms: Option<Box<dyn Fn() -> i64 + Send + Sync>>,
+    /// Reads what Windows calls the network adapter with an address, for over-limit events.
+    pub adapter_of: Option<AdapterOfFn>,
+    /// Tells which processes follow the rule of the program that started them.
+    pub families: Option<Arc<ProcessFamilies>>,
 }
 
 impl Default for TrafficMonitorOptions {
@@ -97,6 +108,8 @@ impl Default for TrafficMonitorOptions {
             sample_on_timer: false,
             utc_now: None,
             tick_ms: None,
+            adapter_of: None,
+            families: None,
         }
     }
 }
@@ -119,6 +132,10 @@ pub struct TrafficMonitor {
     on_snapshot: Mutex<Vec<SnapshotHandler>>,
     stop: Arc<AtomicBool>,
     timer: Mutex<Option<JoinHandle<()>>>,
+    limit_watch: Mutex<LimitWatch>,
+    overruns: Mutex<VecDeque<LimitOverrun>>,
+    adapter_of: Option<AdapterOfFn>,
+    families: Option<Arc<ProcessFamilies>>,
 }
 
 impl TrafficMonitor {
@@ -150,6 +167,10 @@ impl TrafficMonitor {
             on_snapshot: Mutex::new(Vec::new()),
             stop: Arc::new(AtomicBool::new(false)),
             timer: Mutex::new(None),
+            limit_watch: Mutex::new(LimitWatch::new()),
+            overruns: Mutex::new(VecDeque::new()),
+            adapter_of: options.adapter_of,
+            families: options.families,
         });
         if sample_on_timer {
             monitor.clone().start_timer();
@@ -165,6 +186,9 @@ impl TrafficMonitor {
         flows: Option<Arc<FlowTracker>>,
         rule_engine: Option<Arc<RuleEngine>>,
     ) -> Arc<Self> {
+        let families = rule_engine
+            .as_ref()
+            .map(|engine| ProcessFamilies::for_service(engine.clone()));
         Self::new(TrafficMonitorOptions {
             snapshot_interval: StdDuration::from_secs(1),
             rate_limiter: Some(rate_limiter),
@@ -174,6 +198,7 @@ impl TrafficMonitor {
             hold_process: Some(Arc::new(|pid, utc, tick| held_process::hold(pid, utc, tick))),
             token_check: Some(Arc::new(process_token::check_cached)),
             sample_on_timer: true,
+            families,
             ..Default::default()
         })
     }
@@ -214,6 +239,11 @@ impl TrafficMonitor {
 
     pub fn on_snapshot(&self, handler: SnapshotHandler) {
         self.on_snapshot.lock().push(handler);
+    }
+
+    /// The process families the monitor tracks, for the interceptor and reconciler to read heads from.
+    pub fn families(&self) -> Option<Arc<ProcessFamilies>> {
+        self.families.clone()
     }
 
     pub fn record_bytes(
@@ -312,6 +342,7 @@ impl TrafficMonitor {
         let rules = self.rule_engine.as_ref().map(|e| e.get_all_rules());
         let network = self.rule_engine.as_ref().and_then(|e| e.network());
         let mut retired: Vec<(u32, Option<HeldState>)> = Vec::new();
+        let mut overruns: Vec<(LimitOverrun, u32)> = Vec::new();
         {
             let mut inner = self.inner.lock();
             // A tick already on its way when the monitor was disposed would hold processes again.
@@ -319,6 +350,10 @@ impl TrafficMonitor {
                 return;
             }
             let now = (self.utc_now)();
+            if let Some(families) = &self.families {
+                families.refresh_at((self.tick_ms)());
+            }
+            let mut watched: Vec<Limited> = Vec::new();
             let pids: Vec<u32> = inner.processes.keys().copied().collect();
             for pid in pids {
                 let (down_bytes, up_bytes) = inner.counters.remove(&pid).unwrap_or((0, 0));
@@ -332,6 +367,18 @@ impl TrafficMonitor {
                 entry.info.current_download_bytes_per_second = down;
                 entry.info.current_upload_bytes_per_second = up;
                 read_services(self.service_hosts.as_deref(), self.token_check.as_ref(), &mut entry.info);
+                if let Some(families) = &self.families {
+                    match families.head_of(pid) {
+                        Some(head) if head.process_id != pid => {
+                            entry.info.started_by = Some(head.name.clone());
+                            entry.info.head = Some(head);
+                        }
+                        _ => {
+                            entry.info.started_by = None;
+                            entry.info.head = None;
+                        }
+                    }
+                }
                 if let Some(limiter) = &self.rate_limiter {
                     let limited = limiter.try_get_limit(pid);
                     entry.info.download_limit_bytes_per_second =
@@ -343,13 +390,158 @@ impl TrafficMonitor {
                 let blocked = self.rate_limiter.as_ref().is_some_and(|l| l.is_blocked(pid))
                     || Self::blocked_by_rule(rules.as_deref(), &entry.info, network.as_ref());
                 entry.info.is_blocked = !entry.info.is_protected && blocked;
+                let wide = Self::process_wide_rule(rules.as_deref(), network.as_ref(), &entry.info);
+                entry.info.skips_pc_limit = wide.as_ref().is_some_and(|r| r.skip_pc_limit);
+                entry.info.has_own_limit = wide.as_ref().is_some_and(|r| {
+                    r.limit_each_process
+                        || crate::rules::rule_engine::is_host_program(
+                            &entry.info.process_name,
+                            entry.info.process_path.as_deref(),
+                        )
+                });
+                if let Some(limit) = Self::limit_on(rules.as_deref(), network.as_ref(), &entry.info) {
+                    watched.push(limit);
+                }
             }
+            let sample = self
+                .limit_watch
+                .lock()
+                .sample(&watched, self.interval_seconds, (self.utc_now)());
+            for entry in inner.processes.values_mut() {
+                let pid = entry.info.process_id;
+                entry.info.download_over_limit_bytes_per_second = sample.over_download.get(&pid).copied();
+                entry.info.upload_over_limit_bytes_per_second = sample.over_upload.get(&pid).copied();
+            }
+            overruns = sample.overruns;
             fold_exited(&mut inner, now, (self.utc_now)());
         }
         // Out of the lock: letting go touches the flow tracker and cached token.
         for (pid, process) in retired {
             self.let_go(pid, process);
         }
+        for (mut overrun, pid) in overruns {
+            overrun.adapter = self.adapter_of_overrun(pid, overrun.direction);
+            let mut stored = self.overruns.lock();
+            stored.push_back(overrun);
+            while stored.len() > OVERRUNS_KEPT {
+                stored.pop_front();
+            }
+        }
+    }
+
+    /// The first active rule covering all of the process's connections (not one scoped to a
+    /// port, address, protocol, domain or country).
+    fn process_wide_rule<'a>(
+        rules: Option<&'a [BandwidthRule]>,
+        network: Option<&NetworkState>,
+        info: &ProcessTrafficInfo,
+    ) -> Option<&'a BandwidthRule> {
+        let now = Utc::now();
+        rules?.iter().find(|rule| {
+            !rule.has_connection_filters()
+                && rule.is_active_at(now, network)
+                && rule.covers(
+                    &info.process_name,
+                    info.process_path.as_deref(),
+                    info.services.as_deref(),
+                    info.head.as_ref(),
+                )
+        })
+    }
+
+    /// The limit that should hold everything the process moves, or None when none does. One some
+    /// of whose connections go by another rule's limit, or are let through, isn't watched.
+    fn limit_on(
+        rules: Option<&[BandwidthRule]>,
+        network: Option<&NetworkState>,
+        info: &ProcessTrafficInfo,
+    ) -> Option<Limited> {
+        if info.is_protected || info.is_blocked {
+            return None;
+        }
+        let now = Utc::now();
+        let mut rule: Option<&BandwidthRule> = None;
+        for candidate in rules.unwrap_or(&[]) {
+            if !candidate.is_active_at(now, network)
+                || !candidate.covers(
+                    &info.process_name,
+                    info.process_path.as_deref(),
+                    info.services.as_deref(),
+                    info.head.as_ref(),
+                )
+            {
+                continue;
+            }
+            if !candidate.has_connection_filters() {
+                rule = Some(candidate);
+                break;
+            }
+            // What a Block rule drops doesn't count as traffic.
+            if candidate.action != RuleAction::Block {
+                return None;
+            }
+        }
+        let sets = rule.is_some_and(|r| r.action == RuleAction::Limit);
+        let rate = |way: RuleDirection| -> i64 {
+            let Some(rule) = rule.filter(|_| sets) else { return 0 };
+            let applies = match way {
+                RuleDirection::Download => matches!(rule.direction, RuleDirection::Both | RuleDirection::Download),
+                RuleDirection::Upload => matches!(rule.direction, RuleDirection::Both | RuleDirection::Upload),
+                RuleDirection::Both => false,
+            };
+            if applies {
+                if way == RuleDirection::Upload {
+                    rule.upload_bytes_per_second
+                } else {
+                    rule.download_bytes_per_second
+                }
+            } else {
+                0
+            }
+        };
+        let download = info
+            .download_limit_bytes_per_second
+            .unwrap_or_else(|| rate(RuleDirection::Download));
+        let upload = info
+            .upload_limit_bytes_per_second
+            .unwrap_or_else(|| rate(RuleDirection::Upload));
+        if download <= 0 && upload <= 0 {
+            return None;
+        }
+        Some(Limited {
+            process_id: info.process_id,
+            process_name: info.process_name.clone(),
+            share: info.process_id,
+            download_limit: download,
+            upload_limit: upload,
+            download_speed: info.current_download_bytes_per_second,
+            upload_speed: info.current_upload_bytes_per_second,
+            rule_id: rule.map(|r| r.id),
+            rule_name: rule.map(|r| r.name.clone()),
+        })
+    }
+
+    /// The last times a limit didn't hold, newest first, at most 20.
+    pub fn get_limit_overruns(&self) -> Vec<LimitOverrun> {
+        self.overruns.lock().iter().rev().cloned().collect()
+    }
+
+    /// The adapter the process's busiest connection was on, None when it couldn't be read.
+    fn adapter_of_overrun(&self, process_id: u32, direction: RuleDirection) -> Option<String> {
+        let flows = self.flows.as_ref()?;
+        let connections = flows.get_connections_by_process(process_id);
+        let busiest = connections.into_iter().max_by_key(|c| {
+            if direction == RuleDirection::Upload {
+                c.bytes_sent
+            } else {
+                c.bytes_received
+            }
+        })?;
+        let address = busiest.flow_key.local_address;
+        if let Some(adapter_of) = &self.adapter_of {
+            return adapter_of(address);
+        }
+        adapter_with(address)
     }
 
     /// Whether the packets of every connection of the app fall under a Block rule.
@@ -359,7 +551,12 @@ impl TrafficMonitor {
         for rule in rules {
             if rule.has_connection_filters()
                 || !rule.is_active_at(now, network)
-                || !rule.matches_process_services(&info.process_name, info.process_path.as_deref(), info.services.as_deref())
+                || !rule.covers(
+                    &info.process_name,
+                    info.process_path.as_deref(),
+                    info.services.as_deref(),
+                    info.head.as_ref(),
+                )
             {
                 continue;
             }
@@ -534,6 +731,15 @@ impl TrafficUsageSource for TrafficMonitor {
         all.extend(inner.retired.values().cloned());
         all
     }
+}
+
+/// What Windows calls the adapter with this address, None when none has it or they can't be read.
+fn adapter_with(address: IpAddr) -> Option<String> {
+    let adapters = crate::interception::read_adapters().ok()?;
+    adapters
+        .into_iter()
+        .find(|adapter| adapter.addresses.contains(&address))
+        .map(|adapter| adapter.description)
 }
 
 fn held_since(info: &ProcessTrafficInfo) -> Moment {
@@ -826,6 +1032,94 @@ mod tests {
         let totals = monitor.get_usage_totals();
         assert!(totals.iter().any(|p| p.process_id == 77 && p.total_bytes_received == 500));
         let _ = now;
+    }
+
+    #[test]
+    fn over_limit_tracking_records_event_with_speed_rule_and_adapter() {
+        use crate::rules::RuleEngine;
+        use onl_core::models::{BandwidthRule, FlowKey, RuleAction, RuleDirection, TransportProtocol};
+        use std::net::{IpAddr, Ipv4Addr};
+        let engine = Arc::new(RuleEngine::new());
+        let mut rule = BandwidthRule::default();
+        rule.name = "steam cap".into();
+        rule.process_name = Some("steam".into());
+        rule.action = RuleAction::Limit;
+        rule.direction = RuleDirection::Both;
+        rule.download_bytes_per_second = 1_000_000;
+        let rule = engine.add_rule(rule).unwrap();
+        let limiter = ProcessRateLimiter::new();
+        limiter.set_limit(50, 1_000_000, 0);
+        let flows = Arc::new(FlowTracker::new());
+        let local: IpAddr = Ipv4Addr::new(192, 168, 1, 5).into();
+        let flow_key = FlowKey {
+            protocol: TransportProtocol::Tcp,
+            local_address: local,
+            local_port: 50000,
+            remote_address: IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            remote_port: 443,
+        };
+        flows.register_flow(flow_key, 50, "steam", None, None, None);
+        flows.add_connection_bytes(flow_key, 0, 100);
+        let monitor = TrafficMonitor::new(TrafficMonitorOptions {
+            snapshot_interval: StdDuration::from_secs(1),
+            rate_limiter: Some(limiter),
+            rule_engine: Some(engine),
+            flows: Some(flows),
+            adapter_of: Some(Arc::new(move |addr| (addr == local).then(|| "Ethernet".to_string()))),
+            ..Default::default()
+        });
+        for _ in 0..11 {
+            monitor.record_bytes(50, "steam", 2_000_000, false, Some(r"C:\steam.exe"), None, None);
+            monitor.sample_rates();
+        }
+        let info = monitor.get_process_info(50).unwrap();
+        assert_eq!(info.download_over_limit_bytes_per_second, Some(2_000_000));
+        let overruns = monitor.get_limit_overruns();
+        assert_eq!(overruns.len(), 1);
+        let over = &overruns[0];
+        assert_eq!(over.process_name, "steam");
+        assert_eq!(over.rule_id, Some(rule.id));
+        assert_eq!(over.rule_name.as_deref(), Some("steam cap"));
+        assert_eq!(over.direction, RuleDirection::Download);
+        assert_eq!(over.limit_bytes_per_second, 1_000_000);
+        assert_eq!(over.measured_bytes_per_second, 2_000_000);
+        assert_eq!(over.adapter.as_deref(), Some("Ethernet"));
+    }
+
+    #[test]
+    fn exited_process_is_retired_promptly_and_its_flows_are_dropped() {
+        use crate::monitoring::held_process::START_STAMP_LAG_MS;
+        use onl_core::models::{FlowKey, TransportProtocol};
+        use std::net::{IpAddr, Ipv4Addr};
+        let flows = Arc::new(FlowTracker::new());
+        let flow_key = FlowKey {
+            protocol: TransportProtocol::Tcp,
+            local_address: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5)),
+            local_port: 50000,
+            remote_address: IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            remote_port: 443,
+        };
+        flows.register_flow(flow_key, 77, "oldapp", None, None, None);
+        let hold_fn: HoldFn = Arc::new(|_pid, _utc, _tick| {
+            Some(HeldState::Gone {
+                id_free_since: Utc::now() + Duration::seconds(1),
+                id_free_since_tick_ms: None,
+                held: None,
+            })
+        });
+        let _ = START_STAMP_LAG_MS;
+        let monitor = TrafficMonitor::new(TrafficMonitorOptions {
+            snapshot_interval: StdDuration::from_secs(1),
+            hold_process: Some(hold_fn),
+            flows: Some(flows.clone()),
+            ..Default::default()
+        });
+        monitor.record_bytes(77, "oldapp", 500, false, None, None, None);
+        assert!(monitor.get_process_info(77).is_some());
+        monitor.sample_rates();
+        assert!(monitor.get_process_info(77).is_none());
+        assert!(flows.lookup_connection(flow_key).is_none());
+        assert!(monitor.get_usage_totals().iter().any(|p| p.process_id == 77 && p.total_bytes_received == 500));
     }
 
     #[test]

@@ -1,16 +1,19 @@
 use crate::clock::monotonic_ms;
 use crate::monitoring::TrafficUsageSource;
 use crate::rules::rule_engine::RuleEngine;
-use chrono::{DateTime, Datelike, Days, Local, NaiveDate};
+use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Utc};
 use onl_core::models::{
-    BandwidthRule, ProcessTrafficInfo, QuotaAction, QuotaPeriod, RuleAction,
+    BandwidthRule, ProcessTrafficInfo, QuotaAction, QuotaConfig, QuotaPeriod, RuleAction, TrafficScope,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
 pub type QuotaEventHandler = Arc<dyn Fn(&str, &QuotaState) + Send + Sync>;
+/// What the programs a rule covers used since midnight on a day in the rule's own hours, from
+/// saved traffic history, or None when the history can't say.
+pub type UsedSinceFn = Arc<dyn Fn(&BandwidthRule, NaiveDate) -> Option<i64> + Send + Sync>;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,6 +48,13 @@ pub struct QuotaState {
     pub exceeded_notified: bool,
     #[serde(default)]
     pub percent_used: i32,
+    /// Whether the cap lasts the period at the pace so far. Null while it's too early to say,
+    /// or once it's used up.
+    #[serde(default)]
+    pub will_last: Option<bool>,
+    /// When it runs out at the pace so far, in UTC, if it won't last.
+    #[serde(default)]
+    pub runs_out_at: Option<DateTime<Utc>>,
 
     /// The limit in force when the quota was used up. Only a higher limit lifts it.
     #[serde(skip)]
@@ -55,10 +65,19 @@ pub struct QuotaState {
     /// The first day of the period this use belongs to.
     #[serde(skip)]
     pub(crate) period_start: NaiveDate,
+    /// The day of the month `period_start` was worked out from, for a monthly quota.
+    #[serde(skip)]
+    pub(crate) reset_day: i32,
+    /// When this count began, in local time.
+    #[serde(skip)]
+    pub(crate) counting_since: DateTime<Local>,
+    /// The side of the network the use was counted on, as of the last update.
+    #[serde(skip)]
+    pub(crate) scope: TrafficScope,
     /// What the apps had sent and received at the last update, or None before the first.
     #[serde(skip)]
     pub(crate) total_at_last_update: Option<i64>,
-    /// Whether the rule applied on the network at the last update.
+    /// Whether the rule applied at the last update, so the traffic from then counts.
     #[serde(skip)]
     pub(crate) applied_at_last_update: bool,
 }
@@ -80,9 +99,14 @@ impl Default for QuotaState {
             warning_notified: false,
             exceeded_notified: false,
             percent_used: 0,
+            will_last: None,
+            runs_out_at: None,
             used_up_at_limit_bytes: 0,
             stops: 0,
             period_start: NaiveDate::default(),
+            reset_day: 1,
+            counting_since: Local::now(),
+            scope: TrafficScope::All,
             total_at_last_update: None,
             applied_at_last_update: false,
         }
@@ -111,7 +135,8 @@ impl QuotaState {
             && opt_eq_ignore_case(&self.service_name, &rule.service_name)
     }
 
-    fn copy(&self) -> QuotaState {
+    fn copy_at(&self, now: DateTime<Local>) -> QuotaState {
+        let (will_last, runs_out_at) = forecast(self, now);
         let mut copy = QuotaState {
             rule_id: self.rule_id,
             process_name: self.process_name.clone(),
@@ -127,9 +152,14 @@ impl QuotaState {
             warning_notified: self.warning_notified,
             exceeded_notified: self.exceeded_notified,
             percent_used: self.percent_used(),
+            will_last,
+            runs_out_at,
             used_up_at_limit_bytes: self.used_up_at_limit_bytes,
             stops: self.stops,
             period_start: self.period_start,
+            reset_day: self.reset_day,
+            counting_since: self.counting_since,
+            scope: self.scope,
             total_at_last_update: self.total_at_last_update,
             applied_at_last_update: self.applied_at_last_update,
         };
@@ -162,12 +192,21 @@ pub struct SavedQuota {
     pub period: QuotaPeriod,
     /// The first day of the period `used_bytes` was used in.
     pub period_start: NaiveDate,
+    /// The rule's reset day then. A file from before there was one has none, which is the 1st.
+    pub reset_day: i32,
+    /// When the count began, in local time.
+    #[serde(default = "default_counting_since")]
+    pub counting_since: DateTime<Local>,
     pub used_bytes: i64,
     pub is_exceeded: bool,
     /// The limit in force when the quota was used up. Only a higher limit lifts it.
     pub used_up_at_limit_bytes: i64,
     pub warning_notified: bool,
     pub exceeded_notified: bool,
+}
+
+fn default_counting_since() -> DateTime<Local> {
+    Local.timestamp_opt(0, 0).single().unwrap_or_else(Local::now)
 }
 
 impl Default for SavedQuota {
@@ -179,6 +218,8 @@ impl Default for SavedQuota {
             service_name: None,
             period: QuotaPeriod::Daily,
             period_start: NaiveDate::default(),
+            reset_day: 1,
+            counting_since: default_counting_since(),
             used_bytes: 0,
             is_exceeded: false,
             used_up_at_limit_bytes: 0,
@@ -221,6 +262,7 @@ pub struct QuotaTracker {
     local_now: Box<dyn Fn() -> DateTime<Local> + Send + Sync>,
     warning_handlers: Mutex<Vec<QuotaEventHandler>>,
     exceeded_handlers: Mutex<Vec<QuotaEventHandler>>,
+    used_since: RwLock<Option<UsedSinceFn>>,
 }
 
 impl QuotaTracker {
@@ -255,7 +297,14 @@ impl QuotaTracker {
             local_now,
             warning_handlers: Mutex::new(Vec::new()),
             exceeded_handlers: Mutex::new(Vec::new()),
+            used_since: RwLock::new(None),
         }
+    }
+
+    /// Supplies what the programs a rule covers used since a day, from saved history, so moving a
+    /// monthly cap to a later reset day can leave out what was used before the new period began.
+    pub fn set_used_since(&self, used_since: UsedSinceFn) {
+        *self.used_since.write() = Some(used_since);
     }
 
     pub fn on_quota_warning(&self, handler: QuotaEventHandler) {
@@ -284,7 +333,10 @@ impl QuotaTracker {
         let ended: Vec<Uuid> = inner
             .unclaimed
             .values()
-            .filter(|q| q.period_start != period_start_of(q.period, now.date_naive()))
+            .filter(|q| {
+                q.period_start
+                    != QuotaConfig::period_start_on_with(q.period, q.reset_day, now.date_naive())
+            })
             .map(|q| q.rule_id)
             .collect();
         for id in ended {
@@ -299,6 +351,8 @@ impl QuotaTracker {
                 service_name: state.service_name.clone(),
                 period: state.period,
                 period_start: state.period_start,
+                reset_day: state.reset_day,
+                counting_since: state.counting_since,
                 used_bytes: state.used_bytes,
                 is_exceeded: state.is_exceeded,
                 used_up_at_limit_bytes: state.used_up_at_limit_bytes,
@@ -356,6 +410,7 @@ impl QuotaTracker {
         let rules: Vec<BandwidthRule> = all_rules.iter().filter(|r| counts(r)).cloned().collect();
         let processes = self.traffic_monitor.get_usage_totals();
         let now = (self.local_now)();
+        let now_utc = now.with_timezone(&chrono::Utc);
         let today = now.date_naive();
         let first_update = !inner.started;
         inner.started = true;
@@ -389,8 +444,9 @@ impl QuotaTracker {
             inner.removed.remove(&id);
         }
 
+        let used_since = self.used_since.read().clone();
         for rule in &rules {
-            let total_bytes = usage_of(rule, &processes);
+            let total_bytes = usage_of(rule, &processes, rule.traffic_scope);
             let stops = quota_stops.get(&rule.id).copied().unwrap_or(0);
 
             if !inner.quotas.contains_key(&rule.id) {
@@ -410,10 +466,10 @@ impl QuotaTracker {
             };
             if needs_new {
                 let state = if first_update {
-                    restored_state(rule, stops, today, &inner.saved)
-                        .unwrap_or_else(|| new_state(rule, 0, stops, today))
+                    restored_state(rule, stops, today, now, &inner.saved)
+                        .unwrap_or_else(|| new_state(rule, 0, stops, today, now))
                 } else {
-                    new_state(rule, total_bytes, stops, today)
+                    new_state(rule, total_bytes, stops, today, now)
                 };
                 inner.quotas.insert(rule.id, state);
             }
@@ -425,34 +481,53 @@ impl QuotaTracker {
             let levels_changed = quota.limit_bytes != state.limit_bytes
                 || quota.warning_percent != state.warning_percent;
             state.limit_bytes = quota.limit_bytes;
-            // A cap on a rule that follows the network counts only what the apps used while the
-            // rule applied. Off the rule's network, traffic raises the baseline instead.
+            // Moved to another side of the network, it keeps its use and counts the new side from here.
+            if state.scope != rule.traffic_scope {
+                let moved = total_bytes - usage_of(rule, &processes, state.scope);
+                state.baseline_bytes = state.baseline_bytes.saturating_add(moved);
+                if let Some(last) = &mut state.total_at_last_update {
+                    *last = last.saturating_add(moved);
+                }
+                state.scope = rule.traffic_scope;
+            }
+            // A cap counts only what the apps used while its rule applied: in its hours, on its
+            // network, in its profile. While it didn't apply (or is out of its hours), traffic
+            // raises the baseline instead of counting.
             if let Some(last) = state.total_at_last_update {
                 if !state.applied_at_last_update && total_bytes > last {
                     state.baseline_bytes = state.baseline_bytes.saturating_add(total_bytes - last);
                 }
             }
             state.total_at_last_update = Some(total_bytes);
-            state.applied_at_last_update = rule.applies_on(network.as_ref());
+            state.applied_at_last_update = rule.is_active_at(now_utc, network.as_ref());
             state.used_bytes = total_bytes - state.baseline_bytes;
-            // A quota moved to another period keeps its use, now as the new period's.
+            // A quota moved to another period keeps its use, now as the new period's. A monthly
+            // cap moved to a new reset day leaves out what was used before the new period began.
+            let mut starts_later = false;
             if state.period != quota.period {
-                state.period_start = period_start_of(quota.period, today);
+                state.period_start = quota.period_start_on(today);
+            } else if state.period == QuotaPeriod::Monthly
+                && state.reset_day != quota.reset_day
+            {
+                starts_later = move_to_new_reset_day(state, rule, today, used_since.as_ref());
             }
             state.period = quota.period;
+            state.reset_day = quota.reset_day;
             state.warning_percent = quota.warning_percent;
             state.action = quota.on_exceeded;
             state.sync_percent();
 
             // Only a limit above the one the quota ran out at gives a used-up app its traffic
-            // back.
+            // back. A new reset day that leaves out some of the use does the same.
             if state.is_exceeded {
-                if raised_past_used_up && state.percent_used() < 100 {
+                if (raised_past_used_up || starts_later) && state.percent_used() < 100 {
                     state.is_exceeded = false;
                     state.exceeded_notified = false;
                     state.warning_notified = false;
                 }
-            } else if levels_changed && state.percent_used() < state.warning_percent {
+            } else if (levels_changed || starts_later)
+                && state.percent_used() < state.warning_percent
+            {
                 state.warning_notified = false;
             }
 
@@ -464,14 +539,14 @@ impl QuotaTracker {
                 // A warning that it's nearly used up would only come after this one.
                 state.warning_notified = true;
                 state.sync_percent();
-                notices.push((NoticeKind::Exceeded, display_name(rule), state.copy()));
+                notices.push((NoticeKind::Exceeded, display_name(rule), state.copy_at(now)));
             } else if percent >= quota.warning_percent && !state.warning_notified {
                 state.warning_notified = true;
                 state.sync_percent();
-                notices.push((NoticeKind::Warning, display_name(rule), state.copy()));
+                notices.push((NoticeKind::Warning, display_name(rule), state.copy_at(now)));
             }
 
-            if !state.is_exceeded && state.action != QuotaAction::WarnOnly {
+            if (!state.is_exceeded && state.action != QuotaAction::WarnOnly) || rule.schedule.is_some() {
                 inner.can_run_out = true;
             }
         }
@@ -493,36 +568,59 @@ impl QuotaTracker {
 
     /// The state of the first quota on `process_name`.
     pub fn get_quota_state_by_process(&self, process_name: &str) -> Option<QuotaState> {
+        let now = (self.local_now)();
         let inner = self.inner.lock();
         inner
             .quotas
             .values()
             .find(|s| s.process_name.eq_ignore_ascii_case(process_name))
-            .map(|s| s.copy())
+            .map(|s| s.copy_at(now))
     }
 
     pub fn get_quota_state(&self, rule_id: Uuid) -> Option<QuotaState> {
-        self.inner.lock().quotas.get(&rule_id).map(|s| s.copy())
+        let now = (self.local_now)();
+        self.inner
+            .lock()
+            .quotas
+            .get(&rule_id)
+            .map(|s| s.copy_at(now))
     }
 
     pub fn get_all_quota_states(&self) -> Vec<QuotaState> {
-        self.inner.lock().quotas.values().map(|s| s.copy()).collect()
+        let now = (self.local_now)();
+        self.inner
+            .lock()
+            .quotas
+            .values()
+            .map(|s| s.copy_at(now))
+            .collect()
     }
 
     pub fn reset_period(&self, period: QuotaPeriod) {
+        self.reset_ended(Some(period));
+    }
+
+    /// Starts over every quota whose own period has ended, however late the check comes (the PC
+    /// slept through the day it started over on). Returns how many did. A clock set back ends none.
+    pub fn reset_ended_periods(&self) -> usize {
+        self.reset_ended(None)
+    }
+
+    fn reset_ended(&self, only: Option<QuotaPeriod>) -> usize {
         let mut inner = self.inner.lock();
-        // Quotas that ran out have their traffic back, so the next check is due at once.
-        inner.last_update_ms = None;
-        let processes = self.traffic_monitor.get_usage_totals();
-        let rules = self.rule_engine.get_all_rules();
         let now = (self.local_now)();
         let today = now.date_naive();
+        let ended = |state: &QuotaState| {
+            only.is_none_or(|p| state.period == p)
+                && QuotaConfig::period_start_on_with(state.period, state.reset_day, today)
+                    > state.period_start
+        };
 
         // A removed rule's use belongs to the period that just ended.
         let removed_ended: Vec<Uuid> = inner
             .removed
             .iter()
-            .filter(|(_, s)| s.period == period)
+            .filter(|(_, s)| ended(s))
             .map(|(id, _)| *id)
             .collect();
         for id in removed_ended {
@@ -532,9 +630,17 @@ impl QuotaTracker {
         let state_ids: Vec<Uuid> = inner
             .quotas
             .iter()
-            .filter(|(_, s)| s.period == period)
+            .filter(|(_, s)| ended(s))
             .map(|(id, _)| *id)
             .collect();
+        if state_ids.is_empty() {
+            return 0;
+        }
+        // Quotas that ran out have their traffic back, so the next check is due at once.
+        inner.last_update_ms = None;
+        let processes = self.traffic_monitor.get_usage_totals();
+        let rules = self.rule_engine.get_all_rules();
+        let mut count = 0;
         for state_id in state_ids {
             let Some(rule) = rules.iter().find(|r| r.id == state_id) else {
                 // Its rule went after the last update. A baseline of 0 would charge the apps'
@@ -542,19 +648,116 @@ impl QuotaTracker {
                 inner.quotas.remove(&state_id);
                 continue;
             };
-            let current_total = usage_of(rule, &processes);
+            let current_total = usage_of(rule, &processes, rule.traffic_scope);
+            let quota = rule.quota.as_ref();
             if let Some(state) = inner.quotas.get_mut(&state_id) {
+                let reset_day = quota.map(|q| q.reset_day).unwrap_or(state.reset_day);
+                state.scope = rule.traffic_scope;
+                state.reset_day = reset_day;
                 state.baseline_bytes = current_total;
                 state.total_at_last_update = Some(current_total);
-                state.period_start = period_start_of(period, today);
+                state.period_start = QuotaConfig::period_start_on_with(state.period, reset_day, today);
                 state.used_bytes = 0;
                 state.is_exceeded = false;
                 state.warning_notified = false;
                 state.exceeded_notified = false;
                 state.percent_used = 0;
+                state.will_last = None;
+                state.runs_out_at = None;
+                count += 1;
             }
         }
+        count
     }
+
+    /// The smallest throttle in force on the whole app from a used-up quota that slows it, for
+    /// the rate limiter to share across all its processes. None when no used-up cap slows it.
+    pub fn throttle_for(
+        &self,
+        process_name: &str,
+        process_path: Option<&str>,
+        services: Option<&[String]>,
+        head: Option<&onl_core::models::FamilyHead>,
+    ) -> Option<i64> {
+        let inner = self.inner.lock();
+        let rules = self.rule_engine.get_all_rules();
+        let mut throttle: Option<i64> = None;
+        for state in inner.quotas.values().filter(|s| s.is_exceeded) {
+            let Some(rule) = rules.iter().find(|r| r.id == state.rule_id) else { continue };
+            if !state.is_for(rule)
+                || !rule.covers(process_name, process_path, services, head)
+            {
+                continue;
+            }
+            if let Some(quota) = &rule.quota {
+                if quota.on_exceeded == QuotaAction::Throttle && quota.throttle_bytes_per_second > 0 {
+                    throttle = Some(match throttle {
+                        Some(current) => current.min(quota.throttle_bytes_per_second),
+                        None => quota.throttle_bytes_per_second,
+                    });
+                }
+            }
+        }
+        throttle
+    }
+}
+
+/// Moves a monthly quota to the period its rule's new reset day puts `today` in. It keeps its use.
+/// When the new period began later than the old one, what was used before it isn't part of it, and
+/// the traffic history says how much came after. Without the history it all stays. Returns whether
+/// some of the use was left out.
+fn move_to_new_reset_day(
+    state: &mut QuotaState,
+    rule: &BandwidthRule,
+    today: NaiveDate,
+    used_since: Option<&UsedSinceFn>,
+) -> bool {
+    let Some(quota) = rule.quota.as_ref() else { return false };
+    let start = quota.period_start_on(today);
+    let later = start > state.period_start;
+    state.period_start = start;
+    // The history doesn't say who started what, so with the programs it starts included it can't tell.
+    if !later || rule.include_children {
+        return false;
+    }
+    let Some(since_start) = used_since.and_then(|f| f(rule, start)) else {
+        return false;
+    };
+    if since_start >= state.used_bytes {
+        return false;
+    }
+    state.baseline_bytes = state.baseline_bytes.saturating_add(state.used_bytes - since_start);
+    state.used_bytes = since_start;
+    true
+}
+
+/// Whether the cap lasts its period at the pace so far, and when it runs out if not. Both None
+/// until it has counted for a fifth of the period, and once it's used up.
+fn forecast(state: &QuotaState, now: DateTime<Local>) -> (Option<bool>, Option<DateTime<Utc>>) {
+    let Some(start_date) = state.period_start.and_hms_opt(0, 0, 0) else { return (None, None) };
+    let Some(start) = Local.from_local_datetime(&start_date).earliest() else { return (None, None) };
+    let end_date = QuotaConfig::next_period_start(state.period, state.reset_day, state.period_start)
+        .and_hms_opt(0, 0, 0);
+    let Some(end) = end_date.and_then(|d| Local.from_local_datetime(&d).earliest()) else {
+        return (None, None);
+    };
+    let since = if state.counting_since > start { state.counting_since } else { start };
+    let counted_ms = (now - since).num_milliseconds();
+    let period_ms = (end - start).num_milliseconds();
+    if state.is_exceeded || state.limit_bytes <= 0 || counted_ms <= 0 || counted_ms * 5 < period_ms {
+        return (None, None);
+    }
+    let remaining_ms = (end - since).num_milliseconds();
+    let pace = state.used_bytes as f64 * remaining_ms as f64;
+    if pace <= state.limit_bytes as f64 * counted_ms as f64 {
+        return (Some(true), None);
+    }
+    if state.used_bytes <= 0 {
+        return (Some(true), None);
+    }
+    let offset_ms = counted_ms as f64 * (state.limit_bytes as f64 / state.used_bytes as f64);
+    let runs_out = since + Duration::milliseconds(offset_ms.round() as i64);
+    (Some(false), Some(runs_out.with_timezone(&Utc)))
 }
 
 /// Whether the rule's quota counts: it's on, with a quota and something to match.
@@ -567,14 +770,12 @@ pub fn counts(rule: &BandwidthRule) -> bool {
 /// The first day of the quota period `now` falls in: that day, that week's Monday, or the
 /// first of that month. Periods reset at midnight on those days.
 pub fn period_start_of(period: QuotaPeriod, today: NaiveDate) -> NaiveDate {
-    match period {
-        QuotaPeriod::Weekly => {
-            let back = (today.weekday().num_days_from_sunday() + 6) % 7;
-            today.checked_sub_days(Days::new(back as u64)).unwrap_or(today)
-        }
-        QuotaPeriod::Monthly => NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today),
-        QuotaPeriod::Daily => today,
-    }
+    period_start_of_on(period, 1, today)
+}
+
+/// `period_start_of`, with the reset day a monthly quota starts over on.
+pub fn period_start_of_on(period: QuotaPeriod, reset_day: i32, today: NaiveDate) -> NaiveDate {
+    QuotaConfig::period_start_on_with(period, reset_day, today)
 }
 
 /// The quota periods that started after `last_check`, up to and including `now`, so a check
@@ -587,15 +788,22 @@ pub fn periods_started_since(last_check: NaiveDate, now: NaiveDate) -> Vec<Quota
         .collect()
 }
 
-/// What the processes the rule covers sent and received.
-fn usage_of(rule: &BandwidthRule, processes: &[ProcessTrafficInfo]) -> i64 {
+/// What the processes the rule covers sent and received on the side of the network `scope`
+/// says. A service shares its svchost's traffic with whatever else runs in it, so a quota on one
+/// counts all of it. A program that follows the rule of the one that started it counts too.
+fn usage_of(rule: &BandwidthRule, processes: &[ProcessTrafficInfo], scope: TrafficScope) -> i64 {
     processes
         .iter()
-        .filter(|p| {
-            rule.matches_process_services(&p.process_name, p.process_path.as_deref(), p.services.as_deref())
-        })
+        .filter(|p| rule.covers(&p.process_name, p.process_path.as_deref(), p.services.as_deref(), p.head.as_ref()))
         .fold(0i64, |total, p| {
-            total.saturating_add(p.total_bytes_received.saturating_add(p.total_bytes_sent))
+            let all = p.total_bytes_received.saturating_add(p.total_bytes_sent);
+            let local = p.local_bytes_received.saturating_add(p.local_bytes_sent).min(all);
+            let amount = match scope {
+                TrafficScope::Local => local,
+                TrafficScope::Internet => all - local,
+                TrafficScope::All => all,
+            };
+            total.saturating_add(amount)
         })
 }
 
@@ -607,7 +815,13 @@ fn display_name(rule: &BandwidthRule) -> String {
         .unwrap_or_default()
 }
 
-fn new_state(rule: &BandwidthRule, baseline_bytes: i64, stops: i64, today: NaiveDate) -> QuotaState {
+fn new_state(
+    rule: &BandwidthRule,
+    baseline_bytes: i64,
+    stops: i64,
+    today: NaiveDate,
+    now: DateTime<Local>,
+) -> QuotaState {
     let quota = rule.quota.as_ref().expect("quota rules have a quota");
     QuotaState {
         rule_id: rule.id,
@@ -616,7 +830,10 @@ fn new_state(rule: &BandwidthRule, baseline_bytes: i64, stops: i64, today: Naive
         service_name: rule.service_name.clone(),
         baseline_bytes,
         period: quota.period,
-        period_start: period_start_of(quota.period, today),
+        period_start: quota.period_start_on(today),
+        reset_day: quota.reset_day,
+        counting_since: now,
+        scope: rule.traffic_scope,
         stops,
         ..Default::default()
     }
@@ -628,6 +845,7 @@ fn restored_state(
     rule: &BandwidthRule,
     stops: i64,
     today: NaiveDate,
+    now: DateTime<Local>,
     saved: &HashMap<Uuid, SavedQuota>,
 ) -> Option<QuotaState> {
     let quota = rule.quota.as_ref()?;
@@ -635,10 +853,20 @@ fn restored_state(
     let process_name = saved.process_name.as_ref()?;
     if saved.used_bytes < 0
         || saved.period != quota.period
-        || saved.period_start != period_start_of(saved.period, today)
+        || saved.period_start
+            != QuotaConfig::period_start_on_with(saved.period, saved.reset_day, today)
     {
         return None;
     }
+    let period_start_local = saved
+        .period_start
+        .and_hms_opt(0, 0, 0)
+        .and_then(|d| Local.from_local_datetime(&d).earliest());
+    let counting_since = if saved.counting_since > default_counting_since() {
+        saved.counting_since
+    } else {
+        period_start_local.unwrap_or(now)
+    };
     let state = QuotaState {
         rule_id: rule.id,
         process_name: process_name.clone(),
@@ -648,6 +876,9 @@ fn restored_state(
         baseline_bytes: -saved.used_bytes,
         period: saved.period,
         period_start: saved.period_start,
+        reset_day: saved.reset_day,
+        counting_since,
+        scope: rule.traffic_scope,
         is_exceeded: saved.is_exceeded,
         used_up_at_limit_bytes: saved.used_up_at_limit_bytes,
         warning_notified: saved.warning_notified,
@@ -660,7 +891,7 @@ fn restored_state(
 
 /// Sums traffic totals for the quota's rule, exposed for tests and other trackers.
 pub fn total_bytes_for(rule: &BandwidthRule, processes: &[ProcessTrafficInfo]) -> i64 {
-    usage_of(rule, processes)
+    usage_of(rule, processes, rule.traffic_scope)
 }
 
 // Keep RuleAction referenced so the module's imports stay complete for rule parsing helpers.
@@ -730,6 +961,7 @@ mod tests {
         r.quota = Some(QuotaConfig {
             limit_bytes: limit,
             period: QuotaPeriod::Daily,
+            reset_day: 1,
             on_exceeded: QuotaAction::Block,
             throttle_bytes_per_second: 10_000,
             warning_percent: 80,
@@ -870,6 +1102,8 @@ mod tests {
             service_name: None,
             period: QuotaPeriod::Daily,
             period_start: today,
+            reset_day: 1,
+            counting_since: local(2025, 1, 6, 0),
             used_bytes: 900,
             is_exceeded: false,
             used_up_at_limit_bytes: 0,
@@ -933,6 +1167,158 @@ mod tests {
         assert!(!tracker.update_if_due());
         now.store(32_000, Ordering::SeqCst);
         assert!(tracker.update_if_due());
+    }
+
+    #[test]
+    fn monthly_reset_day_moves_period_and_recounts_from_history() {
+        let engine = Arc::new(RuleEngine::new());
+        let mut rule = quota_rule("steam", 1000);
+        rule.quota.as_mut().unwrap().period = QuotaPeriod::Monthly;
+        rule.quota.as_mut().unwrap().reset_day = 1;
+        let rule = engine.add_rule(rule).unwrap();
+        let traffic = FakeTraffic::new();
+        let now = Arc::new(AtomicI64::new(0));
+        let clock = Arc::new(Mutex::new(local(2025, 3, 20, 12)));
+        let (tracker, clock_ref) = make_tracker(engine.clone(), traffic.clone(), now, clock);
+        traffic.set(vec![process("steam", 1500, 0)]);
+        tracker.update();
+        assert!(tracker.get_quota_state(rule.id).unwrap().is_exceeded);
+
+        // Moving the reset day to the 15th puts the period start at Mar 15; history says only
+        // 400 bytes were used since then, so the cap is no longer used up.
+        let tracker_used = tracker;
+        tracker_used.set_used_since(Arc::new(|_rule, day| {
+            if day == NaiveDate::from_ymd_opt(2025, 3, 15).unwrap() {
+                Some(400)
+            } else {
+                None
+            }
+        }));
+        let mut moved = rule.clone();
+        moved.quota.as_mut().unwrap().reset_day = 15;
+        engine.update_rule(moved.clone()).unwrap();
+        tracker_used.update();
+        let state = tracker_used.get_quota_state(rule.id).unwrap();
+        assert_eq!(state.period_start, NaiveDate::from_ymd_opt(2025, 3, 15).unwrap());
+        assert_eq!(state.used_bytes, 400);
+        assert!(!state.is_exceeded);
+
+        // On April 10 the period that began Mar 15 has not ended yet; on Apr 15 it resets.
+        *clock_ref.lock() = local(2025, 4, 10, 12);
+        assert_eq!(tracker_used.reset_ended_periods(), 0);
+        assert_eq!(tracker_used.get_quota_state(rule.id).unwrap().used_bytes, 400);
+        *clock_ref.lock() = local(2025, 4, 15, 0);
+        tracker_used.reset_period(QuotaPeriod::Monthly);
+        let state = tracker_used.get_quota_state(rule.id).unwrap();
+        assert_eq!(state.period_start, NaiveDate::from_ymd_opt(2025, 4, 15).unwrap());
+        assert_eq!(state.used_bytes, 0);
+    }
+
+    #[test]
+    fn forecast_reports_will_last_and_runs_out_at() {
+        let engine = Arc::new(RuleEngine::new());
+        let mut rule = quota_rule("steam", 1000);
+        rule.quota.as_mut().unwrap().period = QuotaPeriod::Monthly;
+        let rule = engine.add_rule(rule).unwrap();
+        let traffic = FakeTraffic::new();
+        let now = Arc::new(AtomicI64::new(0));
+        // Period starts Mar 1; Mar 10 is nine days in, more than a fifth of 31 days.
+        let clock = Arc::new(Mutex::new(local(2025, 3, 1, 0)));
+        let (tracker, clock_ref) = make_tracker(engine.clone(), traffic.clone(), now, clock);
+        tracker.update();
+        *clock_ref.lock() = local(2025, 3, 10, 0);
+        traffic.set(vec![process("steam", 500, 0)]);
+        tracker.update();
+        // 500 bytes in 9 days over a 31-day month would need ~1722 > 1000: won't last.
+        let state = tracker.get_quota_state(rule.id).unwrap();
+        assert_eq!(state.will_last, Some(false));
+        let runs_out = state.runs_out_at.expect("runs out at a time");
+        assert!(runs_out > clock_ref.lock().with_timezone(&chrono::Utc));
+        // Before a fifth of the period it's too early to say.
+        *clock_ref.lock() = local(2025, 3, 3, 0);
+        assert_eq!(tracker.get_quota_state(rule.id).unwrap().will_last, None);
+        // A slow pace will last the month.
+        *clock_ref.lock() = local(2025, 3, 10, 0);
+        traffic.set(vec![process("steam", 100, 0)]);
+        tracker.update();
+        let state = tracker.get_quota_state(rule.id).unwrap();
+        assert_eq!(state.will_last, Some(true));
+        assert_eq!(state.runs_out_at, None);
+        // Once used up, no forecast.
+        traffic.set(vec![process("steam", 1500, 0)]);
+        tracker.update();
+        let state = tracker.get_quota_state(rule.id).unwrap();
+        assert!(state.is_exceeded);
+        assert_eq!(state.will_last, None);
+        assert_eq!(state.runs_out_at, None);
+    }
+
+    #[test]
+    fn quota_counts_only_while_rule_is_in_its_hours() {
+        use chrono::{Datelike, Weekday};
+        let engine = Arc::new(RuleEngine::new());
+        let mut rule = quota_rule("steam", 1000);
+        // Active only on a day other than today's weekday, so it's out of its hours now.
+        let today = chrono::Local::now().weekday();
+        let other = match today {
+            Weekday::Mon => chrono::Weekday::Tue,
+            _ => chrono::Weekday::Mon,
+        };
+        let day = match other {
+            chrono::Weekday::Mon => onl_core::models::DayOfWeek::Monday,
+            _ => onl_core::models::DayOfWeek::Tuesday,
+        };
+        rule.schedule = Some(onl_core::models::RuleSchedule {
+            start_time: Some(onl_core::models::TimeOfDay::from_hms(0, 0, 0).unwrap()),
+            end_time: Some(onl_core::models::TimeOfDay::from_hms(23, 59, 59).unwrap()),
+            more_hours: None,
+            active_days: Some(vec![day]),
+        });
+        let rule = engine.add_rule(rule).unwrap();
+        let traffic = FakeTraffic::new();
+        let now = Arc::new(AtomicI64::new(0));
+        let clock = Arc::new(Mutex::new(Local::now()));
+        let (tracker, _c) = make_tracker(engine.clone(), traffic.clone(), now, clock);
+        tracker.update();
+        traffic.set(vec![process("steam", 500, 0)]);
+        tracker.update();
+        assert_eq!(tracker.get_quota_state(rule.id).unwrap().used_bytes, 0);
+        traffic.set(vec![process("steam", 900, 0)]);
+        tracker.update();
+        assert_eq!(tracker.get_quota_state(rule.id).unwrap().used_bytes, 0);
+    }
+
+    #[test]
+    fn quota_scope_counts_local_and_internet_parts() {
+        use onl_core::models::TrafficScope;
+        let engine = Arc::new(RuleEngine::new());
+        let mut rule = quota_rule("steam", 1000);
+        rule.traffic_scope = TrafficScope::Local;
+        let rule = engine.add_rule(rule).unwrap();
+        let traffic = FakeTraffic::new();
+        let now = Arc::new(AtomicI64::new(0));
+        let clock = Arc::new(Mutex::new(local(2025, 1, 6, 10)));
+        let (tracker, _c) = make_tracker(engine.clone(), traffic.clone(), now, clock);
+        let mut p = process("steam", 800, 200);
+        p.local_bytes_received = 300;
+        p.local_bytes_sent = 50;
+        traffic.set(vec![p]);
+        tracker.update();
+        // Total is 1000; local part is 350, so a Local-scope cap counts 350.
+        assert_eq!(tracker.get_quota_state(rule.id).unwrap().used_bytes, 350);
+        let mut internet = rule.clone();
+        internet.traffic_scope = TrafficScope::Internet;
+        engine.update_rule(internet).unwrap();
+        tracker.update();
+        // Moving scope keeps the use so far and counts the new side from here.
+        assert_eq!(tracker.get_quota_state(rule.id).unwrap().used_bytes, 350);
+        // 100 more internet bytes count on top of the 350 kept.
+        let mut next = process("steam", 900, 200);
+        next.local_bytes_received = 300;
+        next.local_bytes_sent = 50;
+        traffic.set(vec![next]);
+        tracker.update();
+        assert_eq!(tracker.get_quota_state(rule.id).unwrap().used_bytes, 450);
     }
 
     #[test]
