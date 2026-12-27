@@ -1431,14 +1431,14 @@ mod tests {
         engine.set_network(Some(metered));
         assert!(engine.find_matching_rule("steam", None, None).is_some());
 
-        // Schedule: only active in a window around "now" in local time.
+        // Schedule: only active in a window around "now" in local time: from the top of the
+        // previous hour to the end of the next one (wrapping past midnight works too).
         let _ = saved;
         let mut scheduled = rule("zoom");
         let local = chrono::Local::now();
-        let start = TimeOfDay::from_hms(0, 0, 0).unwrap();
-        let mut end_h = local.format("%H").to_string().parse::<u32>().unwrap();
-        end_h = (end_h + 1) % 24;
-        let end = TimeOfDay::from_hms(end_h, 59, 59).unwrap();
+        let hour = local.format("%H").to_string().parse::<u32>().unwrap();
+        let start = TimeOfDay::from_hms((hour + 23) % 24, 0, 0).unwrap();
+        let end = TimeOfDay::from_hms((hour + 1) % 24, 59, 59).unwrap();
         scheduled.schedule = Some(RuleSchedule {
             start_time: Some(start),
             end_time: Some(end),
