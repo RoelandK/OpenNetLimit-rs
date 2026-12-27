@@ -1215,7 +1215,15 @@ impl Inner {
                             head.as_ref(),
                         )
                     };
-                    let verdict = ask_gate.check(
+                    let awaits_publisher = || {
+                        let services = self.service_hosts.services_in(process_id);
+                        self.rule_engine.awaits_publisher_of(
+                            process_name,
+                            connection.process_path.as_deref(),
+                            services.as_deref(),
+                        )
+                    };
+                    let verdict = ask_gate.check_with_awaits(
                         process_id,
                         process_name,
                         connection.process_path.as_deref(),
@@ -1226,6 +1234,7 @@ impl Inner {
                         protocol_str,
                         resolved_domain.as_deref(),
                         &has_rule,
+                        Some(&awaits_publisher),
                     );
                     if verdict != Verdict::Pass {
                         // Held, not blocked: nothing counts, and the app still shows in the list.

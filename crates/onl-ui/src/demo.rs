@@ -204,6 +204,7 @@ impl DemoService {
             first_attempt_at: now - Duration::seconds(40),
             last_attempt_at: now - Duration::seconds(3),
             held_packets: 14,
+            ..AskPrompt::default()
         }];
 
         let mut triggers = HashMap::new();
@@ -1185,6 +1186,7 @@ impl DemoService {
                                 first_attempt_at: Utc::now(),
                                 last_attempt_at: Utc::now(),
                                 held_packets: 1,
+                                ..AskPrompt::default()
                             });
                         }
                         serde_json::to_string(&self.ask_status()).unwrap_or_else(|_| "{}".into())

@@ -3,7 +3,7 @@ use super::traffic_scope;
 use crate::monitoring::ProtectedProcesses;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use chrono::{DateTime, Utc};
-use onl_core::models::{BandwidthRule, FamilyHead, NetworkState, TrafficScope};
+use onl_core::models::{BandwidthRule, FamilyHead, NetworkState, PublisherResolver, TrafficScope};
 use parking_lot::{Mutex, RwLock};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -120,11 +120,19 @@ pub fn is_host_program(process_name: &str, process_path: Option<&str>) -> bool {
     })
 }
 
+/// Whether a program's signature is still to be checked, so its publisher isn't known either way.
+pub type PublisherUncheckedFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 pub struct RuleEngine {
     inner: RwLock<Inner>,
     snapshot: ArcSwap<Vec<BandwidthRule>>,
     network: ArcSwapOption<NetworkState>,
     active_profile: ArcSwap<String>,
+    /// Optional cached Authenticode signer lookup used when a rule specifies
+    /// [`BandwidthRule::publisher_filter`].
+    publisher_resolver: RwLock<Option<PublisherResolver>>,
+    /// Whether a program's signature is still to be checked.
+    publisher_unchecked: RwLock<Option<PublisherUncheckedFn>>,
     utc_now: Box<dyn Fn() -> DateTime<Utc> + Send + Sync>,
     rules_changed: Mutex<Vec<ChangeHandler>>,
     matches: Mutex<HashMap<Uuid, RuleMatches>>,
@@ -156,11 +164,48 @@ impl RuleEngine {
             snapshot: ArcSwap::from_pointee(Vec::new()),
             network: ArcSwapOption::empty(),
             active_profile: ArcSwap::from_pointee("Default".to_string()),
+            publisher_resolver: RwLock::new(None),
+            publisher_unchecked: RwLock::new(None),
             utc_now,
             rules_changed: Mutex::new(Vec::new()),
             matches: Mutex::new(HashMap::new()),
             unnamed: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn set_publisher_resolver(&self, resolver: Option<PublisherResolver>) {
+        *self.publisher_resolver.write() = resolver;
+    }
+
+    pub fn publisher_resolver(&self) -> Option<PublisherResolver> {
+        self.publisher_resolver.read().clone()
+    }
+
+    pub fn set_publisher_unchecked(&self, unchecked: Option<PublisherUncheckedFn>) {
+        *self.publisher_unchecked.write() = unchecked;
+    }
+
+    fn rule_matches_process(
+        &self,
+        rule: &BandwidthRule,
+        process_name: &str,
+        process_path: Option<&str>,
+        services: Option<&[String]>,
+        resolver: Option<&PublisherResolver>,
+    ) -> bool {
+        rule.matches_process_services_with_resolver(process_name, process_path, services, resolver)
+    }
+
+    fn rule_covers(
+        &self,
+        rule: &BandwidthRule,
+        process_name: &str,
+        process_path: Option<&str>,
+        services: Option<&[String]>,
+        head: Option<&FamilyHead>,
+        resolver: Option<&PublisherResolver>,
+    ) -> bool {
+        rule.covers_with_resolver(process_name, process_path, services, head, resolver)
     }
 
     /// Counts a connection for the rule that decides it. Once a connection, never once a packet.
@@ -221,11 +266,12 @@ impl RuleEngine {
         let active_profile = self.active_profile();
         let now = (self.utc_now)();
         let scope = remote_address.map(|address| traffic_scope::scope_of(*address, false, past_a_link));
+        let resolver = self.publisher_resolver();
         let mut unnamed = self.unnamed.lock();
         for rule in rules.iter() {
             if rule.dns_domain_filter.is_some()
                 && rule.is_active_for(now, network.as_deref(), &active_profile)
-                && rule.matches_process_services(process_name, process_path, services)
+                && self.rule_matches_process(rule, process_name, process_path, services, resolver.as_ref())
                 && rule.matches_connection_in_scope(remote_address, remote_port, protocol, scope)
                 && rule.matches_country(country_code)
             {
@@ -421,9 +467,10 @@ impl RuleEngine {
         let network = self.network_arc();
         let active_profile = self.active_profile();
         let now = (self.utc_now)();
+        let resolver = self.publisher_resolver();
         for rule in rules.iter() {
             if rule.is_active_for(now, network.as_deref(), &active_profile)
-                && rule.matches_process_services(process_name, process_path, services)
+                && self.rule_matches_process(rule, process_name, process_path, services, resolver.as_ref())
             {
                 return Some(rule.clone());
             }
@@ -443,10 +490,11 @@ impl RuleEngine {
         let network = self.network_arc();
         let active_profile = self.active_profile();
         let now = (self.utc_now)();
+        let resolver = self.publisher_resolver();
         for rule in rules.iter() {
             if !rule.has_connection_filters()
                 && rule.is_active_for(now, network.as_deref(), &active_profile)
-                && rule.matches_process_services(process_name, process_path, services)
+                && self.rule_matches_process(rule, process_name, process_path, services, resolver.as_ref())
             {
                 return Some(rule.clone());
             }
@@ -471,12 +519,49 @@ impl RuleEngine {
     ) -> bool {
         let rules = self.snapshot.load();
         let active_profile = self.active_profile();
+        let now = (self.utc_now)();
+        let resolver = self.publisher_resolver();
         rules.iter().any(|rule| {
             rule.enabled
+                && !rule.is_expired_at(now)
                 && rule.applies_in_profile(Some(&active_profile))
-                && (rule.matches_process_services(process_name, process_path, services)
+                && (self.rule_matches_process(rule, process_name, process_path, services, resolver.as_ref())
                     || (rule.include_children
-                        && rule.covers(process_name, process_path, services, head)))
+                        && self.rule_covers(rule, process_name, process_path, services, head, resolver.as_ref())))
+        })
+    }
+
+    /// Whether a rule names the program but asks for a publisher, and the program's signature
+    /// hasn't been checked yet. The first packet after a start, or after the app updated itself,
+    /// comes before that check is done, and no rule matches it until then.
+    pub fn awaits_publisher_of(
+        &self,
+        process_name: &str,
+        process_path: Option<&str>,
+        services: Option<&[String]>,
+    ) -> bool {
+        if process_path.is_none_or(|path| path.trim().is_empty()) {
+            return false;
+        }
+        let unchecked = self.publisher_unchecked.read().clone();
+        let Some(unchecked) = unchecked else {
+            return false;
+        };
+        if !unchecked(process_path.unwrap_or("")) {
+            return false;
+        }
+        let active_profile = self.active_profile();
+        let now = (self.utc_now)();
+        let rules = self.snapshot.load();
+        rules.iter().any(|rule| {
+            rule.enabled
+                && rule
+                    .publisher_filter
+                    .as_deref()
+                    .is_some_and(|publisher| !publisher.trim().is_empty())
+                && !rule.is_expired_at(now)
+                && rule.applies_in_profile(Some(&active_profile))
+                && rule.matches_process_services_ignoring_publisher(process_name, process_path, services)
         })
     }
 
@@ -493,10 +578,11 @@ impl RuleEngine {
         let network = self.network_arc();
         let active_profile = self.active_profile();
         let now = (self.utc_now)();
+        let resolver = self.publisher_resolver();
         for rule in rules.iter() {
             if !rule.has_connection_filters()
                 && rule.is_active_for(now, network.as_deref(), &active_profile)
-                && rule.covers(process_name, process_path, services, head)
+                && self.rule_covers(rule, process_name, process_path, services, head, resolver.as_ref())
             {
                 return Some(rule.clone());
             }
@@ -582,9 +668,10 @@ impl RuleEngine {
         let active_profile = self.active_profile();
         let now = (self.utc_now)();
         let scope = remote_address.map(|address| traffic_scope::scope_of(*address, loopback, past_a_link));
+        let resolver = self.publisher_resolver();
         for rule in rules.iter() {
             if rule.is_active_for(now, network.as_deref(), &active_profile)
-                && rule.covers(process_name, process_path, services, head)
+                && self.rule_covers(rule, process_name, process_path, services, head, resolver.as_ref())
                 && rule.matches_connection_in_scope(remote_address, remote_port, protocol, scope)
                 && rule.matches_country(country_code)
                 && rule.matches_domain_aliases(resolved_domain, resolved_domains)
@@ -1152,7 +1239,7 @@ struct RemovedFileEntry {
 mod tests {
     use super::*;
     use onl_core::models::{QuotaAction, QuotaConfig, RuleAction, RuleSchedule, TimeOfDay};
-    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
     fn rule(name: &str) -> BandwidthRule {
         let mut r = BandwidthRule::default();
@@ -1576,5 +1663,63 @@ mod tests {
         // if it was free, which it is; what matters is the old removed entry was dropped.
         assert_eq!(brought_back.id, r.id);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publisher_filter_matches_signed_publisher_and_fails_closed_on_lookalikes() {
+        const GOOD: &str = r"C:\Users\me\AppData\Local\Discord\app-1.0.9165\Discord.exe";
+        const UNSIGNED: &str = r"C:\Users\me\AppData\Local\Discord\app-1.0.9999\Discord.exe";
+        const WRONG: &str = r"C:\Users\me\AppData\Local\Discord\app-1.0.8888\Discord.exe";
+        let resolver: PublisherResolver = Arc::new(|path: &str| match path {
+            GOOD => Some("Discord Inc.".to_string()),
+            UNSIGNED => None,
+            WRONG => Some("Shady Corp".to_string()),
+            _ => None,
+        });
+        let engine = RuleEngine::new();
+        engine.set_publisher_resolver(Some(resolver));
+        let mut rule = rule("Discord");
+        rule.process_path = Some(r"C:\Users\me\AppData\Local\Discord\app-*\Discord.exe".into());
+        rule.publisher_filter = Some("Discord Inc.".into());
+        rule.action = RuleAction::Limit;
+        rule.download_bytes_per_second = 256 * 1024;
+        engine.add_rule(rule).unwrap();
+
+        let matched = engine.find_matching_rule("Discord", Some(GOOD), None).unwrap();
+        assert_eq!(matched.publisher_filter.as_deref(), Some("Discord Inc."));
+        assert!(engine.has_rule_for("Discord", Some(GOOD), None));
+        // Unsigned binary at matching wildcard path and wrong publisher both fail closed.
+        assert!(engine.find_matching_rule("Discord", Some(UNSIGNED), None).is_none());
+        assert!(!engine.has_rule_for("Discord", Some(UNSIGNED), None));
+        assert!(engine.find_matching_rule("Discord", Some(WRONG), None).is_none());
+        assert!(!engine.has_rule_for("Discord", Some(WRONG), None));
+        assert!(engine.find_process_wide_rule("Discord", Some(GOOD), None).is_some());
+        assert!(engine.find_process_wide_rule("Discord", Some(UNSIGNED), None).is_none());
+    }
+
+    #[test]
+    fn awaits_publisher_of_only_while_unchecked_and_a_publisher_rule_names_it() {
+        let checked = Arc::new(AtomicBool::new(false));
+        let engine = RuleEngine::new();
+        let checked_for_resolver = checked.clone();
+        engine.set_publisher_resolver(Some(Arc::new(move |_| {
+            checked_for_resolver.load(Ordering::SeqCst).then(|| "Contoso Ltd.".to_string())
+        })));
+        let checked_for_unchecked = checked.clone();
+        engine.set_publisher_unchecked(Some(Arc::new(move |_| !checked_for_unchecked.load(Ordering::SeqCst))));
+        let mut rule = rule("tool");
+        rule.publisher_filter = Some("Contoso Ltd.".into());
+        rule.action = RuleAction::Allow;
+        engine.add_rule(rule).unwrap();
+
+        let app = r"C:\Apps\tool.exe";
+        assert!(engine.awaits_publisher_of("tool", Some(app), None));
+        assert!(!engine.has_rule_for("tool", Some(app), None), "publisher rules fail closed until checked");
+        assert!(!engine.awaits_publisher_of("tool", None, None));
+        assert!(!engine.awaits_publisher_of("other", Some(app), None));
+
+        checked.store(true, Ordering::SeqCst);
+        assert!(!engine.awaits_publisher_of("tool", Some(app), None));
+        assert!(engine.has_rule_for("tool", Some(app), None));
     }
 }

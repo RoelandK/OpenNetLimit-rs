@@ -1,7 +1,8 @@
+use super::ask_rules::AskRules;
 use crate::interception::FlowTracker;
 use crate::monitoring::ProcessProtection;
 use chrono::{DateTime, Duration, Utc};
-use onl_core::models::{AskPrompt, AskStatus, BandwidthRule};
+use onl_core::models::{AskPrompt, AskStatus, BandwidthRule, PublisherResolver};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -56,30 +57,27 @@ pub struct AskGate {
     inner: Mutex<GateInner>,
     utc_now: Box<dyn Fn() -> DateTime<Utc> + Send + Sync>,
     own_folder: Option<PathBuf>,
+    publisher_resolver: Option<PublisherResolver>,
 }
 
 impl AskGate {
     pub fn new(utc_now: Box<dyn Fn() -> DateTime<Utc> + Send + Sync>) -> Arc<Self> {
-        Arc::new(Self {
-            inner: Mutex::new(GateInner {
-                enabled: false,
-                set_on: false,
-                ask_when_metered: false,
-                metered: false,
-                set_while_metered: false,
-                pending: HashMap::new(),
-                allowed_once: HashSet::new(),
-                rules_answered: 0,
-            }),
-            utc_now,
-            own_folder: None,
-        })
+        Self::with_own_folder_and_publisher(utc_now, None, None)
     }
 
     /// Programs from `own_folder` (the app's own) are never held.
     pub fn with_own_folder(
         utc_now: Box<dyn Fn() -> DateTime<Utc> + Send + Sync>,
         own_folder: Option<&Path>,
+    ) -> Arc<Self> {
+        Self::with_own_folder_and_publisher(utc_now, own_folder, None)
+    }
+
+    /// Builds a gate with an optional cached Authenticode signer lookup for Ask prompts.
+    pub fn with_own_folder_and_publisher(
+        utc_now: Box<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+        own_folder: Option<&Path>,
+        publisher_resolver: Option<PublisherResolver>,
     ) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(GateInner {
@@ -94,6 +92,7 @@ impl AskGate {
             }),
             utc_now,
             own_folder: own_folder.map(normalize_folder),
+            publisher_resolver,
         })
     }
 
@@ -103,6 +102,29 @@ impl AskGate {
         let gate = Self::with_own_folder(Box::new(Utc::now), Some(own_folder));
         gate.attach_to_flows(flows);
         gate
+    }
+
+    /// Service constructor with the cached Authenticode signer lookup wired in.
+    pub fn for_service_with_publisher(
+        flows: &Arc<FlowTracker>,
+        own_folder: &Path,
+        publisher_resolver: PublisherResolver,
+    ) -> Arc<Self> {
+        let gate = Self::with_own_folder_and_publisher(
+            Box::new(Utc::now),
+            Some(own_folder),
+            Some(publisher_resolver),
+        );
+        gate.attach_to_flows(flows);
+        gate
+    }
+
+    /// Publisher lookup for a prompt, only when the path is present and not blank.
+    fn lookup_publisher(&self, process_path: Option<&str>) -> Option<String> {
+        let resolver = self.publisher_resolver.as_ref()?;
+        process_path
+            .filter(|path| !path.trim().is_empty())
+            .and_then(|path| resolver(path))
     }
 
     pub fn attach_to_flows(self: &Arc<Self>, flows: &FlowTracker) {
@@ -178,6 +200,39 @@ impl AskGate {
         remote_host: Option<&str>,
         has_rule: &dyn Fn() -> bool,
     ) -> Verdict {
+        self.check_with_awaits(
+            process_id,
+            process_name,
+            process_path,
+            protection,
+            loopback,
+            remote_address,
+            remote_port,
+            protocol,
+            remote_host,
+            has_rule,
+            None,
+        )
+    }
+
+    /// [`Self::check`] with `awaits_publisher` saying whether a rule may name the program once
+    /// its signature is checked. Asking before then would put up a prompt for an app that has its
+    /// rule, so its packets wait without one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_with_awaits(
+        &self,
+        process_id: u32,
+        process_name: &str,
+        process_path: Option<&str>,
+        protection: ProcessProtection,
+        loopback: bool,
+        remote_address: IpAddr,
+        remote_port: i32,
+        protocol: &str,
+        remote_host: Option<&str>,
+        has_rule: &dyn Fn() -> bool,
+        awaits_publisher: Option<&dyn Fn() -> bool>,
+    ) -> Verdict {
         if !self.enabled() || !self.askable(process_id, process_name, process_path, protection, loopback, remote_address) {
             return Verdict::Pass;
         }
@@ -189,9 +244,17 @@ impl AskGate {
             }
             answered = inner.rules_answered;
         }
+        // Before has_rule: the check that finishes between the two is then seen by has_rule.
+        let awaiting = awaits_publisher.is_some_and(|awaits| awaits());
         if has_rule() {
             return Verdict::Pass;
         }
+        if awaiting {
+            return Verdict::Hold;
+        }
+
+        // Resolve cached/background publisher outside the lock so packet/IPC threads never stall.
+        let verified_publisher = self.lookup_publisher(process_path);
 
         let mut inner = self.inner.lock();
         if !inner.enabled || inner.allowed_once.contains(&process_id) {
@@ -203,6 +266,9 @@ impl AskGate {
             if now - prompt.last_attempt_at < Duration::minutes(EXPIRY_MINUTES) {
                 prompt.last_attempt_at = now;
                 prompt.held_packets += 1;
+                if prompt.verified_publisher.is_none() && verified_publisher.is_some() {
+                    set_publisher(prompt, verified_publisher);
+                }
                 if !prompt.process_ids.contains(&process_id) {
                     prompt.process_ids.push(process_id);
                 }
@@ -227,9 +293,13 @@ impl AskGate {
                 inner.pending.remove(&oldest);
             }
         }
+        let suggested_wildcard_path =
+            AskRules::suggest_for_ask(process_path, verified_publisher.as_deref());
         let prompt = AskPrompt {
             process_name: process_name.to_string(),
             process_path: process_path.map(str::to_string),
+            suggested_wildcard_path,
+            verified_publisher,
             process_ids: vec![process_id],
             protocol: protocol.to_string(),
             remote_address: remote_address.to_string(),
@@ -287,6 +357,16 @@ impl AskGate {
         let mut inner = self.inner.lock();
         drop_expired(&mut inner, (self.utc_now)());
         let mut prompts: Vec<AskPrompt> = inner.pending.values().cloned().collect();
+        drop(inner);
+        if self.publisher_resolver.is_some() {
+            for prompt in &mut prompts {
+                if prompt.verified_publisher.is_none() {
+                    if let Some(publisher) = self.lookup_publisher(prompt.process_path.as_deref()) {
+                        set_publisher(prompt, Some(publisher));
+                    }
+                }
+            }
+        }
         prompts.sort_by_key(|p| p.first_attempt_at);
         prompts
     }
@@ -310,7 +390,13 @@ impl AskGate {
 
     /// The prompt with this ID, if it's still waiting.
     pub fn find(&self, id: uuid::Uuid) -> Option<AskPrompt> {
-        self.inner.lock().pending.values().find(|p| p.id == id).cloned()
+        let mut prompt = self.inner.lock().pending.values().find(|p| p.id == id).cloned()?;
+        if prompt.verified_publisher.is_none() && self.publisher_resolver.is_some() {
+            if let Some(publisher) = self.lookup_publisher(prompt.process_path.as_deref()) {
+                set_publisher(&mut prompt, Some(publisher));
+            }
+        }
+        Some(prompt)
     }
 
     /// Takes the prompt off the list once its answer is in place: a rule that names the program,
@@ -359,6 +445,13 @@ impl AskGate {
     }
 }
 
+/// A temp folder is only suggested once the publisher is known, so the two change together.
+fn set_publisher(prompt: &mut AskPrompt, publisher: Option<String>) {
+    prompt.verified_publisher = publisher;
+    prompt.suggested_wildcard_path =
+        AskRules::suggest_for_ask(prompt.process_path.as_deref(), prompt.verified_publisher.as_deref());
+}
+
 fn normalize_folder(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
     let trimmed = text.trim_end_matches(['\\', '/']);
@@ -384,9 +477,10 @@ fn key_of(process_name: &str, process_path: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onl_core::models::AskChoice;
+    use crate::rules::RuleEngine;
+    use onl_core::models::{AskAnswer, AskChoice, RuleAction};
     use std::net::Ipv4Addr;
-    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
     fn gate(now: Arc<AtomicI64>, own_folder: Option<&Path>) -> Arc<AskGate> {
         let n = now.clone();
@@ -616,5 +710,216 @@ mod tests {
     fn ask_choice_default_is_allow_and_choices_round_trip() {
         assert_eq!(AskChoice::default(), AskChoice::Allow);
         assert_eq!(serde_json::from_str::<AskChoice>("\"allowOnce\"").unwrap(), AskChoice::AllowOnce);
+    }
+
+    fn gate_with_resolver(now: Arc<AtomicI64>, resolver: PublisherResolver) -> Arc<AskGate> {
+        let n = now.clone();
+        AskGate::with_own_folder_and_publisher(
+            Box::new(move || DateTime::<Utc>::from_timestamp(n.load(Ordering::SeqCst), 0).unwrap()),
+            None,
+            Some(resolver),
+        )
+    }
+
+    #[test]
+    fn signed_prompts_carry_verified_publisher_and_wildcard() {
+        let now = Arc::new(AtomicI64::new(1_700_000_000));
+        let resolver: PublisherResolver = Arc::new(|path: &str| {
+            if path.eq_ignore_ascii_case(r"C:\Users\me\AppData\Local\Discord\app-1.0.9165\Discord.exe") {
+                Some("Discord Inc.".to_string())
+            } else if path.eq_ignore_ascii_case(r"C:\Windows\Temp\setup\upd.exe") {
+                Some("Contoso VPN".to_string())
+            } else {
+                None
+            }
+        });
+        let gate = gate_with_resolver(now, resolver);
+        gate.set_enabled(true);
+        let discord = r"C:\Users\me\AppData\Local\Discord\app-1.0.9165\Discord.exe";
+        assert_eq!(
+            gate.check(1, "Discord", Some(discord), ProcessProtection::None, false, remote(), 443, "TCP", Some("discord.com"), &|| false),
+            Verdict::HoldAndAsk
+        );
+        let temp = r"C:\Windows\Temp\setup\upd.exe";
+        assert_eq!(
+            gate.check(2, "upd", Some(temp), ProcessProtection::None, false, remote(), 443, "TCP", None, &|| false),
+            Verdict::HoldAndAsk
+        );
+        let unsigned = r"C:\Users\me\AppData\Local\Temp\setup-1\updater.exe";
+        assert_eq!(
+            gate.check(3, "updater", Some(unsigned), ProcessProtection::None, false, remote(), 443, "TCP", None, &|| false),
+            Verdict::HoldAndAsk
+        );
+        let pending = gate.pending();
+        let discord_prompt = pending.iter().find(|p| p.process_path.as_deref() == Some(discord)).unwrap();
+        assert_eq!(discord_prompt.verified_publisher.as_deref(), Some("Discord Inc."));
+        assert_eq!(
+            discord_prompt.suggested_wildcard_path.as_deref(),
+            Some(r"C:\Users\me\AppData\Local\Discord\app-*\Discord.exe")
+        );
+        let temp_prompt = pending.iter().find(|p| p.process_path.as_deref() == Some(temp)).unwrap();
+        assert_eq!(temp_prompt.verified_publisher.as_deref(), Some("Contoso VPN"));
+        assert_eq!(temp_prompt.suggested_wildcard_path.as_deref(), Some(r"C:\Windows\Temp\*"));
+        let unsigned_prompt = pending.iter().find(|p| p.process_path.as_deref() == Some(unsigned)).unwrap();
+        assert_eq!(unsigned_prompt.verified_publisher, None);
+        assert_eq!(unsigned_prompt.suggested_wildcard_path, None, "unsigned temp program gets no folder offer");
+    }
+
+    #[test]
+    fn program_awaiting_publisher_check_holds_without_prompt() {
+        let now = Arc::new(AtomicI64::new(1_700_000_000));
+        let gate = gate(now, None);
+        gate.set_enabled(true);
+        let publisher = Arc::new(std::sync::Mutex::new(None::<String>));
+        let checked = Arc::new(AtomicBool::new(false));
+        let rules = RuleEngine::new();
+        let publisher_for_resolver = publisher.clone();
+        rules.set_publisher_resolver(Some(Arc::new(move |_| publisher_for_resolver.lock().unwrap().clone())));
+        let checked_for_unchecked = checked.clone();
+        rules.set_publisher_unchecked(Some(Arc::new(move |_| !checked_for_unchecked.load(Ordering::SeqCst))));
+        let mut rule = BandwidthRule::default();
+        rule.name = "tool".into();
+        rule.process_name = Some("tool".into());
+        rule.publisher_filter = Some("Contoso Ltd.".into());
+        rule.action = RuleAction::Allow;
+        rules.add_rule(rule).unwrap();
+
+        let app = r"C:\Apps\tool.exe";
+        let packet = || {
+            let has_rule = || rules.has_rule_for("tool", Some(app), None);
+            let awaits = || rules.awaits_publisher_of("tool", Some(app), None);
+            gate.check_with_awaits(
+                100, "tool", Some(app), ProcessProtection::None, false, remote(), 443, "TCP",
+                Some("example.com"), &has_rule, Some(&awaits),
+            )
+        };
+        assert_eq!(packet(), Verdict::Hold, "waiting for the signature check, not asking");
+        assert!(gate.pending().is_empty());
+        *publisher.lock().unwrap() = Some("Contoso Ltd.".into());
+        checked.store(true, Ordering::SeqCst);
+        assert_eq!(packet(), Verdict::Pass);
+        assert!(gate.pending().is_empty());
+    }
+
+    #[test]
+    fn program_signed_by_someone_else_is_asked_about_once_checked() {
+        let now = Arc::new(AtomicI64::new(1_700_000_000));
+        let gate = gate(now, None);
+        gate.set_enabled(true);
+        let checked = Arc::new(AtomicBool::new(false));
+        let rules = RuleEngine::new();
+        let checked_for_resolver = checked.clone();
+        rules.set_publisher_resolver(Some(Arc::new(move |_| {
+            checked_for_resolver.load(Ordering::SeqCst).then(|| "Someone Else".to_string())
+        })));
+        let checked_for_unchecked = checked.clone();
+        rules.set_publisher_unchecked(Some(Arc::new(move |_| !checked_for_unchecked.load(Ordering::SeqCst))));
+        let mut rule = BandwidthRule::default();
+        rule.name = "tool".into();
+        rule.process_name = Some("tool".into());
+        rule.publisher_filter = Some("Contoso Ltd.".into());
+        rule.action = RuleAction::Allow;
+        rules.add_rule(rule).unwrap();
+
+        let app = r"C:\Apps\tool.exe";
+        let packet = || {
+            let has_rule = || rules.has_rule_for("tool", Some(app), None);
+            let awaits = || rules.awaits_publisher_of("tool", Some(app), None);
+            gate.check_with_awaits(
+                100, "tool", Some(app), ProcessProtection::None, false, remote(), 443, "TCP",
+                Some("example.com"), &has_rule, Some(&awaits),
+            )
+        };
+        assert_eq!(packet(), Verdict::Hold);
+        checked.store(true, Ordering::SeqCst);
+        assert_eq!(packet(), Verdict::HoldAndAsk);
+        let pending = gate.pending();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].verified_publisher, None, "no gate publisher resolver wired in this test");
+    }
+
+    #[test]
+    fn pending_and_find_enrich_publisher_when_known_later() {
+        let now = Arc::new(AtomicI64::new(1_700_000_000));
+        let publisher = Arc::new(std::sync::Mutex::new(None::<String>));
+        let publisher_for_resolver = publisher.clone();
+        let resolver: PublisherResolver =
+            Arc::new(move |_| publisher_for_resolver.lock().unwrap().clone());
+        let gate = gate_with_resolver(now, resolver);
+        gate.set_enabled(true);
+        let path = r"C:\Windows\Temp\setup\upd.exe";
+        let _ = gate.check(100, "upd", Some(path), ProcessProtection::None, false, remote(), 443, "TCP", None, &|| false);
+        let initial = gate.pending();
+        assert_eq!(initial[0].verified_publisher, None);
+        assert_eq!(initial[0].suggested_wildcard_path, None);
+
+        *publisher.lock().unwrap() = Some("Contoso VPN".into());
+        let enriched = gate.pending();
+        assert_eq!(enriched[0].verified_publisher.as_deref(), Some("Contoso VPN"));
+        assert_eq!(enriched[0].suggested_wildcard_path.as_deref(), Some(r"C:\Windows\Temp\*"));
+        let found = gate.find(enriched[0].id).unwrap();
+        assert_eq!(found.verified_publisher.as_deref(), Some("Contoso VPN"));
+        assert_eq!(found.suggested_wildcard_path.as_deref(), Some(r"C:\Windows\Temp\*"));
+    }
+
+    #[test]
+    fn answer_clears_other_prompts_covered_by_publisher_rule() {
+        let now = Arc::new(AtomicI64::new(1_700_000_000));
+        const TEMP: &str = r"C:\Windows\Temp";
+        let first = format!("{TEMP}\\is-A1B2C.tmp\\setup.exe");
+        let second = format!("{TEMP}\\is-D4E5F.tmp\\helper.exe");
+        let unsigned = format!("{TEMP}\\is-G6H7I.tmp\\updater.exe");
+        let other = r"C:\Tools\chat.exe".to_string();
+        let unsigned_for_resolver = unsigned.clone();
+        let resolver: PublisherResolver = Arc::new(move |path: &str| {
+            if path.starts_with(TEMP) && !path.eq_ignore_ascii_case(&unsigned_for_resolver) {
+                Some("Contoso VPN".to_string())
+            } else {
+                None
+            }
+        });
+        let engine = RuleEngine::new();
+        engine.set_publisher_resolver(Some(resolver.clone()));
+        let gate = gate_with_resolver(now, resolver);
+        gate.set_enabled(true);
+        for (id, path) in [(201u32, &first), (202, &second), (203, &unsigned), (204, &other)] {
+            let name = std::path::Path::new(path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("app");
+            let verdict = gate.check(
+                id, name, Some(path), ProcessProtection::None, false, remote(), 443, "TCP", None, &|| false,
+            );
+            assert_eq!(verdict, Verdict::HoldAndAsk);
+        }
+
+        let prompt = gate
+            .pending()
+            .into_iter()
+            .find(|p| p.process_path.as_deref() == Some(first.as_str()))
+            .unwrap();
+        assert_eq!(prompt.verified_publisher.as_deref(), Some("Contoso VPN"));
+        assert_eq!(prompt.suggested_wildcard_path.as_deref(), Some(r"C:\Windows\Temp\*"));
+        let rule = AskRules::rule_for(
+            &prompt,
+            &AskAnswer { choice: AskChoice::Allow, use_wildcard_path: true, ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(rule.process_path.as_deref(), Some(r"C:\Windows\Temp\*"));
+        assert_eq!(rule.publisher_filter.as_deref(), Some("Contoso VPN"));
+        engine.add_rule(rule).unwrap();
+        assert!(engine.has_rule_for("helper", Some(&second), None));
+        assert!(!engine.has_rule_for("updater", Some(&unsigned), None));
+
+        gate.resolve(prompt.id, false);
+        gate.resolve_covered(|name, path| engine.has_rule_for_family(name, path, None, None));
+        let left: Vec<String> = gate
+            .pending()
+            .into_iter()
+            .filter_map(|p| p.process_path)
+            .collect();
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert!(left.contains(&unsigned));
+        assert!(left.contains(&other));
     }
 }

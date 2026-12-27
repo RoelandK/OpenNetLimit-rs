@@ -40,6 +40,13 @@ pub struct AskPrompt {
     pub process_name: String,
     #[serde(default)]
     pub process_path: Option<String>,
+    /// Suggested segment-wildcard path when a versioned folder is detected (e.g. `app-*`), or the
+    /// whole temp folder (ending in `\*`) for a signed program that runs from one.
+    #[serde(default)]
+    pub suggested_wildcard_path: Option<String>,
+    /// Verified Authenticode publisher name of the executable, if validly signed.
+    #[serde(default)]
+    pub verified_publisher: Option<String>,
     /// Every running copy of the program that's been held, so Allow once covers them all.
     #[serde(default)]
     pub process_ids: Vec<u32>,
@@ -68,6 +75,8 @@ impl Default for AskPrompt {
             id: Uuid::new_v4(),
             process_name: String::new(),
             process_path: None,
+            suggested_wildcard_path: None,
+            verified_publisher: None,
             process_ids: Vec::new(),
             protocol: String::new(),
             remote_address: String::new(),
@@ -157,5 +166,31 @@ impl Default for OpenConnection {
             bytes_sent: 0,
             established_at: Utc::now(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_publisher_fields_round_trip_and_default_for_old_json() {
+        let old: AskPrompt = serde_json::from_str(r#"{"processName":"app","processPath":"C:\\a.exe"}"#).unwrap();
+        assert_eq!(old.suggested_wildcard_path, None);
+        assert_eq!(old.verified_publisher, None);
+
+        let prompt = AskPrompt {
+            process_name: "app".into(),
+            process_path: Some(r"C:\a.exe".into()),
+            suggested_wildcard_path: Some(r"C:\app-*\a.exe".into()),
+            verified_publisher: Some("Contoso Ltd.".into()),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&prompt).unwrap();
+        assert_eq!(json["suggestedWildcardPath"], r"C:\app-*\a.exe");
+        assert_eq!(json["verifiedPublisher"], "Contoso Ltd.");
+        let back: AskPrompt = serde_json::from_value(json).unwrap();
+        assert_eq!(back.suggested_wildcard_path, prompt.suggested_wildcard_path);
+        assert_eq!(back.verified_publisher, prompt.verified_publisher);
     }
 }

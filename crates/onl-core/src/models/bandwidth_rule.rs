@@ -8,7 +8,11 @@ use chrono::{DateTime, Datelike, Days, Local, NaiveDate, NaiveTime, TimeZone, Ut
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::net::IpAddr;
 use std::str::FromStr;
+use std::sync::{Arc, OnceLock, RwLock};
 use uuid::Uuid;
+
+/// Cached Authenticode publisher lookup used when matching a rule with [`BandwidthRule::publisher_filter`].
+pub type PublisherResolver = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 #[repr(i64)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -229,6 +233,10 @@ pub struct BandwidthRule {
     pub country_filter: Option<Vec<String>>,
     pub dns_domain_filter: Option<String>,
 
+    /// Optional verified Authenticode publisher name (e.g. `Discord Inc.`) required when matching
+    /// path rules so wildcard patterns cannot be abused by unsigned or third-party lookalikes.
+    pub publisher_filter: Option<String>,
+
     /// The rule covers only internet traffic or only the local network's. All unless set.
     pub traffic_scope: TrafficScope,
 
@@ -284,6 +292,7 @@ impl Default for BandwidthRule {
             protocol_filter: None,
             country_filter: None,
             dns_domain_filter: None,
+            publisher_filter: None,
             traffic_scope: TrafficScope::All,
             active_from: None,
             active_until: None,
@@ -297,6 +306,12 @@ impl Default for BandwidthRule {
             priority: 0,
         }
     }
+}
+
+static DEFAULT_PUBLISHER_RESOLVER: OnceLock<RwLock<Option<PublisherResolver>>> = OnceLock::new();
+
+fn default_publisher_resolver_lock() -> &'static RwLock<Option<PublisherResolver>> {
+    DEFAULT_PUBLISHER_RESOLVER.get_or_init(|| RwLock::new(None))
 }
 
 impl BandwidthRule {
@@ -388,12 +403,39 @@ impl BandwidthRule {
         names.iter().any(|name| network.is_on(Some(name)))
     }
 
+    /// Optional non-blocking cached Authenticode publisher lookup configured by the service host so
+    /// two-argument [`Self::matches_process`] callers evaluate [`Self::publisher_filter`] without
+    /// disk I/O. None by default (fail-closed).
+    pub fn set_default_publisher_resolver(resolver: Option<PublisherResolver>) {
+        *default_publisher_resolver_lock()
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = resolver;
+    }
+
+    fn default_publisher_resolver() -> Option<PublisherResolver> {
+        default_publisher_resolver_lock()
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn matches_process(&self, process_name: &str, process_path: Option<&str>) -> bool {
         self.matches_process_services(process_name, process_path, None)
     }
 
     /// `services`: the services running in the process, None when there are none or they aren't known.
     pub fn matches_process_services(
+        &self,
+        process_name: &str,
+        process_path: Option<&str>,
+        services: Option<&[String]>,
+    ) -> bool {
+        let resolver = Self::default_publisher_resolver();
+        self.matches_process_services_with_resolver(process_name, process_path, services, resolver.as_ref())
+    }
+
+    /// Matches process/path/service identity without evaluating [`Self::publisher_filter`].
+    pub fn matches_process_services_ignoring_publisher(
         &self,
         process_name: &str,
         process_path: Option<&str>,
@@ -426,6 +468,50 @@ impl BandwidthRule {
         false
     }
 
+    /// Matches process/path/service identity plus any optional [`Self::publisher_filter`]. When a
+    /// publisher filter is set, matching fails closed unless the verified publisher matches it
+    /// case-insensitively.
+    pub fn matches_process_services_with_resolver(
+        &self,
+        process_name: &str,
+        process_path: Option<&str>,
+        services: Option<&[String]>,
+        resolver: Option<&PublisherResolver>,
+    ) -> bool {
+        if !self.matches_process_services_ignoring_publisher(process_name, process_path, services) {
+            return false;
+        }
+        if self.publisher_filter.as_deref().is_none_or(|p| p.trim().is_empty()) {
+            return true;
+        }
+        let verified = process_path
+            .filter(|p| !p.trim().is_empty())
+            .and_then(|path| resolver.and_then(|resolve| resolve(path)));
+        self.matches_publisher(verified.as_deref())
+    }
+
+    /// Evaluates identity plus a supplied verified publisher (None fails closed when filtered).
+    pub fn matches_process_services_with_publisher(
+        &self,
+        process_name: &str,
+        process_path: Option<&str>,
+        services: Option<&[String]>,
+        verified_publisher: Option<&str>,
+    ) -> bool {
+        self.matches_process_services_ignoring_publisher(process_name, process_path, services)
+            && self.matches_publisher(verified_publisher)
+    }
+
+    pub fn matches_publisher(&self, verified_publisher: Option<&str>) -> bool {
+        let Some(filter) = self.publisher_filter.as_deref().filter(|f| !f.trim().is_empty()) else {
+            return true;
+        };
+        let Some(verified) = verified_publisher.filter(|p| !p.trim().is_empty()) else {
+            return false;
+        };
+        verified.trim().eq_ignore_ascii_case(filter.trim())
+    }
+
     /// Whether the rule covers the process: it matches it, or it includes the programs a program
     /// starts and matches `head`.
     pub fn covers(
@@ -435,11 +521,28 @@ impl BandwidthRule {
         services: Option<&[String]>,
         head: Option<&super::FamilyHead>,
     ) -> bool {
-        self.matches_process_services(process_name, process_path, services)
+        let resolver = Self::default_publisher_resolver();
+        self.covers_with_resolver(process_name, process_path, services, head, resolver.as_ref())
+    }
+
+    pub fn covers_with_resolver(
+        &self,
+        process_name: &str,
+        process_path: Option<&str>,
+        services: Option<&[String]>,
+        head: Option<&super::FamilyHead>,
+        resolver: Option<&PublisherResolver>,
+    ) -> bool {
+        self.matches_process_services_with_resolver(process_name, process_path, services, resolver)
             || (self.include_children
                 && head.is_some_and(|head| {
-                    self.matches_process_services(&head.name, head.path.as_deref(), None)
+                    self.matches_process_services_with_resolver(&head.name, head.path.as_deref(), None, resolver)
                 }))
+    }
+
+    /// Whether the rule has a temporary expiration (`active_until`) that has already passed.
+    pub fn is_expired_at(&self, utc_now: DateTime<Utc>) -> bool {
+        self.active_until.is_some_and(|until| utc_now > until)
     }
 
     pub fn matches_connection(
@@ -955,6 +1058,25 @@ mod tests {
         assert_eq!(r.direction, RuleDirection::Both);
         assert_eq!(r.traffic_priority, TrafficPriority::Normal);
         assert!(!r.id.is_nil());
+    }
+
+    #[test]
+    fn publisher_filter_round_trips_and_old_files_default_to_none() {
+        let mut r = rule();
+        r.publisher_filter = Some("Valve".into());
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["publisherFilter"], "Valve");
+        let back: BandwidthRule = serde_json::from_value(json).unwrap();
+        assert_eq!(back.publisher_filter.as_deref(), Some("Valve"));
+        let old: BandwidthRule = serde_json::from_str(r#"{"processName":"x"}"#).unwrap();
+        assert_eq!(old.publisher_filter, None);
+        assert!(old.matches_publisher(None));
+
+        r.publisher_filter = Some(" Valve ".into());
+        assert!(r.matches_publisher(Some("valve")));
+        assert!(!r.matches_publisher(None));
+        assert!(!r.matches_publisher(Some("")));
+        assert!(!r.matches_publisher(Some("Other")));
     }
 
     #[test]
