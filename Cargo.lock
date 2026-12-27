@@ -1825,6 +1825,7 @@ dependencies = [
  "onl-mcp",
  "parking_lot",
  "rusqlite",
+ "schannel",
  "serde",
  "serde_json",
  "sha2",

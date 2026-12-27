@@ -761,8 +761,8 @@ impl EngineHost {
             let server = Arc::new(RestApiServer::new(router, self.rest_options.clone()));
             match server.start() {
                 Ok(handle) => {
-                    for address in handle.addresses() {
-                        eprintln!("REST API listening on http://{address}/");
+                    for url in handle.urls() {
+                        eprintln!("REST API listening on {url}");
                     }
                     *self.rest_handle.lock() = Some(handle);
                 }

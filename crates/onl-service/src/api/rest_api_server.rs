@@ -4,13 +4,16 @@
 //! The listener is a plain `std::net::TcpListener` (HTTP/1.1, one request per connection,
 //! `Connection: close`). It enforces per-client request/handler/wrong-key limits before reading
 //! a mutation body, caps bodies at 1 MiB, cuts off slow headers/bodies after 30 seconds and
-//! replies `429`/`413`/`504` as the original does. HTTPS prefixes need Windows TLS certificate
-//! binding (HTTP.sys/netsh); they are accepted by `RestApiOptions` for parity but this socket
-//! server skips them with a log line (see TODO in `listener_addr`).
+//! replies `429`/`413`/`504` as the original does. `https://` prefixes are served over TLS
+//! terminated by this server (`native-tls`/SChannel) using the certificate configured through
+//! `OPENNETLIMIT_TLS_*` or [`RestApiServer::with_tls_config`], with the same HTTP handler and
+//! Host/Origin checks as plain `http://` listeners. An `https://` prefix without a usable
+//! certificate fails server start with a clear error, like upstream's `HttpListener.Start`.
 
 use super::rest_client_limits::{
     RestClientLimits, REFILL_PERIOD_MS,
 };
+use super::rest_tls::{self, AcceptedTlsStream, TlsCertificateConfig, TlsContext};
 use super::{RestApiOptions, RestApiRequest, RestApiResponse, RestApiRouter};
 use crate::http_client::ParsedUrl;
 use parking_lot::Mutex;
@@ -56,6 +59,7 @@ impl std::error::Error for BodyReadError {}
 pub enum ServerStartError {
     Bind { url: String, source: std::io::Error },
     UnsupportedUrl { url: String, reason: String },
+    Tls { url: String, reason: String },
 }
 
 impl fmt::Display for ServerStartError {
@@ -66,6 +70,9 @@ impl fmt::Display for ServerStartError {
             }
             ServerStartError::UnsupportedUrl { url, reason } => {
                 write!(f, "unsupported listener prefix {url}: {reason}")
+            }
+            ServerStartError::Tls { url, reason } => {
+                write!(f, "could not serve {url} over HTTPS: {reason}")
             }
         }
     }
@@ -91,6 +98,7 @@ struct ServerInner {
     max_clients: AtomicUsize,
     clients: Mutex<ClientsState>,
     timer_started: AtomicBool,
+    tls_config: Mutex<Option<TlsCertificateConfig>>,
 }
 
 impl ServerInner {
@@ -276,8 +284,16 @@ impl RestApiServer {
                     next_full_table_scan_ms: i64::MIN,
                 }),
                 timer_started: AtomicBool::new(false),
+                tls_config: Mutex::new(None),
             }),
         }
+    }
+
+    /// Uses this certificate configuration for `https://` prefixes instead of reading
+    /// `OPENNETLIMIT_TLS_CERT_PEM` / `OPENNETLIMIT_TLS_KEY_PEM` / `OPENNETLIMIT_TLS_THUMBPRINT`.
+    pub fn with_tls_config(self, config: TlsCertificateConfig) -> Self {
+        *self.inner.tls_config.lock() = Some(config);
+        self
     }
 
     pub fn with_max_clients(self, max_clients: usize) -> Self {
@@ -332,51 +348,80 @@ impl RestApiServer {
             eprintln!("{warning}");
         }
 
-        let mut bound = Vec::new();
+        let mut specs = Vec::new();
         for url in options.urls() {
-            let Some(addr) = listener_addr(url)? else {
-                eprintln!("REST API listener {url}: HTTPS is not supported by the built-in socket server yet; skipping");
-                continue;
-            };
-            let listener = TcpListener::bind(addr).map_err(|source| ServerStartError::Bind {
+            specs.push((url.clone(), listener_spec(url)?));
+        }
+
+        // Upstream's HttpListener.Start() fails the whole listener when a prefix cannot be
+        // served, for example an https prefix without a certificate bound to its port.
+        let tls = match specs.iter().find(|(_, spec)| spec.tls) {
+            None => None,
+            Some((url, _)) => {
+                let configured = self.inner.tls_config.lock().clone();
+                let config = match configured {
+                    Some(config) => Some(config),
+                    None => rest_tls::tls_config_from_env()
+                        .map_err(|e| ServerStartError::Tls {
+                            url: url.clone(),
+                            reason: e.to_string(),
+                        })?,
+                };
+                let config = config.ok_or_else(|| ServerStartError::Tls {
+                    url: url.clone(),
+                    reason: rest_tls::missing_certificate_message(),
+                })?;
+                let context = TlsContext::from_config(&config).map_err(|e| {
+                    ServerStartError::Tls {
+                        url: url.clone(),
+                        reason: e.to_string(),
+                    }
+                })?;
+                Some(Arc::new(context))
+            }
+        };
+
+        let mut bound = Vec::new();
+        for (url, spec) in &specs {
+            let listener = TcpListener::bind(spec.addr).map_err(|source| ServerStartError::Bind {
                 url: url.clone(),
                 source,
             })?;
-            listener.set_nonblocking(true).map_err(|source| ServerStartError::Bind {
-                url: url.clone(),
-                source,
-            })?;
-            bound.push(listener);
+            listener
+                .set_nonblocking(true)
+                .map_err(|source| ServerStartError::Bind {
+                    url: url.clone(),
+                    source,
+                })?;
+            bound.push((listener, spec.tls));
         }
 
         let shutdown = Arc::new(AtomicBool::new(false));
         let mut addresses = Vec::new();
+        let mut urls = Vec::new();
         let mut threads = Vec::new();
-        for listener in bound {
+        for (listener, is_tls) in bound {
             let local = listener
                 .local_addr()
                 .unwrap_or_else(|_| SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
             addresses.push(local);
+            let scheme = if is_tls { "https" } else { "http" };
+            urls.push(format!("{scheme}://{local}/"));
             let inner = self.inner.clone();
             let shut = shutdown.clone();
+            let listener_tls = if is_tls { tls.clone() } else { None };
             let handle = std::thread::Builder::new()
                 .name("OpenNetLimit.RestApi".to_string())
-                .spawn(move || accept_loop(inner, listener, shut))
+                .spawn(move || accept_loop(inner, listener, shut, listener_tls))
                 .expect("spawn REST API listener thread");
             threads.push(handle);
         }
-        eprintln!(
-            "REST API listening on {}",
-            addresses
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+        eprintln!("REST API listening on {}", urls.join(", "));
         Ok(RestApiServerHandle {
             shutdown,
             threads: Mutex::new(Some(threads)),
             addresses,
+            urls,
         })
     }
 
@@ -574,6 +619,7 @@ pub struct RestApiServerHandle {
     shutdown: Arc<AtomicBool>,
     threads: Mutex<Option<Vec<JoinHandle<()>>>>,
     addresses: Vec<SocketAddr>,
+    urls: Vec<String>,
 }
 
 impl RestApiServerHandle {
@@ -582,11 +628,18 @@ impl RestApiServerHandle {
             shutdown: Arc::new(AtomicBool::new(true)),
             threads: Mutex::new(Some(Vec::new())),
             addresses: Vec::new(),
+            urls: Vec::new(),
         }
     }
 
     pub fn addresses(&self) -> &[SocketAddr] {
         &self.addresses
+    }
+
+    /// The bound listener URLs (`http://host:port/` or `https://host:port/`), in the order the
+    /// prefixes were configured.
+    pub fn urls(&self) -> &[String] {
+        &self.urls
     }
 
     pub fn local_addr(&self) -> Option<SocketAddr> {
@@ -610,25 +663,31 @@ impl Drop for RestApiServerHandle {
     }
 }
 
-/// Resolves an `http://` listener prefix to a bind address. Returns `Ok(None)` for `https://`
-/// prefixes (which need a certificate bound through HTTP.sys/netsh; see module TODO).
-fn listener_addr(url: &str) -> Result<Option<SocketAddr>, ServerStartError> {
+/// A listener prefix resolved to a bind address and whether it terminates TLS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ListenerSpec {
+    addr: SocketAddr,
+    tls: bool,
+}
+
+/// Resolves an `http://` or `https://` listener prefix to a bind address and transport.
+/// `ParsedUrl` already applies the scheme's default port (80 or 443). Wildcard prefixes (`+`
+/// or `*`) bind every IPv4 interface; `localhost` binds the IPv4 loopback address.
+fn listener_spec(url: &str) -> Result<ListenerSpec, ServerStartError> {
     let parsed = ParsedUrl::parse(url).map_err(|e| ServerStartError::UnsupportedUrl {
         url: url.to_string(),
         reason: e.to_string(),
     })?;
-    if parsed.scheme == "https" {
-        // TODO(next wave): TLS listeners. Windows binds certificates to a port through
-        // HTTP.sys (`netsh http add sslcert`); supporting that here needs HttpServerAPI or an
-        // equivalent TLS termination layer. RestApiOptions still keeps the prefix.
-        return Ok(None);
-    }
-    if parsed.scheme != "http" {
-        return Err(ServerStartError::UnsupportedUrl {
-            url: url.to_string(),
-            reason: format!("unsupported scheme '{}'", parsed.scheme),
-        });
-    }
+    let tls = match parsed.scheme.as_str() {
+        "http" => false,
+        "https" => true,
+        other => {
+            return Err(ServerStartError::UnsupportedUrl {
+                url: url.to_string(),
+                reason: format!("unsupported scheme '{other}'"),
+            })
+        }
+    };
     let ip: IpAddr = if parsed.host.eq_ignore_ascii_case("localhost") {
         IpAddr::V4(Ipv4Addr::LOCALHOST)
     } else if parsed.host == "+" || parsed.host == "*" {
@@ -639,10 +698,18 @@ fn listener_addr(url: &str) -> Result<Option<SocketAddr>, ServerStartError> {
             reason: format!("host '{}' cannot be bound by this listener", parsed.host),
         })?
     };
-    Ok(Some(SocketAddr::new(ip, parsed.port)))
+    Ok(ListenerSpec {
+        addr: SocketAddr::new(ip, parsed.port),
+        tls,
+    })
 }
 
-fn accept_loop(inner: Arc<ServerInner>, listener: TcpListener, shutdown: Arc<AtomicBool>) {
+fn accept_loop(
+    inner: Arc<ServerInner>,
+    listener: TcpListener,
+    shutdown: Arc<AtomicBool>,
+    tls: Option<Arc<TlsContext>>,
+) {
     while !shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, peer)) => {
@@ -651,9 +718,10 @@ fn accept_loop(inner: Arc<ServerInner>, listener: TcpListener, shutdown: Arc<Ato
                 }
                 let inner = inner.clone();
                 let shutdown = shutdown.clone();
+                let tls = tls.clone();
                 let _ = std::thread::Builder::new()
                     .name("OpenNetLimit.RestClient".to_string())
-                    .spawn(move || handle_connection(inner, stream, Some(peer), shutdown));
+                    .spawn(move || handle_connection(inner, stream, Some(peer), shutdown, tls));
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(ACCEPT_POLL);
@@ -691,15 +759,61 @@ enum HeadError {
     Io,
 }
 
+/// The socket operations the HTTP/1.1 handler needs beyond `Read + Write`, so plain TCP and
+/// TLS streams share one request parser, body reader and response writer.
+trait HttpStream: Read + Write {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()>;
+    fn finish(&mut self);
+}
+
+impl HttpStream for TcpStream {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        TcpStream::set_read_timeout(self, timeout)
+    }
+
+    fn finish(&mut self) {
+        let _ = self.shutdown(std::net::Shutdown::Write);
+    }
+}
+
+impl HttpStream for AcceptedTlsStream {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.set_socket_read_timeout(timeout)
+    }
+
+    fn finish(&mut self) {
+        self.close();
+    }
+}
+
 fn handle_connection(
     inner: Arc<ServerInner>,
     stream: TcpStream,
     peer: Option<SocketAddr>,
     shutdown: Arc<AtomicBool>,
+    tls: Option<Arc<TlsContext>>,
 ) {
+    // Accepted sockets can inherit the listener's non-blocking flag; the HTTP handler and the
+    // blocking TLS handshake rely on timeouts on a blocking socket.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(HEADER_WAIT));
     let _ = stream.set_write_timeout(Some(HEADER_WAIT));
+    match tls {
+        Some(tls) => match tls.accept(stream) {
+            Ok(tls_stream) => handle_http_connection(inner, tls_stream, peer, shutdown),
+            Err(_) => {}
+        },
+        None => handle_http_connection(inner, stream, peer, shutdown),
+    }
+}
+
+fn handle_http_connection<S: HttpStream>(
+    inner: Arc<ServerInner>,
+    stream: S,
+    peer: Option<SocketAddr>,
+    shutdown: Arc<AtomicBool>,
+) {
     let mut reader = BufReader::new(stream);
     let head = match read_http_head(&mut reader) {
         Ok(Some(head)) => head,
@@ -707,12 +821,14 @@ fn handle_connection(
         Err(HeadError::TooLarge) => {
             let response = RestApiResponse::error(400, "request headers too large");
             write_response(reader.get_mut(), &response);
+            reader.get_mut().finish();
             return;
         }
         Err(HeadError::Protocol(message)) => {
             let _ = message;
             let response = RestApiResponse::error(400, "bad request");
             write_response(reader.get_mut(), &response);
+            reader.get_mut().finish();
             return;
         }
     };
@@ -725,6 +841,7 @@ fn handle_connection(
         is_loopback,
     ) {
         write_response(reader.get_mut(), &RestApiServer::misdirected());
+        reader.get_mut().finish();
         return;
     }
     let body_kind = body_kind_from_headers(&head.headers);
@@ -751,9 +868,10 @@ fn handle_connection(
         Err(BodyReadError::Io(_)) => RestApiResponse::error(500, "internal server error"),
     };
     write_response(reader.get_mut(), &response);
+    reader.get_mut().finish();
 }
 
-fn read_http_head(reader: &mut BufReader<TcpStream>) -> Result<Option<HttpHead>, HeadError> {
+fn read_http_head<S: Read>(reader: &mut BufReader<S>) -> Result<Option<HttpHead>, HeadError> {
     let mut raw = Vec::with_capacity(512);
     let mut byte = [0u8; 1];
     loop {
@@ -912,7 +1030,10 @@ fn map_body_io(e: std::io::Error) -> BodyReadError {
     }
 }
 
-fn read_body(reader: &mut BufReader<TcpStream>, kind: BodyKind) -> Result<String, BodyReadError> {
+fn read_body<S: HttpStream>(
+    reader: &mut BufReader<S>,
+    kind: BodyKind,
+) -> Result<String, BodyReadError> {
     match kind {
         BodyKind::None => Ok(String::new()),
         BodyKind::ContentLength(len) => {
@@ -959,7 +1080,7 @@ fn read_body(reader: &mut BufReader<TcpStream>, kind: BodyKind) -> Result<String
     }
 }
 
-fn read_body_line(reader: &mut BufReader<TcpStream>) -> Result<Vec<u8>, BodyReadError> {
+fn read_body_line<S: Read>(reader: &mut BufReader<S>) -> Result<Vec<u8>, BodyReadError> {
     let mut line = Vec::new();
     let mut byte = [0u8; 1];
     loop {
@@ -1008,7 +1129,7 @@ fn reason_phrase(status: u16) -> &'static str {
     }
 }
 
-fn write_response(stream: &mut TcpStream, response: &RestApiResponse) {
+fn write_response<W: Write + ?Sized>(stream: &mut W, response: &RestApiResponse) {
     let body = response.body.as_bytes();
     let mut head = String::with_capacity(160);
     head.push_str(&format!(
@@ -1028,4 +1149,57 @@ fn write_response(stream: &mut TcpStream, response: &RestApiResponse) {
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body);
     let _ = stream.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listener_spec_parses_http_and_https_prefixes() {
+        let http = listener_spec("http://127.0.0.1:47719/").unwrap();
+        assert_eq!(http.addr, SocketAddr::from(([127, 0, 0, 1], 47719)));
+        assert!(!http.tls);
+
+        let https = listener_spec("https://127.0.0.1:47720/").unwrap();
+        assert_eq!(https.addr, SocketAddr::from(([127, 0, 0, 1], 47720)));
+        assert!(https.tls);
+
+        let https_localhost = listener_spec("https://localhost:8443/").unwrap();
+        assert_eq!(
+            https_localhost.addr,
+            SocketAddr::from(([127, 0, 0, 1], 8443))
+        );
+        assert!(https_localhost.tls);
+    }
+
+    #[test]
+    fn listener_spec_uses_default_ports_for_http_and_https() {
+        assert_eq!(listener_spec("http://127.0.0.1/").unwrap().addr.port(), 80);
+        let https = listener_spec("https://127.0.0.1/").unwrap();
+        assert_eq!(https.addr.port(), 443);
+        assert!(https.tls);
+    }
+
+    #[test]
+    fn listener_spec_binds_wildcards_and_ipv6() {
+        let wildcard = listener_spec("https://+:47720/").unwrap();
+        assert_eq!(wildcard.addr, SocketAddr::from(([0, 0, 0, 0], 47720)));
+        assert!(wildcard.tls);
+        let star = listener_spec("http://*:47719/").unwrap();
+        assert_eq!(star.addr, SocketAddr::from(([0, 0, 0, 0], 47719)));
+        assert!(!star.tls);
+        let v6 = listener_spec("https://[::1]:47720/").unwrap();
+        assert_eq!(v6.addr, SocketAddr::from((Ipv6Addr::LOCALHOST, 47720)));
+        assert!(v6.tls);
+    }
+
+    #[test]
+    fn listener_spec_rejects_hosts_that_are_not_addresses() {
+        let err = listener_spec("https://my-pc.example:47720/").unwrap_err();
+        assert!(
+            matches!(err, ServerStartError::UnsupportedUrl { .. }),
+            "{err}"
+        );
+    }
 }
