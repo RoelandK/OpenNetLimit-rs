@@ -3,6 +3,7 @@
 //! stay-paused marker, and the multi-source `last-error.txt`.
 
 use crate::control::ControlPlaneState;
+use crate::logging;
 use crate::storage::data_folder_access;
 use chrono::{NaiveDate, Utc};
 use onl_core::ipc::{service_problem_kinds, ServiceProblem};
@@ -200,7 +201,7 @@ impl StateFileStore {
             *slot = may_load;
         }
         for warning in &state.warnings {
-            eprintln!("{warning}");
+            logging::warn(format!("{warning}"));
         }
         state.warnings
     }
@@ -248,18 +249,18 @@ impl StateFileStore {
         };
         match result {
             Ok(parsed) => {
-                eprintln!(
+                logging::info(format!(
                     "Loaded auto-pause watchlist ({} processes, enabled={})",
                     parsed.processes.len(),
                     parsed.enabled
-                );
+                ));
                 parsed
             }
             Err(message) => {
-                eprintln!(
+                logging::error(format!(
                     "Failed to load auto-pause watchlist from {}; using empty list: {message}",
                     self.auto_pause_path.display()
-                );
+                ));
                 self.record_last_error(
                     "auto-pause",
                     &format!("Failed to load the auto-pause watchlist: {message}"),
@@ -302,18 +303,18 @@ impl StateFileStore {
         };
         match result {
             Ok(parsed) => {
-                eprintln!(
+                logging::info(format!(
                     "Loaded {} profiles (active: {})",
                     parsed.profiles.len(),
                     parsed.active_profile
-                );
+                ));
                 parsed
             }
             Err(message) => {
-                eprintln!(
+                logging::error(format!(
                     "Failed to load profiles from {}; using Default profile: {message}",
                     self.profiles_path.display()
-                );
+                ));
                 self.record_last_error("profiles", &format!("Failed to load profiles: {message}"));
                 self.mark_unread(&self.profiles_path);
                 ProfilesState::default()
@@ -353,17 +354,17 @@ impl StateFileStore {
         };
         match result {
             Ok(networks) => {
-                eprintln!(
+                logging::info(format!(
                     "{} networks count as metered because the user said so",
                     networks.names.len()
-                );
+                ));
                 networks
             }
             Err(message) => {
-                eprintln!(
+                logging::error(format!(
                     "Failed to load the networks that count as metered from {}; going by Windows alone: {message}",
                     self.metered_networks_path.display()
-                );
+                ));
                 self.record_last_error(
                     "metered-networks",
                     &format!(
@@ -416,7 +417,7 @@ impl StateFileStore {
                 self.control_plane.save_problems().saved(key);
             }
             Err(e) => {
-                eprintln!("Failed to save {key} to {}: {e}", path.display());
+                logging::error(format!("Failed to save {key} to {}: {e}", path.display()));
                 let message = e.to_string();
                 self.record_last_error(key, &format!("{failure}: {message}"));
                 self.control_plane.save_problems().failed(
@@ -458,7 +459,7 @@ impl StateFileStore {
 
     pub fn ensure_data_directory(&self) {
         if let Err(e) = std::fs::create_dir_all(&self.data_dir) {
-            eprintln!("Could not create data directory {}: {e}", self.data_dir.display());
+            logging::warn(format!("Could not create data directory {}: {e}", self.data_dir.display()));
         }
     }
 
@@ -481,7 +482,7 @@ impl StateFileStore {
                 true
             }
             Err(message) => {
-                eprintln!("Failed to load rules from {}: {message}", path.display());
+                logging::error(format!("Failed to load rules from {}: {message}", path.display()));
                 self.record_last_error("rules", &format!("Failed to load rules: {message}"));
                 self.mark_unread(&path);
                 self.mark_load_failed(TrackedFileKind::Rules);
@@ -503,7 +504,7 @@ impl StateFileStore {
                 true
             }
             Err(message) => {
-                eprintln!("Failed to load alert rules from {}: {message}", path.display());
+                logging::error(format!("Failed to load alert rules from {}: {message}", path.display()));
                 self.record_last_error("alerts", &format!("Failed to load alert rules: {message}"));
                 self.mark_unread(&path);
                 self.mark_load_failed(TrackedFileKind::Alerts);
@@ -547,10 +548,10 @@ impl StateFileStore {
                     file.copy_kept = keep_unreadable(&file.path);
                 }
                 if !file.copy_kept {
-                    eprintln!(
+                    logging::error(format!(
                         "The {what} weren't saved: {} didn't load and no copy of it could be kept",
                         file.path.display()
-                    );
+                    ));
                     let path = file.path.clone();
                     self.control_plane.save_problems().failed(
                         file.error_key,
@@ -579,7 +580,7 @@ impl StateFileStore {
                 self.control_plane.save_problems().saved(error_key);
             }
             Err(e) => {
-                eprintln!("Failed to save {what} to {}: {e}", path.display());
+                logging::error(format!("Failed to save {what} to {}: {e}", path.display()));
                 self.control_plane.save_problems().failed(
                     error_key,
                     ServiceProblem::of(
@@ -608,10 +609,10 @@ impl StateFileStore {
         match result {
             Ok(limit) => limit,
             Err(problem) => {
-                eprintln!(
+                logging::error(format!(
                     "Failed to load the whole-PC limit from {}; starting without one: {problem}",
                     self.pc_limit_path.display()
-                );
+                ));
                 self.mark_unread(&self.pc_limit_path);
                 self.record_last_error(
                     "pc-limit",
@@ -664,10 +665,10 @@ impl StateFileStore {
                 self.control_plane.save_problems().saved("pc-limit");
             }
             Err(e) => {
-                eprintln!(
+                logging::error(format!(
                     "Failed to save the whole-PC limit to {}: {e}",
                     self.pc_limit_path.display()
-                );
+                ));
                 self.record_last_error(
                     "pc-limit",
                     &format!(
@@ -734,17 +735,17 @@ impl StateFileStore {
                     return false;
                 }
                 if let Some(refused) = self.ask_mode_refusal() {
-                    eprintln!("Ask mode stays off this time: {refused}");
+                    logging::warn(format!("Ask mode stays off this time: {refused}"));
                     return false;
                 }
                 gate.set_enabled(true);
                 true
             }
             Err(message) => {
-                eprintln!(
+                logging::error(format!(
                     "Failed to read Ask mode from {}; it's off: {message}",
                     self.ask_mode_path.display()
-                );
+                ));
                 self.mark_unread(&self.ask_mode_path);
                 self.record_last_error(
                     "ask-mode",
@@ -805,7 +806,7 @@ impl StateFileStore {
                 self.control_plane.save_problems().saved("ask-mode");
             }
             Err(e) => {
-                eprintln!("Failed to save Ask mode to {}: {e}", self.ask_mode_path.display());
+                logging::error(format!("Failed to save Ask mode to {}: {e}", self.ask_mode_path.display()));
                 self.record_last_error(
                     "ask-mode",
                     &format!(
@@ -850,17 +851,17 @@ impl StateFileStore {
         };
         match result {
             Ok(kept) => {
-                eprintln!(
+                logging::info(format!(
                     "Keeping hourly history for {} days and daily totals for {} (0 is for good)",
                     kept.hourly_days, kept.daily_days
-                );
+                ));
                 kept
             }
             Err(problem) => {
-                eprintln!(
+                logging::warn(format!(
                     "Failed to load how long to keep history from {}; keeping it as long as possible: {problem}",
                     self.history_path.display()
-                );
+                ));
                 self.mark_unread(&self.history_path);
                 self.record_last_error(
                     "history",
@@ -906,16 +907,16 @@ impl StateFileStore {
                 self.mark_read(&self.history_path);
                 self.clear_last_error(Some("history"));
                 self.control_plane.save_problems().saved("history");
-                eprintln!(
+                logging::info(format!(
                     "Now keeping hourly history for {} days and daily totals for {} (0 is for good)",
                     kept.hourly_days, kept.daily_days
-                );
+                ));
             }
             Err(e) => {
-                eprintln!(
+                logging::error(format!(
                     "Failed to save how long to keep history to {}: {e}",
                     self.history_path.display()
-                );
+                ));
                 self.record_last_error(
                     "history",
                     &format!(
@@ -968,10 +969,10 @@ impl StateFileStore {
                 true
             }
             Err(message) => {
-                eprintln!(
+                logging::error(format!(
                     "Failed to load quota use from {}; quotas count from now: {message}",
                     self.quotas_path.display()
-                );
+                ));
                 self.mark_unread(&self.quotas_path);
                 self.record_last_error(
                     "quotas",
@@ -1017,7 +1018,7 @@ impl StateFileStore {
         let json = match serde_json::to_string_pretty(&file) {
             Ok(json) => json,
             Err(e) => {
-                eprintln!("Failed to serialize quota use: {e}");
+                logging::warn(format!("Failed to serialize quota use: {e}"));
                 return;
             }
         };
@@ -1042,10 +1043,10 @@ impl StateFileStore {
                     self.control_plane.save_problems().saved("quotas");
                 }
                 Err(e) => {
-                    eprintln!(
+                    logging::warn(format!(
                         "Failed to save quota use to {}: {e}",
                         self.quotas_path.display()
-                    );
+                    ));
                     self.control_plane.save_problems().failed(
                         "quotas",
                         ServiceProblem::of(
@@ -1069,7 +1070,7 @@ impl StateFileStore {
             return false;
         }
         if let Some(message) = self.untrusted_refusal(&self.stay_paused_path) {
-            eprintln!("Ignoring the stay-paused marker: {message}");
+            logging::warn(format!("Ignoring the stay-paused marker: {message}"));
             return false;
         }
         true
@@ -1091,10 +1092,10 @@ impl StateFileStore {
             Ok(())
         })();
         if let Err(e) = result {
-            eprintln!(
+            logging::warn(format!(
                 "Could not change whether the engine stays paused at {}: {e}",
                 self.stay_paused_path.display()
-            );
+            ));
         }
         self.stay_paused_path.exists()
     }
@@ -1658,13 +1659,13 @@ fn keep_unreadable(path: &Path) -> bool {
             n += 1;
         }
         std::fs::copy(path, &copy)?;
-        eprintln!("Kept a copy of {} as {}", path.display(), copy.display());
+        logging::warn(format!("Kept a copy of {} as {}", path.display(), copy.display()));
         Ok(true)
     })();
     match result {
         Ok(kept) => kept,
         Err(e) => {
-            eprintln!("Could not keep a copy of {}: {e}", path.display());
+            logging::warn(format!("Could not keep a copy of {}: {e}", path.display()));
             false
         }
     }

@@ -1,5 +1,6 @@
 use super::VirusTotalOptions;
 use crate::http_client::{HttpError, HttpRequest, HttpTransport, SimpleHttpClient};
+use crate::logging;
 use chrono::{DateTime, Utc};
 use onl_core::models::{ProcessVerificationInfo, ProcessVerificationStatus};
 use parking_lot::Mutex;
@@ -52,7 +53,7 @@ pub struct VirusTotalVerifier {
 impl VirusTotalVerifier {
     pub fn new(options: VirusTotalOptions) -> Self {
         if let Some(warning) = options.environment_key_warning() {
-            eprintln!("{warning}");
+            logging::warn(format!("{warning}"));
         }
         Self::with_transport(options, Arc::new(SimpleHttpClient::new()))
     }

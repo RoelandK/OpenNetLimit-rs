@@ -169,6 +169,19 @@ pub struct DiagnosticInfo {
     /// Name of the watchlisted process that triggered an automatic pause, or None.
     pub auto_paused_by_process: Option<String>,
     pub driver_loaded_reason: Option<String>,
+    /// WinDivert driver file signature state: `ok`, `expiringSoon`, `expired`, `untrusted`,
+    /// `missing` or `unsignedOrUnreadable`. None from a service or check that didn't run.
+    pub driver_signature_status: Option<String>,
+    /// Authenticode signer of the WinDivert driver file, when it could be read.
+    pub driver_signature_signer: Option<String>,
+    /// UTC end date of the driver signing certificate, when it could be read.
+    pub driver_signature_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Whole days until the driver signing certificate expires (negative once expired).
+    pub driver_signature_days_left: Option<i64>,
+    /// Whether Windows trusts the driver file's Authenticode signature (WinVerifyTrust).
+    pub driver_signature_trusted: Option<bool>,
+    /// Warning when the driver signature is expired, close to expiring or untrusted.
+    pub driver_signature_warning: Option<String>,
     pub changes_refused: Option<String>,
     /// The newest thing that went wrong beside the engine, such as a change that couldn't be saved.
     pub problem: Option<ServiceProblem>,
@@ -208,6 +221,12 @@ impl Default for DiagnosticInfo {
             stay_paused: false,
             auto_paused_by_process: None,
             driver_loaded_reason: None,
+            driver_signature_status: None,
+            driver_signature_signer: None,
+            driver_signature_expires_at: None,
+            driver_signature_days_left: None,
+            driver_signature_trusted: None,
+            driver_signature_warning: None,
             changes_refused: None,
             problem: None,
             active_flows: 0,
