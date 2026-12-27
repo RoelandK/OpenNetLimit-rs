@@ -294,6 +294,7 @@ impl RestApiRouter {
                     download_bytes_per_second: Some(0),
                     upload_bytes_per_second: Some(0),
                     include_lan: None,
+                    follow_line: None,
                 });
             }
             ("POST", "/api/v1/engine/resume") => {
@@ -720,7 +721,9 @@ impl RestApiRouter {
 
     /// Formats stats as CSV, matching `RestApiRouter.FormatStatsCsv`.
     pub fn format_stats_csv(entries: &[TrafficStatEntry]) -> String {
-        let mut out = String::from("process_name,period,bytes_received,bytes_sent\r\n");
+        let mut out = String::from(
+            "process_name,period,bytes_received,bytes_sent,internet_received,internet_sent,local_received,local_sent\r\n",
+        );
         for entry in entries {
             out.push_str(&Self::escape_csv(&entry.process_name));
             out.push(',');
@@ -729,6 +732,15 @@ impl RestApiRouter {
             out.push_str(&entry.bytes_received.to_string());
             out.push(',');
             out.push_str(&entry.bytes_sent.to_string());
+            out.push(',');
+            // Empty where the period isn't split.
+            out.push_str(&entry.internet_bytes_received.map(|v| v.to_string()).unwrap_or_default());
+            out.push(',');
+            out.push_str(&entry.internet_bytes_sent.map(|v| v.to_string()).unwrap_or_default());
+            out.push(',');
+            out.push_str(&entry.local_bytes_received.map(|v| v.to_string()).unwrap_or_default());
+            out.push(',');
+            out.push_str(&entry.local_bytes_sent.map(|v| v.to_string()).unwrap_or_default());
             out.push_str("\r\n");
         }
         out

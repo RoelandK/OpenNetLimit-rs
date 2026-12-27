@@ -1,5 +1,5 @@
 use super::windivert_address::WinDivertAddress;
-use onl_core::models::ConnectionInfo;
+use onl_core::models::{ConnectionInfo, TrafficScope};
 use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -64,11 +64,47 @@ impl PacketLine {
 
 /// The payload bytes of a packet, which is what its app's limits are charged and what it adds to
 /// its app's traffic once it's out. A packet no process owns has no connection and counts for no
-/// app.
+/// app. `scope` is the side of the network it's on (`PcLimitScope::scope_of`), `is_internet` says
+/// the whole-PC limit would count it as internet traffic, `repeated` that its bytes count for the
+/// PC on the other side of a VPN, and `wire_bytes` is what that limit counts, headers and all.
 #[derive(Clone, Debug, Default)]
 pub struct PacketTraffic {
     pub bytes: i32,
     pub connection: Option<ConnectionInfo>,
+    pub scope: TrafficScope,
+    pub is_internet: bool,
+    pub repeated: bool,
+    pub wire_bytes: i32,
+}
+
+impl PacketTraffic {
+    /// Classifies a packet owned by a process for the monitor: the side of the network it is on,
+    /// whether the whole-PC limit counts it as internet, whether its bytes are a VPN repeat, and
+    /// the wire bytes the line carries.
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_packet(
+        connection: ConnectionInfo,
+        bytes: i32,
+        header_bytes: i32,
+        remote: std::net::IpAddr,
+        loopback: bool,
+        past_a_link: bool,
+        side: super::tunnel_adapters::Side,
+        carries_a_windows_vpn: bool,
+    ) -> Self {
+        let scope = crate::rate_limiting::PcLimitScope::scope_of(remote, loopback, past_a_link);
+        // A VPN's traffic crosses twice, and the PC's totals count the side the whole-PC limit does.
+        let repeated = side == super::tunnel_adapters::Side::CountedOnItsCarrier || carries_a_windows_vpn;
+        let is_internet = !repeated && scope == TrafficScope::Internet;
+        Self {
+            bytes,
+            connection: Some(connection),
+            scope,
+            is_internet,
+            repeated,
+            wire_bytes: bytes.saturating_add(header_bytes),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1743,6 +1779,7 @@ mod tests {
             PacketTraffic {
                 bytes: 10,
                 connection: None,
+                ..Default::default()
             },
         );
         // Not committed yet: not delivered, not counted.
@@ -1773,6 +1810,7 @@ mod tests {
             traffic: PacketTraffic {
                 bytes: 100,
                 connection: None,
+                ..Default::default()
             },
         };
         // Slot moment is "now", the packet itself was queued 450 ms ago.

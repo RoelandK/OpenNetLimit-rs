@@ -1337,7 +1337,7 @@ mod tests {
         let mut card = PcLimitCard::default();
         assert!(!card.report_reply(Some(r#"{"ok":true}"#)));
         assert!(card.limit.is_off());
-        let limit = WholePcLimit { download_bytes_per_second: 1024, upload_bytes_per_second: 0, include_lan: false };
+        let limit = WholePcLimit { download_bytes_per_second: 1024, upload_bytes_per_second: 0, include_lan: false, follow_line: false };
         assert!(card.report_reply(Some(r#"{"downloadBytesPerSecond":1024,"uploadBytesPerSecond":0,"includeLan":false}"#)));
         assert_eq!(card.limit, limit);
         card.answered(Some(r#"{"error":"nope"}"#), limit);
@@ -1475,7 +1475,7 @@ mod tests {
         row.down_limit_text = "5 Mbps".into();
         row.apply_speed_unit(RateDisplayUnit::BytesPerSecond);
         assert_eq!(row.down_limit_text, "5 Mbps", "typing is not overwritten by a unit change");
-        let limit = WholePcLimit { download_bytes_per_second: 2_500_000, upload_bytes_per_second: 0, include_lan: false };
+        let limit = WholePcLimit { download_bytes_per_second: 2_500_000, upload_bytes_per_second: 0, include_lan: false, follow_line: false };
         assert_eq!(pc_limit_rates_unit(Lang::En, &limit, RateDisplayUnit::BitsPerSecond), "↓ 20.0 Mbps");
     }
 

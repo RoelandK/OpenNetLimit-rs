@@ -391,6 +391,11 @@ fn parse_whole_pc_limit_lenient(value: &Value) -> Result<WholePcLimit, String> {
             .as_bool()
             .ok_or_else(|| "includeLan must be true or false".to_string())?;
     }
+    if let Some(raw) = get_ci(object, "followLine").filter(|v| !v.is_null()) {
+        limit.follow_line = raw
+            .as_bool()
+            .ok_or_else(|| "followLine must be true or false".to_string())?;
+    }
     Ok(limit)
 }
 
@@ -642,13 +647,14 @@ mod tests {
     #[test]
     fn parsed_state_normalizes_and_round_trips() {
         let state = ProfilesState::try_parse_json(
-            r#"{"activeProfile":"gaming","profiles":["Default","Gaming"],"automatic":false,"triggers":{"Gaming":{"programs":["steam.exe"],"networks":["Office"]}},"pcLimits":{"Gaming":{"downloadBytesPerSecond":5000}}}"#,
+            r#"{"activeProfile":"gaming","profiles":["Default","Gaming"],"automatic":false,"triggers":{"Gaming":{"programs":["steam.exe"],"networks":["Office"]}},"pcLimits":{"Gaming":{"downloadBytesPerSecond":5000,"followLine":true}}}"#,
         )
         .unwrap();
         assert_eq!(state.active_profile, "Gaming");
         assert_eq!(state.automatic, Some(false));
         assert_eq!(state.triggers_of("gaming").programs, vec!["steam"]);
         assert_eq!(state.pc_limit_of("Gaming").unwrap().download_bytes_per_second, 5000);
+        assert!(state.pc_limit_of("Gaming").unwrap().follow_line);
         let json = serde_json::to_value(&state).unwrap();
         assert_eq!(json["activeProfile"], "Gaming");
         assert_eq!(json["triggers"]["Gaming"]["programs"][0], "steam");

@@ -3,14 +3,17 @@
 //! The schema, table names, column names and the case-insensitive `APP_NAME` collation match
 //! the original service, so an existing `traffic.db` stays readable by both.
 
-use chrono::{DateTime, Duration, Utc};
-use onl_core::models::{PcLimitSuggestion, TrafficUsageDelta};
+use chrono::{DateTime, Duration, NaiveDateTime, TimeZone, Utc};
+use onl_core::models::{PcLimitSuggestion, TrafficScope, TrafficUsageDelta};
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::cmp::Ordering;
 use std::fmt;
 use std::path::Path;
 
+/// The split of a total into internet and local traffic. All four are None when none of it is
+/// split, because an older version counted it. When some of it is, they cover that part, and the
+/// rest of the total is in none.
 /// One hourly or daily row returned by [`TrafficStatsDb::get_hourly_stats`] and
 /// [`TrafficStatsDb::get_daily_stats`]. JSON names match the C# `TrafficStatEntry`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -20,6 +23,14 @@ pub struct TrafficStatEntry {
     pub period: String,
     pub bytes_received: i64,
     pub bytes_sent: i64,
+    #[serde(default)]
+    pub internet_bytes_received: Option<i64>,
+    #[serde(default)]
+    pub internet_bytes_sent: Option<i64>,
+    #[serde(default)]
+    pub local_bytes_received: Option<i64>,
+    #[serde(default)]
+    pub local_bytes_sent: Option<i64>,
 }
 
 impl Default for TrafficStatEntry {
@@ -29,6 +40,10 @@ impl Default for TrafficStatEntry {
             period: String::new(),
             bytes_received: 0,
             bytes_sent: 0,
+            internet_bytes_received: None,
+            internet_bytes_sent: None,
+            local_bytes_received: None,
+            local_bytes_sent: None,
         }
     }
 }
@@ -40,6 +55,14 @@ pub struct ProcessTotalEntry {
     pub process_name: String,
     pub total_bytes_received: i64,
     pub total_bytes_sent: i64,
+    #[serde(default)]
+    pub internet_bytes_received: Option<i64>,
+    #[serde(default)]
+    pub internet_bytes_sent: Option<i64>,
+    #[serde(default)]
+    pub local_bytes_received: Option<i64>,
+    #[serde(default)]
+    pub local_bytes_sent: Option<i64>,
 }
 
 impl Default for ProcessTotalEntry {
@@ -48,6 +71,10 @@ impl Default for ProcessTotalEntry {
             process_name: String::new(),
             total_bytes_received: 0,
             total_bytes_sent: 0,
+            internet_bytes_received: None,
+            internet_bytes_sent: None,
+            local_bytes_received: None,
+            local_bytes_sent: None,
         }
     }
 }
@@ -84,6 +111,18 @@ impl From<rusqlite::Error> for TrafficStatsError {
 pub type TrafficStatsResult<T> = Result<T, TrafficStatsError>;
 
 type ClockFn = Box<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+
+/// What a period moved, and how much of it was internet and local traffic. SUM leaves out the
+/// rows that aren't split, and is NULL when none of them is.
+const SUM_COLUMNS: &str = "SUM(bytes_received), SUM(bytes_sent), SUM(bytes_received - local_received), SUM(bytes_sent - local_sent), SUM(local_received), SUM(local_sent)";
+
+/// [`SUM_COLUMNS`] for all apps together, where what went through a VPN counts once. The repeated
+/// part counts for the PC in another app's row, a VPN's own, so the total of all apps leaves it out.
+const PC_SUM_COLUMNS: &str = "SUM(bytes_received - repeated_received), SUM(bytes_sent - repeated_sent), SUM(bytes_received - repeated_received - local_received), SUM(bytes_sent - repeated_sent - local_sent), SUM(local_received), SUM(local_sent)";
+
+fn nullable_i64(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<i64>> {
+    row.get(column)
+}
 
 /// Thread-safe handle to `traffic.db`. Equivalent to the C# `TrafficStatsDb` class.
 pub struct TrafficStatsDb {
@@ -142,11 +181,42 @@ impl TrafficStatsDb {
             );
             CREATE INDEX IF NOT EXISTS idx_hourly_hour ON traffic_hourly(hour_utc);
             CREATE INDEX IF NOT EXISTS idx_daily_date ON traffic_daily(date_utc);
+            "#,
+        )?;
+        Self::add_missing_columns(connection)?;
+        connection.execute_batch(
+            r#"
             PRAGMA journal_mode=WAL;
             PRAGMA synchronous=NORMAL;
             PRAGMA busy_timeout=5000;
             "#,
         )
+    }
+
+    /// Adds the split columns to a database from before the split, leaving old rows unsplit:
+    /// `local_received` and `local_sent` are NULL there (neither internet nor local), and the
+    /// repeated columns default to 0. Adding more to an old row keeps its local part NULL, since
+    /// the hour and the day of the update aren't split either.
+    fn add_missing_columns(connection: &Connection) -> rusqlite::Result<()> {
+        let transaction = connection.unchecked_transaction()?;
+        for table in ["traffic_hourly", "traffic_daily"] {
+            for (column, column_type) in [
+                ("local_received", "INTEGER"),
+                ("local_sent", "INTEGER"),
+                ("repeated_received", "INTEGER NOT NULL DEFAULT 0"),
+                ("repeated_sent", "INTEGER NOT NULL DEFAULT 0"),
+            ] {
+                let exists: i64 = transaction.query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name = '{column}')"),
+                    [],
+                    |row| row.get(0),
+                )?;
+                if exists == 0 {
+                    transaction.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {column_type};"))?;
+                }
+            }
+        }
+        transaction.commit()
     }
 
     fn with_connection<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> TrafficStatsResult<T> {
@@ -157,34 +227,55 @@ impl TrafficStatsDb {
         Ok(f(conn)?)
     }
 
+    fn read<T>(&self, closed: T, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> TrafficStatsResult<T> {
+        let guard = self.connection.lock();
+        match guard.as_ref() {
+            Some(conn) => Ok(f(conn)?),
+            None => Ok(closed),
+        }
+    }
+
     /// Records raw byte deltas for the current UTC hour and day. Zero-byte entries are skipped.
     pub fn record_usage(&self, usage: &TrafficUsageDelta) -> TrafficStatsResult<()> {
         let now = (self.clock)();
-        let hour_key = now.format("%Y-%m-%dT%H").to_string();
-        let date_key = now.format("%Y-%m-%d").to_string();
+        // The interval counts in the UTC hour and day it moved in, however late it's written.
+        // A stamp ahead of the service clock (the clock was set back) falls back to now.
+        let at = if usage.timestamp > now { now } else { usage.timestamp };
+        let hour_key = at.format("%Y-%m-%dT%H").to_string();
+        let date_key = at.format("%Y-%m-%d").to_string();
 
         let mut guard = self.connection.lock();
-        let conn = guard
-            .as_mut()
-            .ok_or_else(|| TrafficStatsError::Sqlite(rusqlite::Error::InvalidQuery))?;
+        let Some(conn) = guard.as_mut() else {
+            return Ok(());
+        };
         let transaction = conn.transaction()?;
         {
             let mut hourly = transaction.prepare(
                 r#"
-                INSERT INTO traffic_hourly (process_name, hour_utc, bytes_received, bytes_sent)
-                VALUES (?1, ?2, ?3, ?4)
+                INSERT INTO traffic_hourly (process_name, hour_utc, bytes_received, bytes_sent, local_received, local_sent,
+                    repeated_received, repeated_sent)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                 ON CONFLICT(process_name, hour_utc) DO UPDATE SET
                     bytes_received = bytes_received + excluded.bytes_received,
-                    bytes_sent = bytes_sent + excluded.bytes_sent
+                    bytes_sent = bytes_sent + excluded.bytes_sent,
+                    local_received = local_received + excluded.local_received,
+                    local_sent = local_sent + excluded.local_sent,
+                    repeated_received = repeated_received + excluded.repeated_received,
+                    repeated_sent = repeated_sent + excluded.repeated_sent
                 "#,
             )?;
             let mut daily = transaction.prepare(
                 r#"
-                INSERT INTO traffic_daily (process_name, date_utc, bytes_received, bytes_sent)
-                VALUES (?1, ?2, ?3, ?4)
+                INSERT INTO traffic_daily (process_name, date_utc, bytes_received, bytes_sent, local_received, local_sent,
+                    repeated_received, repeated_sent)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                 ON CONFLICT(process_name, date_utc) DO UPDATE SET
                     bytes_received = bytes_received + excluded.bytes_received,
-                    bytes_sent = bytes_sent + excluded.bytes_sent
+                    bytes_sent = bytes_sent + excluded.bytes_sent,
+                    local_received = local_received + excluded.local_received,
+                    local_sent = local_sent + excluded.local_sent,
+                    repeated_received = repeated_received + excluded.repeated_received,
+                    repeated_sent = repeated_sent + excluded.repeated_sent
                 "#,
             )?;
             if usage.line_download_bytes_per_second > 0
@@ -213,18 +304,46 @@ impl TrafficStatsDb {
                     proc.process_name,
                     hour_key,
                     proc.bytes_received,
-                    proc.bytes_sent
+                    proc.bytes_sent,
+                    proc.local_bytes_received,
+                    proc.local_bytes_sent,
+                    proc.repeated_bytes_received,
+                    proc.repeated_bytes_sent
                 ])?;
                 daily.execute(params![
                     proc.process_name,
                     date_key,
                     proc.bytes_received,
-                    proc.bytes_sent
+                    proc.bytes_sent,
+                    proc.local_bytes_received,
+                    proc.local_bytes_sent,
+                    proc.repeated_bytes_received,
+                    proc.repeated_bytes_sent
                 ])?;
             }
         }
         transaction.commit()?;
         Ok(())
+    }
+
+    fn execute_stat_query(stmt: &mut rusqlite::Statement<'_>, params: impl rusqlite::Params) -> rusqlite::Result<Vec<TrafficStatEntry>> {
+        let rows = stmt.query_map(params, |row| {
+            Ok(TrafficStatEntry {
+                process_name: row.get(0)?,
+                period: row.get(1)?,
+                bytes_received: row.get(2)?,
+                bytes_sent: row.get(3)?,
+                internet_bytes_received: nullable_i64(row, 4)?,
+                internet_bytes_sent: nullable_i64(row, 5)?,
+                local_bytes_received: nullable_i64(row, 6)?,
+                local_bytes_sent: nullable_i64(row, 7)?,
+            })
+        })?;
+        let mut results = Vec::new();
+        for row in rows {
+            results.push(row?);
+        }
+        Ok(results)
     }
 
     /// Hourly rows for one app (case-insensitive, with or without `.exe` handled by callers)
@@ -237,44 +356,33 @@ impl TrafficStatsDb {
         let since = ((self.clock)() - Duration::hours(hours as i64))
             .format("%Y-%m-%dT%H")
             .to_string();
-        self.with_connection(|conn| {
-            let mut results = Vec::new();
+        self.read(Vec::new(), |conn| {
             if let Some(raw_name) = process_name {
                 // Accept names typed with ".exe" (the API and CLI normalize; the table holds bare names).
-                let name = onl_core::normalize_process_name(Some(raw_name)).unwrap_or_else(|| raw_name.to_string());
-                let mut stmt = conn.prepare(
+                let name = onl_core::normalize_process_name(Some(raw_name))
+                    .unwrap_or_else(|| raw_name.to_string());
+                let mut stmt = conn.prepare(&format!(
                     r#"
-                    SELECT MIN(process_name) as process_name, hour_utc,
-                        SUM(bytes_received) as bytes_received,
-                        SUM(bytes_sent) as bytes_sent
+                    SELECT MIN(process_name) as process_name, hour_utc, {SUM_COLUMNS}
                     FROM traffic_hourly
                     WHERE process_name = ?1 COLLATE APP_NAME AND hour_utc >= ?2
                     GROUP BY hour_utc
                     ORDER BY hour_utc
-                    "#,
-                )?;
-                let rows = stmt.query_map(params![name.as_str(), since], map_stat_row)?;
-                for row in rows {
-                    results.push(row?);
-                }
+                    "#
+                ))?;
+                Self::execute_stat_query(&mut stmt, params![name.as_str(), since])
             } else {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare(&format!(
                     r#"
-                    SELECT 'ALL' as process_name, hour_utc,
-                        SUM(bytes_received) as bytes_received,
-                        SUM(bytes_sent) as bytes_sent
+                    SELECT 'ALL' as process_name, hour_utc, {PC_SUM_COLUMNS}
                     FROM traffic_hourly
                     WHERE hour_utc >= ?1
                     GROUP BY hour_utc
                     ORDER BY hour_utc
-                    "#,
-                )?;
-                let rows = stmt.query_map(params![since], map_stat_row)?;
-                for row in rows {
-                    results.push(row?);
-                }
+                    "#
+                ))?;
+                Self::execute_stat_query(&mut stmt, params![since])
             }
-            Ok(results)
         })
     }
 
@@ -287,84 +395,145 @@ impl TrafficStatsDb {
         let since = ((self.clock)() - Duration::days(days as i64))
             .format("%Y-%m-%d")
             .to_string();
-        self.with_connection(|conn| {
-            let mut results = Vec::new();
+        self.read(Vec::new(), |conn| {
             if let Some(raw_name) = process_name {
-                let name = onl_core::normalize_process_name(Some(raw_name)).unwrap_or_else(|| raw_name.to_string());
-                let mut stmt = conn.prepare(
+                let name = onl_core::normalize_process_name(Some(raw_name))
+                    .unwrap_or_else(|| raw_name.to_string());
+                let mut stmt = conn.prepare(&format!(
                     r#"
-                    SELECT MIN(process_name) as process_name, date_utc as period,
-                        SUM(bytes_received) as bytes_received,
-                        SUM(bytes_sent) as bytes_sent
+                    SELECT MIN(process_name) as process_name, date_utc as period, {SUM_COLUMNS}
                     FROM traffic_daily
                     WHERE process_name = ?1 COLLATE APP_NAME AND date_utc >= ?2
                     GROUP BY date_utc
                     ORDER BY date_utc
-                    "#,
-                )?;
-                let rows = stmt.query_map(params![name.as_str(), since], map_stat_row)?;
-                for row in rows {
-                    results.push(row?);
-                }
+                    "#
+                ))?;
+                Self::execute_stat_query(&mut stmt, params![name.as_str(), since])
             } else {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare(&format!(
                     r#"
-                    SELECT 'ALL' as process_name, date_utc as period,
-                        SUM(bytes_received) as bytes_received,
-                        SUM(bytes_sent) as bytes_sent
+                    SELECT 'ALL' as process_name, date_utc as period, {PC_SUM_COLUMNS}
                     FROM traffic_daily
                     WHERE date_utc >= ?1
                     GROUP BY date_utc
                     ORDER BY date_utc
-                    "#,
-                )?;
-                let rows = stmt.query_map(params![since], map_stat_row)?;
-                for row in rows {
-                    results.push(row?);
-                }
+                    "#
+                ))?;
+                Self::execute_stat_query(&mut stmt, params![since])
             }
-            Ok(results)
+        })
+    }
+
+    /// Bytes both ways since `since_utc` for the programs `counts` takes by name, from the start
+    /// of that hour, and only in the hours `counts_hour` takes by their start in UTC when it's
+    /// given. None when the history doesn't go back that far, or when only `scope`'s side of the
+    /// network counts and some of it isn't split.
+    pub fn get_usage_since(
+        &self,
+        since_utc: DateTime<Utc>,
+        counts: impl Fn(&str) -> bool,
+        scope: TrafficScope,
+        counts_hour: Option<&dyn Fn(DateTime<Utc>) -> bool>,
+    ) -> TrafficStatsResult<Option<i64>> {
+        let since = since_utc.format("%Y-%m-%dT%H").to_string();
+        self.read(None, |conn| {
+            let exists: i64 = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM traffic_hourly WHERE hour_utc <= ?1);",
+                params![since],
+                |row| row.get(0),
+            )?;
+            if exists != 1 {
+                return Ok(None);
+            }
+            let bytes = match scope {
+                TrafficScope::Internet => "bytes_received + bytes_sent - local_received - local_sent",
+                TrafficScope::Local => "local_received + local_sent",
+                TrafficScope::All => "bytes_received + bytes_sent",
+            };
+            let mut stmt = conn.prepare(&format!(
+                "SELECT process_name, hour_utc, {bytes} FROM traffic_hourly WHERE hour_utc >= ?1;"
+            ))?;
+            let rows = stmt.query_map(params![since], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            })?;
+            let mut total = 0i64;
+            for row in rows {
+                let (name, hour, value) = row?;
+                if !counts(&name) {
+                    continue;
+                }
+                if let Some(counts_hour) = counts_hour {
+                    let parsed = NaiveDateTime::parse_from_str(&format!("{hour}:00:00"), "%Y-%m-%dT%H:%M:%S")
+                        .ok()
+                        .map(|naive| Utc.from_utc_datetime(&naive));
+                    if parsed.is_some_and(|at| !counts_hour(at)) {
+                        continue;
+                    }
+                }
+                let Some(value) = value else {
+                    return Ok(None);
+                };
+                total += value;
+            }
+            Ok(Some(total))
         })
     }
 
     /// A whole-PC limit from the highest speeds in the history.
     pub fn suggest_pc_limit(&self) -> TrafficStatsResult<PcLimitSuggestion> {
-        self.with_connection(|conn| {
+        self.read(PcLimitSuggestion::default(), |conn| {
             conn.query_row(
                 "SELECT COALESCE(MAX(highest_received), 0), COALESCE(MAX(highest_sent), 0) FROM line_speed_daily",
                 [],
-                |row| {
-                    Ok(PcLimitSuggestion::from_highest(row.get(0)?, row.get(1)?))
-                },
+                |row| Ok(PcLimitSuggestion::from_highest(row.get(0)?, row.get(1)?)),
             )
         })
     }
 
     /// Largest traffic users over the last `days`, ordered by total bytes descending.
     pub fn get_top_processes(&self, days: i32, limit: i32) -> TrafficStatsResult<Vec<ProcessTotalEntry>> {
-        let since = ((self.clock)() - Duration::days(days as i64))
-            .format("%Y-%m-%d")
-            .to_string();
-        self.with_connection(|conn| {
-            let mut stmt = conn.prepare(
+        self.read(Vec::new(), |conn| {
+            let mut stmt;
+            if days == 1 {
+                // Keep 24h top-apps aligned with get_hourly_stats (last 24 UTC hours, not 2 calendar days).
+                let since = ((self.clock)() - Duration::hours(24))
+                    .format("%Y-%m-%dT%H")
+                    .to_string();
+                stmt = conn.prepare(&format!(
+                    r#"
+                    SELECT MIN(process_name) as process_name, {SUM_COLUMNS}
+                    FROM traffic_hourly
+                    WHERE hour_utc >= ?1
+                    GROUP BY process_name COLLATE APP_NAME
+                    ORDER BY SUM(bytes_received) + SUM(bytes_sent) DESC
+                    LIMIT ?2
+                    "#
+                ))?;
+                let rows = stmt.query_map(params![since, limit], map_total_row)?;
+                let mut results = Vec::new();
+                for row in rows {
+                    results.push(row?);
+                }
+                return Ok(results);
+            }
+            let since = ((self.clock)() - Duration::days(days as i64))
+                .format("%Y-%m-%d")
+                .to_string();
+            stmt = conn.prepare(&format!(
                 r#"
-                SELECT MIN(process_name) as process_name,
-                    SUM(bytes_received) as total_received,
-                    SUM(bytes_sent) as total_sent
+                SELECT MIN(process_name) as process_name, {SUM_COLUMNS}
                 FROM traffic_daily
                 WHERE date_utc >= ?1
                 GROUP BY process_name COLLATE APP_NAME
-                ORDER BY (total_received + total_sent) DESC
+                ORDER BY SUM(bytes_received) + SUM(bytes_sent) DESC
                 LIMIT ?2
-                "#,
-            )?;
-            let rows = stmt.query_map(params![since, limit], |row| {
-                Ok(ProcessTotalEntry {
-                    process_name: row.get(0)?,
-                    total_bytes_received: row.get(1)?,
-                    total_bytes_sent: row.get(2)?,
-                })
-            })?;
+                "#
+            ))?;
+            let rows = stmt.query_map(params![since, limit], map_total_row)?;
             let mut results = Vec::new();
             for row in rows {
                 results.push(row?);
@@ -386,9 +555,9 @@ impl TrafficStatsDb {
         }
         let now = (self.clock)();
         let mut guard = self.connection.lock();
-        let conn = guard
-            .as_mut()
-            .ok_or_else(|| TrafficStatsError::Sqlite(rusqlite::Error::InvalidQuery))?;
+        let Some(conn) = guard.as_mut() else {
+            return Ok(());
+        };
         let transaction = conn.transaction()?;
         if hourly_days > 0 {
             let cutoff = now - Duration::days(hourly_days as i64);
@@ -463,11 +632,14 @@ impl Drop for TrafficStatsDb {
     }
 }
 
-fn map_stat_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrafficStatEntry> {
-    Ok(TrafficStatEntry {
+fn map_total_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProcessTotalEntry> {
+    Ok(ProcessTotalEntry {
         process_name: row.get(0)?,
-        period: row.get(1)?,
-        bytes_received: row.get(2)?,
-        bytes_sent: row.get(3)?,
+        total_bytes_received: row.get(1)?,
+        total_bytes_sent: row.get(2)?,
+        internet_bytes_received: nullable_i64(row, 3)?,
+        internet_bytes_sent: nullable_i64(row, 4)?,
+        local_bytes_received: nullable_i64(row, 5)?,
+        local_bytes_sent: nullable_i64(row, 6)?,
     })
 }

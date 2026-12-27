@@ -127,7 +127,8 @@ fn backup_contains_the_setup_and_no_secrets_or_history() {
             download_bytes_per_second: 1000,
             upload_bytes_per_second: 0,
             include_lan: false,
-        });
+                follow_line: false,
+});
     backend.set_ask_status(AskStatus { enabled: true, pending: vec![], ..Default::default() });
     backend.set_history_retention_value(onl_core::models::HistoryRetention {
         hourly_days: 30,
@@ -252,7 +253,8 @@ fn restore_leaves_out_sections_as_they_are() {
             download_bytes_per_second: 777,
             upload_bytes_per_second: 0,
             include_lan: false,
-        });
+                follow_line: false,
+});
     let response = router.handle(req(
         "POST",
         "/api/v1/restore",

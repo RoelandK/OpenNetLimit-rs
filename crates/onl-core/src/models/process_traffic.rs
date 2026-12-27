@@ -30,6 +30,12 @@ pub struct ProcessTrafficInfo {
     /// The process `started_by` names.
     #[serde(skip)]
     pub head: Option<FamilyHead>,
+    /// What it had moved when it began to follow `head`, which that one's data cap leaves out.
+    #[serde(skip)]
+    pub bytes_before_head: i64,
+    /// The part of `bytes_before_head` that was on the local network.
+    #[serde(skip)]
+    pub local_bytes_before_head: i64,
     #[serde(default)]
     pub current_download_bytes_per_second: i64,
     #[serde(default)]
@@ -44,6 +50,17 @@ pub struct ProcessTrafficInfo {
     /// The part of `total_bytes_sent` that went to the local network.
     #[serde(default)]
     pub local_bytes_sent: i64,
+    /// The part of `total_bytes_received` that crossed the network a second time, inside a
+    /// VPN's tunnel or as its encrypted side.
+    #[serde(skip)]
+    pub repeated_bytes_received: i64,
+    /// `repeated_bytes_received` for uploads.
+    #[serde(skip)]
+    pub repeated_bytes_sent: i64,
+    /// The repeated bytes, both ways, whose far end has a local address. Rules take that for
+    /// the local network; none of it is in `local_bytes_received` or `local_bytes_sent`.
+    #[serde(skip)]
+    pub repeated_local_bytes: i64,
     #[serde(default)]
     pub download_limit_bytes_per_second: Option<i64>,
     #[serde(default)]
@@ -95,12 +112,17 @@ impl Default for ProcessTrafficInfo {
             appx_package: None,
             started_by: None,
             head: None,
+            bytes_before_head: 0,
+            local_bytes_before_head: 0,
             current_download_bytes_per_second: 0,
             current_upload_bytes_per_second: 0,
             total_bytes_received: 0,
             total_bytes_sent: 0,
             local_bytes_received: 0,
             local_bytes_sent: 0,
+            repeated_bytes_received: 0,
+            repeated_bytes_sent: 0,
+            repeated_local_bytes: 0,
             download_limit_bytes_per_second: None,
             upload_limit_bytes_per_second: None,
             has_own_limit: false,
@@ -120,23 +142,53 @@ impl Default for ProcessTrafficInfo {
 
 impl ProcessTrafficInfo {
     pub fn add_bytes_received(&mut self, count: i64) {
-        self.total_bytes_received = self.total_bytes_received.saturating_add(count);
+        self.add_bytes_received_with_scope(count, 0, false);
     }
 
     pub fn add_bytes_sent(&mut self, count: i64) {
+        self.add_bytes_sent_with_scope(count, 0, false);
+    }
+
+    /// Counts bytes received, `local` of them from the local network. `repeated` says they
+    /// count for the PC elsewhere (`repeated_bytes_received`).
+    pub fn add_bytes_received_with_scope(&mut self, count: i64, local: i64, repeated: bool) {
+        self.total_bytes_received = self.total_bytes_received.saturating_add(count);
+        if repeated {
+            self.repeated_bytes_received = self.repeated_bytes_received.saturating_add(count);
+        }
+        if local != 0 {
+            if repeated {
+                self.repeated_local_bytes = self.repeated_local_bytes.saturating_add(local);
+            } else {
+                self.local_bytes_received = self.local_bytes_received.saturating_add(local);
+            }
+        }
+    }
+
+    /// Counts bytes sent, `local` of them to the local network. `repeated` says they count for
+    /// the PC elsewhere (`repeated_bytes_sent`).
+    pub fn add_bytes_sent_with_scope(&mut self, count: i64, local: i64, repeated: bool) {
         self.total_bytes_sent = self.total_bytes_sent.saturating_add(count);
+        if repeated {
+            self.repeated_bytes_sent = self.repeated_bytes_sent.saturating_add(count);
+        }
+        if local != 0 {
+            if repeated {
+                self.repeated_local_bytes = self.repeated_local_bytes.saturating_add(local);
+            } else {
+                self.local_bytes_sent = self.local_bytes_sent.saturating_add(local);
+            }
+        }
     }
 
     /// Counts bytes received, `local` of them from the local network.
     pub fn add_bytes_received_with_local(&mut self, count: i64, local: i64) {
-        self.add_bytes_received(count);
-        self.local_bytes_received = self.local_bytes_received.saturating_add(local);
+        self.add_bytes_received_with_scope(count, local, false);
     }
 
     /// Counts bytes sent, `local` of them to the local network.
     pub fn add_bytes_sent_with_local(&mut self, count: i64, local: i64) {
-        self.add_bytes_sent(count);
-        self.local_bytes_sent = self.local_bytes_sent.saturating_add(local);
+        self.add_bytes_sent_with_scope(count, local, false);
     }
 
     /// Notes bytes that came with a name read at `named_at` (and at `named_at_tick_ms` by the

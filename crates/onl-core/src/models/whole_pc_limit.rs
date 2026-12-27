@@ -11,6 +11,11 @@ pub struct WholePcLimit {
     pub download_bytes_per_second: i64,
     pub upload_bytes_per_second: i64,
     pub include_lan: bool,
+    /// Lowers the limit while the line is slower than it, which takes pings to
+    /// [`LineFollowing`]'s server. Written only while it's on, so a version from before it can
+    /// still read a limit without it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow_line: bool,
 }
 
 impl WholePcLimit {
@@ -18,6 +23,7 @@ impl WholePcLimit {
         download_bytes_per_second: 0,
         upload_bytes_per_second: 0,
         include_lan: false,
+        follow_line: false,
     };
 
     pub fn is_off(&self) -> bool {
@@ -58,7 +64,7 @@ impl WholePcLimit {
                 .ok_or_else(|| "invalid JSON: includeLan must be true or false".to_string())?;
         }
         if let Some(value) = seen.get("followLine") {
-            value
+            limit.follow_line = value
                 .as_bool()
                 .ok_or_else(|| "invalid JSON: followLine must be true or false".to_string())?;
         }
@@ -66,6 +72,27 @@ impl WholePcLimit {
             return Err(problem.to_string());
         }
         Ok(limit)
+    }
+}
+
+/// A whole-PC limit that follows the line: the server it pings, and the limit in force now,
+/// which is under the one that was set while the line is slower. 0 in a direction means no limit
+/// that way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LineFollowing {
+    pub ping_server: String,
+    pub download_bytes_per_second: i64,
+    pub upload_bytes_per_second: i64,
+}
+
+impl Default for LineFollowing {
+    fn default() -> Self {
+        Self {
+            ping_server: "1.1.1.1".to_string(),
+            download_bytes_per_second: 0,
+            upload_bytes_per_second: 0,
+        }
     }
 }
 
@@ -80,6 +107,8 @@ pub struct WholePcLimitChange {
     pub upload_bytes_per_second: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub include_lan: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follow_line: Option<bool>,
 }
 
 impl WholePcLimitChange {
@@ -87,6 +116,7 @@ impl WholePcLimitChange {
         self.download_bytes_per_second.is_none()
             && self.upload_bytes_per_second.is_none()
             && self.include_lan.is_none()
+            && self.follow_line.is_none()
     }
 
     /// The limit `current` becomes with this change.
@@ -99,6 +129,7 @@ impl WholePcLimitChange {
                 .upload_bytes_per_second
                 .unwrap_or(current.upload_bytes_per_second),
             include_lan: self.include_lan.unwrap_or(current.include_lan),
+            follow_line: self.follow_line.unwrap_or(current.follow_line),
         }
     }
 
@@ -109,7 +140,7 @@ impl WholePcLimitChange {
         let seen = fields_in(json, "invalid whole-PC limit change")?;
         if seen.is_empty() {
             return Err(
-                "invalid whole-PC limit change: give downloadBytesPerSecond, uploadBytesPerSecond or includeLan"
+                "invalid whole-PC limit change: give downloadBytesPerSecond, uploadBytesPerSecond, includeLan or followLine"
                     .to_string(),
             );
         }
@@ -136,9 +167,11 @@ impl WholePcLimitChange {
             );
         }
         if let Some(value) = seen.get("followLine") {
-            value
-                .as_bool()
-                .ok_or_else(|| "invalid JSON: followLine must be true or false".to_string())?;
+            change.follow_line = Some(
+                value
+                    .as_bool()
+                    .ok_or_else(|| "invalid JSON: followLine must be true or false".to_string())?,
+            );
         }
         if change.download_bytes_per_second.is_some_and(|v| v < 0)
             || change.upload_bytes_per_second.is_some_and(|v| v < 0)
@@ -285,11 +318,40 @@ mod tests {
         let change = WholePcLimitChange::parse(r#"{"uploadBytesPerSecond":500}"#).unwrap();
         assert!(change.download_bytes_per_second.is_none());
         assert_eq!(change.upload_bytes_per_second, Some(500));
-        let base = WholePcLimit { download_bytes_per_second: 100, upload_bytes_per_second: 200, include_lan: false };
-        assert_eq!(change.apply_to(base), WholePcLimit { download_bytes_per_second: 100, upload_bytes_per_second: 500, include_lan: false });
+        let base = WholePcLimit { download_bytes_per_second: 100, upload_bytes_per_second: 200, include_lan: false, follow_line: true };
+        assert_eq!(change.apply_to(base), WholePcLimit { download_bytes_per_second: 100, upload_bytes_per_second: 500, include_lan: false, follow_line: true });
+        let follow = WholePcLimitChange::parse(r#"{"followLine":false}"#).unwrap();
+        assert_eq!(follow.apply_to(base).follow_line, false);
+        assert!(WholePcLimitChange { follow_line: Some(true), ..Default::default() }.apply_to(WholePcLimit::OFF).follow_line);
 
         assert!(WholePcLimitChange::parse("{}").is_err());
         assert!(WholePcLimitChange::parse(r#"{"downloadBytesPerSecond":null}"#).is_err());
         assert!(WholePcLimitChange::parse(r#"{"downloadBytesPerSecond":-5}"#).is_err());
     }
+
+    #[test]
+    fn follow_line_round_trips_and_is_omitted_when_off() {
+        let limit = WholePcLimit::parse(r#"{"downloadBytesPerSecond":1000,"followLine":true}"#).unwrap();
+        assert!(limit.follow_line);
+        let json = serde_json::to_value(limit).unwrap();
+        assert_eq!(json["followLine"], true);
+
+        let off = WholePcLimit { download_bytes_per_second: 1000, ..WholePcLimit::OFF };
+        let json = serde_json::to_value(off).unwrap();
+        assert!(json.get("followLine").is_none());
+        let back: WholePcLimit = serde_json::from_value(json).unwrap();
+        assert!(!back.follow_line);
+        assert!(!WholePcLimit::parse(r#"{"downloadBytesPerSecond":1000,"followLine":"yes"}"#).is_ok());
+
+        let status = LineFollowing {
+            ping_server: "1.1.1.1".into(),
+            download_bytes_per_second: 900,
+            upload_bytes_per_second: 100,
+        };
+        let json = serde_json::to_value(status).unwrap();
+        assert_eq!(json["pingServer"], "1.1.1.1");
+        assert_eq!(json["downloadBytesPerSecond"], 900);
+        assert_eq!(json["uploadBytesPerSecond"], 100);
+    }
+
 }

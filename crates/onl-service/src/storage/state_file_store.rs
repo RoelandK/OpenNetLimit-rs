@@ -1564,7 +1564,7 @@ mod tests_131 {
         );
         state.pc_limits.insert(
             "Gaming".into(),
-            WholePcLimit { download_bytes_per_second: 5000, upload_bytes_per_second: 0, include_lan: false },
+            WholePcLimit { download_bytes_per_second: 5000, upload_bytes_per_second: 0, include_lan: false, follow_line: false },
         );
         let saved = store.save_profiles(state, |_| {});
         assert_eq!(saved.active_profile, "Gaming");

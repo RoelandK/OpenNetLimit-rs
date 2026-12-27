@@ -1140,6 +1140,7 @@ mod tests {
             download_bytes_per_second: 100_000,
             upload_bytes_per_second: 0,
             include_lan: false,
+            follow_line: false,
         }));
         // Capacity of the shared bucket is 100 KB / 20 = 5000.
         let d1 = limiter.try_reserve_with_pc(1, 5_000, false, true, Duration::from_secs(2)).unwrap();
@@ -1161,6 +1162,7 @@ mod tests {
             download_bytes_per_second: 50_000,
             upload_bytes_per_second: 0,
             include_lan: false,
+            follow_line: false,
         })); // pc capacity 3028
         // Two 3000-byte packets fill the PC bucket (capacity 3028) and leave it in debt.
         assert!(limiter.try_reserve_with_pc(1, 3_000, false, true, Duration::from_secs(2)).is_some());
@@ -1185,6 +1187,7 @@ mod tests {
             download_bytes_per_second: 1000,
             upload_bytes_per_second: 0,
             include_lan: false,
+            follow_line: false,
         }));
         limiter.remove_all();
         assert!(!limiter.has_limit(1));
@@ -1201,6 +1204,7 @@ mod tests {
             download_bytes_per_second: 100_000,
             upload_bytes_per_second: 0,
             include_lan: false,
+            follow_line: false,
         })); // capacity 5000
         assert_eq!(
             limiter.try_reserve_whole_pc(0, 5_000, false, Duration::from_secs(2)),
@@ -1224,6 +1228,7 @@ mod tests {
             download_bytes_per_second: 100_000,
             upload_bytes_per_second: 0,
             include_lan: false,
+            follow_line: false,
         })); // pc capacity 5000
         // 1460 payload + 68 bytes headers/frame = 1528 charged to PC, 1460 to app. The shared
         // bucket holds 5000, so three fit and the fourth goes 1112 bytes into debt (11.12 ms).
@@ -1246,6 +1251,7 @@ mod tests {
             download_bytes_per_second: 0,
             upload_bytes_per_second: 10_000,
             include_lan: false,
+            follow_line: false,
         })); // capacity 3028, unheld rate 7500 -> capacity max(7500/20,3028)=3028
         // The unheld bucket starts with 3028 bytes, so ACKs up to that pass.
         limiter.charge_whole_pc(1500, true);
@@ -1321,6 +1327,7 @@ mod tests {
             download_bytes_per_second: 1000,
             upload_bytes_per_second: 0,
             include_lan: false,
+            follow_line: false,
         }));
         assert_eq!(limiter.share_of(1), limiter.share_of(2));
         // Both processes of the app share one FairShare member, so with no other app they get
