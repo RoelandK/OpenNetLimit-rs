@@ -1544,10 +1544,12 @@ mod tests {
     fn due_packets_are_sent_in_one_batch() {
         let scheduler = PacketScheduler::new();
         let (sender, rx) = recording_sender();
-        scheduler.set_sender(sender).unwrap();
+        // Queue all three before the pacer starts so they are all due in its first batch even on
+        // a loaded machine.
         for i in 0..3u8 {
             scheduler.enqueue(1, &[i; 10], &addr(true), Duration::ZERO);
         }
+        scheduler.set_sender(sender).unwrap();
         let sent = wait_for(&rx, Duration::from_secs(2)).expect("batch sent");
         assert_eq!(sent.addrs.len(), 3);
         assert_eq!(sent.data.len(), 30);
@@ -1565,9 +1567,9 @@ mod tests {
     fn earlier_deadline_preempts_longer_scheduled_packet() {
         let scheduler = PacketScheduler::new();
         let (sender, rx) = recording_sender();
-        scheduler.set_sender(sender).unwrap();
         scheduler.enqueue(1, &[0xAA], &addr(true), Duration::from_millis(150));
         scheduler.enqueue(1, &[0xBB], &addr(false), Duration::from_millis(20));
+        scheduler.set_sender(sender).unwrap();
         let first = wait_for(&rx, Duration::from_secs(2)).expect("first");
         assert_eq!(first.data, vec![0xBB]);
         let second = wait_for(&rx, Duration::from_secs(2)).expect("second");
@@ -1641,9 +1643,9 @@ mod tests {
             c.fetch_add(1, Ordering::SeqCst);
             panic!("driver failed");
         });
-        scheduler.set_sender(sender).unwrap();
         scheduler.enqueue(1, &[1], &addr(true), Duration::ZERO);
         scheduler.enqueue(1, &[2], &addr(true), Duration::ZERO);
+        scheduler.set_sender(sender).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         while scheduler.total_sent() + scheduler.total_dropped() < 2 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
@@ -1658,9 +1660,9 @@ mod tests {
     fn a_long_wait_one_way_does_not_hold_up_the_other_direction() {
         let scheduler = PacketScheduler::new();
         let (sender, rx) = recording_sender();
-        scheduler.set_sender(sender).unwrap();
         scheduler.enqueue(1, &[0x01], &addr(true), Duration::from_millis(200));
         scheduler.enqueue(1, &[0x02], &addr(false), Duration::from_millis(10));
+        scheduler.set_sender(sender).unwrap();
         let first = wait_for(&rx, Duration::from_secs(2)).expect("first");
         assert_eq!(first.data, vec![0x02]);
         assert!(!first.addrs[0].outbound());
