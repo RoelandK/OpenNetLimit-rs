@@ -71,7 +71,7 @@
         </div>
         <div class="fact">
           <dt>Tests &amp; languages</dt>
-          <dd>707 automated tests; UI in English, Español and 简体中文</dd>
+          <dd>921 automated tests; UI in English, Español and 简体中文</dd>
         </div>
       </dl>
     </div>
@@ -120,6 +120,14 @@
           <h3>Pinned rows and a pinned overview</h3>
           <p>The pushpin on a row keeps that app at the top of the table. <em>Pin list</em> freezes the order of the whole table so rows stop rearranging as speeds change. Both are remembered per user.</p>
         </article>
+        <article class="feature">
+          <h3>Shared app limits and fair pacing</h3>
+          <p>Processes of one program share its limit, its whole-PC share and any used-up data cap's slowdown; a rule can also include the programs a program starts. Per-process limits stay separate for host programs such as Java, and the packet scheduler paces flows fairly with wire-size whole-PC accounting. Domain rules follow TLS SNI names as well as DNS.</p>
+        </article>
+        <article class="feature">
+          <h3>1.3.1 conveniences</h3>
+          <p>Bytes or bits per second, KB/MB or KiB/MiB data caps, per-app icons and names, undo toasts, text size, a topmost speed window, tray balloons and a single-instance guard. Profiles, an anti-cheat auto-pause watchlist, user-marked metered networks, backup and restore, a whole-PC limit suggestion from history, and a VirusTotal key stored in Windows Credential Manager round out the 1.3.1 backport.</p>
+        </article>
       </div>
     </div>
   </section>
@@ -127,7 +135,7 @@
   <section id="screenshots" class="section alt">
     <div class="wrap">
       <p class="kicker">Screenshots</p>
-      <h2>Rules, schedules, alerts and history</h2>
+      <h2>Rules, schedules, alerts, history and settings</h2>
       <figure class="wide-shot">
         <img src="assets/rules.png" width="1392" height="1063" loading="lazy" alt="OpenNetLimit Rules tab: a table of bandwidth rules per program with limits, schedules and groups, and an Alerts table underneath.">
         <figcaption>Rules tab (sample data): filter box, limits, blocks, schedules, groups, data caps and state per program, with bandwidth alerts underneath.</figcaption>
@@ -135,6 +143,10 @@
       <figure class="wide-shot shot-gap">
         <img src="assets/history.png" width="1392" height="1063" loading="lazy" alt="OpenNetLimit History tab: 24-hour bar chart of received and sent data with round axis labels, range choices and a Top apps table with share bars.">
         <figcaption>History tab (sample data): internet and local totals, 24 hours to 12 months, a bar per hour or day, and the Top apps table for the selected range.</figcaption>
+      </figure>
+      <figure class="wide-shot shot-gap">
+        <img src="assets/settings.png" width="1392" height="1063" loading="lazy" alt="OpenNetLimit Settings tab: section list on the left, Display card with theme, language, speed units and text size, Engine card with Pause for games and Resume, Updates, and History retention.">
+        <figcaption>Settings tab: theme, language, speed units (bytes or bits per second) and text size, next to engine pause/resume, update checks and history retention.</figcaption>
       </figure>
     </div>
   </section>
@@ -164,11 +176,11 @@
           </thead>
           <tbody>
             <tr><td>onl-core</td><td>Models, JSON enums, rule matching, whole-PC limit, IPC command names.</td></tr>
-            <tr><td>onl-engine</td><td>Token buckets, fair share, per-process limiter, rule engine, quotas, alerts, Ask mode, flow tracking, DNS, socket owners, tunnels, WinDivert FFI and packet loop.</td></tr>
-            <tr><td>onl-service</td><td>Service host and console mode, state files, SQLite history, named-pipe server, REST API and API keys, plugins, GeoIP and VirusTotal lookups.</td></tr>
-            <tr><td>onl-cli</td><td><code>onl</code> commands, WinHTTP and pipe transport, diagnostics zip, and the MCP stdio bridge.</td></tr>
+            <tr><td>onl-engine</td><td>Token buckets, fair share, per-process and shared app limiter, packet scheduler, rule engine with profiles and TLS-SNI scopes, quotas with reset days and forecasts, alerts, Ask mode, process families, auto-pause watcher, flow tracking, DNS, socket owners, tunnels, WinDivert FFI and packet loop.</td></tr>
+            <tr><td>onl-service</td><td>Service host and console mode, ACL-locked state files, SQLite history with retention, named-pipe server, Host-checked REST API, API key and VirusTotal key storage, backup/restore, profiles, auto-pause, metered networks, plugins, GeoIP and VirusTotal lookups.</td></tr>
+            <tr><td>onl-cli</td><td><code>onl</code> commands (including profiles, auto-pause, metered, backup/restore, explain, missing, history, update), WinHTTP and pipe transport, diagnostics, and the MCP stdio bridge.</td></tr>
             <tr><td>onl-mcp</td><td>MCP protocol (legacy handshake revisions and 2026-07-28), 26 tools, 5 resources and 4 prompts.</td></tr>
-            <tr><td>onl-ui</td><td>Desktop dashboard, notification-area icon, inline table editing, rules and history tabs, three UI languages.</td></tr>
+            <tr><td>onl-ui</td><td>Desktop dashboard, notification-area icon with balloons, single-instance guard, inline table editing with per-app icons, rules and history tabs, redesigned settings, undo toasts, topmost speed window, three UI languages.</td></tr>
           </tbody>
         </table>
       </div>
@@ -256,10 +268,9 @@ cargo build --release --workspace
       <p class="kicker">Project status</p>
       <h2 id="status-title">What works, and what is still missing</h2>
       <ul class="plain-list">
-        <li>The port is versioned with upstream: this release is 1.3.1. The 1.3.1 backport is in progress — the rule model additions, History and Rules tabs, filled chart, sort memory and update check are in; engine, security, CLI and the remaining UI items follow. Rules, alerts, quotas, the pipe protocol and REST routes follow the original, so existing data files keep working.</li>
-        <li>Automated tests cover rule matching, the limiter and scheduler, state files, SQLite history, the pipe and REST servers, CLI and MCP behaviour, and the UI's view logic. Live WinDivert interception and Service Control Manager installation need an elevated machine and are not part of the automated suite.</li>
-        <li>Known gaps: HTTPS listener prefixes for the REST API, tray balloon notifications, a single-instance guard and an installer executable are not implemented; the PowerShell script installs the service instead.</li>
-        <li>Builds are unsigned.</li>
+        <li>The port is versioned with upstream: this release is 1.3.1. The 1.3.1 backport covers the rule model and its enforcement, shared app limits, packet pacing and wire-size accounting, TLS-SNI domains, service security hardening, CLI parity and most UI additions. Rules, alerts, quotas, profiles, the pipe protocol and REST routes follow the original, so existing data files keep working.</li>
+        <li>Automated tests cover rule matching, the limiter and scheduler, state files, SQLite history, backup/restore, profiles, auto-pause, metered networks, the pipe and REST servers, CLI and MCP behaviour, and the UI's view logic. Live WinDivert interception, data-folder ACL locking and Service Control Manager installation need an elevated machine and are not part of the automated suite.</li>
+        <li>Known gaps: the desktop app has no in-app editors yet for profiles, auto-pause, metered networks or backup/restore, and no connection-log tab; the REST API serves plain HTTP only (HTTPS prefixes are accepted but not served); DNS-over-HTTPS-only names are not seen (TLS-SNI covers encrypted DNS for domain rules); there is no installer executable yet (the PowerShell script installs the service). Builds are unsigned.</li>
       </ul>
       <p class="fineprint">The detailed checklist lives in <a href="https://github.com/RoelandK/OpenNetLimit-rs/blob/master/PORTING.md">PORTING.md</a>.</p>
     </div>

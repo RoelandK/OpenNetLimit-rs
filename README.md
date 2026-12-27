@@ -40,21 +40,37 @@ Install: unpack the zip, run `.\Install-Service.ps1` from an Administrator Power
 
 - **Live per-app traffic**: download and upload rates, totals and open connections per process,
   a 60-second chart and expandable connection rows.
-- **Inline limits and Block**: type a KB/s limit in the row, pick Low / Normal / High priority,
-  or block the app. Rules support wildcard paths, Windows service names (`BITS`, `DoSvc`),
-  schedules and active days, protocol / port / IP / CIDR / domain / country filters,
-  metered-only mode, named networks and groups.
+- **Inline limits and Block**: type a limit in the row (bytes or bits per second), pick
+  Low / Normal / High priority, or block the app. Rules support wildcard paths, Windows service
+  names (`BITS`, `DoSvc`), schedules and active days, protocol / port / IP / CIDR / domain
+  (DNS and TLS SNI) / country filters, notes, metered-only mode, named networks, groups,
+  per-process limits for host programs, skipping the whole-PC limit, and including the programs
+  a program starts.
+- **Shared app limits and fair pacing**: processes of one program share a rate limit and a
+  whole-PC share, packet queues take turns fairly, and the whole-PC limit counts wire size.
 - **Whole-PC limit**: one download and upload cap shared by all apps by priority; LAN traffic
-  excluded unless opted in.
-- **Quotas and alerts**: daily, weekly or monthly data caps with Throttle / Block / Warn only,
-  and speed-threshold alerts with cooldowns.
-- **Ask mode**: unknown programs wait until you allow, allow once, block or limit them.
-- **History**: hourly, daily and monthly totals in local SQLite; 24-hour, 7-day, 30-day, 90-day
-  and 12-month ranges with a bar chart, internet/local split, Top apps table and CSV export.
-- **Pause for games**: unloads WinDivert; `--stay-paused` keeps it paused across restarts.
+  excluded unless opted in; suggested values from the highest line speed in history.
+- **Quotas and alerts**: daily, weekly or monthly data caps with a reset day, Throttle / Block /
+  Warn only, active-hours counting and a forecast of whether the cap will last; speed-threshold
+  alerts with cooldowns.
+- **Ask mode**: unknown programs wait until you allow, allow once, block or limit them; prompts
+  can cover other waiting programs; optional prompting on metered connections.
+- **History**: hourly, daily and monthly totals in local SQLite with configurable retention;
+  24-hour, 7-day, 30-day, 90-day and 12-month ranges with a bar chart, internet/local split,
+  Top apps table and CSV export.
+- **Pause for games and auto-pause**: unload WinDivert with `--stay-paused` support, or keep an
+  anti-cheat watchlist that pauses while a listed process runs and resumes after.
+- **Profiles, metered networks, backup/restore**: rule profiles with program/network triggers and
+  their own whole-PC limit, user-marked metered connections, JSON backup and validated restore.
 - **Pinned rows**: pin an app to the top of the table, or use *Pin list* to freeze the whole
   table's order so rows stop moving as speeds change. Saved per user in
   `%LOCALAPPDATA%\OpenNetLimit\process-pins.txt` and `process-list-pin.txt`.
+- **Desktop polish**: per-app icons and Windows file descriptions, undo toasts, text size,
+  topmost speeds window, tray balloons, single-instance guard and a redesigned settings tab with
+  units (bytes or bits per second) in English, Spanish and Simplified Chinese.
+- **Security**: ACL-locked `%ProgramData%\OpenNetLimit`, untrusted state files set aside,
+  Host/Origin checks on the REST listener, HTTPS-only webhooks, the service installed under
+  Program Files, API keys protected with DPAPI and the VirusTotal key in Credential Manager.
 - **Local automation**: loopback REST API on `127.0.0.1:47719` (keyed mutations, remote access
   opt-in) and an MCP server for AI agents.
 
@@ -91,7 +107,7 @@ Requirements: Windows 10/11 x64, stable Rust and a C compiler for the bundled SQ
 MinGW-w64 gcc; the original port was developed with `x86_64-pc-windows-gnu` and MinGW in `PATH`).
 
 ```powershell
-cargo test --workspace          # 707 tests
+cargo test --workspace          # 921 tests
 cargo build --release --workspace
 ./scripts/build-release.ps1     # assembles .\dist and downloads WinDivert 2.2.2 x64
 ```
@@ -113,37 +129,43 @@ It walks the tabs, saves `realtime.png`, `rules.png`, `history.png` and `setting
 | `crates/onl-core` | lib `onl_core` | Models, JSON enums, rule matching, whole-PC limit, helpers, IPC command names (no unsafe code) |
 | `crates/onl-engine` | lib `onl_engine` | Token buckets, fair share, per-process limiter, rule engine, quotas, alerts, Ask mode, flow tracking, DNS, socket owners, tunnels, WinDivert FFI and packet loop, driver lifecycle |
 | `crates/onl-service` | lib + `onl-service.exe` | Windows service host and console mode, state files, SQLite history, named-pipe server, REST API and API keys, plugins, GeoIP, VirusTotal |
-| `crates/onl-cli` | `onl.exe` | Full CLI (`status`, `snapshot`, `rules`, `stats`, `pc-limit`, `connections`, `ask`, `alerts`, `groups`, `quotas`, `plugins`, `pause`/`resume`, `selftest`, `diagnose`, `api-key`) and the MCP stdio bridge |
+| `crates/onl-cli` | `onl.exe` | Full CLI (`status`, `snapshot`, `rules` (incl. `explain`, `missing`), `stats`, `pc-limit` (incl. `suggest`), `connections` (incl. `close`), `ask` (incl. `metered`), `alerts`, `groups`, `quotas`, `history`, `profile`, `auto-pause`, `metered`, `backup`/`restore`, `data`, `update`, `plugins`, `pause`/`resume`, `selftest`, `diagnose`, `api-key`, `virustotal-key`) and the MCP stdio bridge |
 | `crates/onl-mcp` | lib `onl_mcp` | MCP server: 26 tools, 5 resources, 4 prompts, legacy and 2026-07-28 protocol revisions, shared by `onl mcp` and `POST /mcp` |
 | `crates/onl-ui` | `onl-ui.exe` | eframe/egui desktop dashboard in English, Spanish and Simplified Chinese: real-time table, rules and alerts, history charts, settings, first-run wizard, demo mode, notification-area icon |
 
 ## Tests
 
-707 tests pass with `cargo test --workspace`: rule matching and validation, token buckets / fair
-share / whole-PC limits, quota periods and persistence, Ask mode, flow tracking with
+921 tests pass with `cargo test --workspace`: rule matching and validation, token buckets / fair
+share / shared app limits / whole-PC limits, quota periods, reset days, forecasts and
+persistence, Ask mode, process families, TLS ClientHello parsing, flow tracking with
 clock-rollback-safe forget cutoffs, packet parsing and classification, the interceptor's pure
 logic, DNS parsing and caching, tunnel helpers, driver preflight and unloader logic, traffic
-monitor, socket owners, SCM service enumeration, Network List Manager reading, packet scheduler
-pacing, state files, SQLite history, REST and MCP routers/servers, named-pipe server, plugins,
-API-key protection, CLI parsing/formatting/transport, the MCP stdio bridge, and the UI's
-view-model, sorting and pin logic.
+monitor and limit overruns, auto-pause watch, socket owners, SCM service enumeration, Network
+List Manager reading, packet scheduler pacing, state files and data-folder ACL helpers,
+SQLite history and retention, backup/restore, profiles, metered networks, REST and MCP
+routers/servers, named-pipe server, plugins, API-key and VirusTotal key handling, CLI
+parsing/formatting/transport, the MCP stdio bridge, and the UI's view-model, sorting, units and
+pin logic.
 
-Not covered by automated tests: live WinDivert interception and driver unload (needs an elevated
-service install), Service Control Manager control of the installed service, and interactive UI
-inspection. The Rust CLI was also verified by hand against the original installed service's pipe.
+Not covered by automated tests: live WinDivert interception and driver unload, data-folder ACL
+locking, Service Control Manager control of the installed service (needs an elevated service
+install), and interactive UI inspection. The Rust CLI was also verified by hand against the
+original installed service's pipe.
 
 ## Project status and known gaps
 
-The port is versioned with upstream and this release is **1.3.1**. The 1.3.1 backport is in
-progress: the rule model (port lists, traffic scope, notes, multi-stretch schedules,
-`limitEachProcess`, `includeChildren`, `skipPcLimit`), filled live chart, persisted sort column,
-`onl help` exit code, History and Rules tabs and the update check already follow 1.3.1; engine
-enforcement, security/service hardening, CLI parity and the remaining UI items are still being
-ported (the checklist is in [`PORTING.md`](PORTING.md)). Rules, alerts, quotas, the pipe protocol
-and REST routes follow the original so existing data files keep working. Other known gaps:
-HTTPS listener prefixes for the REST API, tray balloon notifications, a single-instance guard,
-the driver signature-expiry check and an installer executable (the PowerShell script installs
-the service instead).
+The port is versioned with upstream and this release is **1.3.1**. The 1.3.1 backport covers the
+rule model and its enforcement, shared app limits, packet pacing and wire-size whole-PC
+accounting, TLS-SNI domain matching, service security hardening (data-folder ACLs, Program Files
+install, Host checks, pipe hardening, HTTPS-only webhooks, backup/restore), CLI parity and most
+UI additions (speed units, settings redesign, rule form sections, per-app icons, undo toasts,
+tray balloons, single-instance guard, topmost speeds window). Rules, alerts, quotas, profiles,
+the pipe protocol and REST routes follow the original so existing data files keep working. Known
+gaps: the desktop app has no in-app editors yet for profiles, auto-pause, metered networks or
+backup/restore and no connection-log tab; HTTPS listener prefixes are accepted but not served;
+there is still no ETW DNS fallback, signed-publisher verification, ARM64 build, driver
+signature-expiry check or installer executable (the PowerShell script installs the service
+instead). The full checklist is in [`PORTING.md`](PORTING.md).
 
 ## Credits and license
 

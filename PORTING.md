@@ -22,14 +22,14 @@ cargo build --release --workspace
 
 | Crate | Original project | Status |
 |---|---|---|
-| `crates/onl-core` | `OpenNetLimit.Core` | Complete: models, JSON wire enums, rule matching, `WholePcLimit` strict parser, helpers, IPC command sets, update version logic |
-| `crates/onl-engine` | `OpenNetLimit.Engine` | Complete: `TokenBucket`, `FairShare`, `PcLimitScope`, `ProcessRateLimiter`, `RuleEngine`, `QuotaTracker`, `RuleReconciler`, `AskGate`, `AskRules`, `BandwidthAlertTracker`, `FlowTracker`, `TrafficMonitor` (+ held-process PID-reuse protection), `HeldProcess`, `ProcessToken`, `ProcessImage`, `ServiceHosts` (SCM), `NetworkWatcher`/`NlmNetworks` (COM), DNS resolver/cache/parser, `ConnectionLogger`, `PacketScheduler`, `SocketOwners`, `OsSocketTable`, WinDivert FFI + `WinDivertInterceptor`, `DriverPreflight`, `DriverUnloader`, `WindowsDriverService`, `TunnelAdapters`, `RouteHops`, `LookupPortTunnels`, `TransitionServers`, `WindowsVpnServers` |
-| `crates/onl-service` | `OpenNetLimit.Service` | Complete: `EngineHost` (`ServiceBackend`), Windows service host + console mode (`onl-service.exe`), state files (`rules.json`, `rules.removed.json`, `alerts.json`, `quotas.json`, `pc-limit.json`, `ask-mode.json`, `last-error.txt`, stay-paused marker), SQLite `traffic.db`, named-pipe server with admin checks, REST API router/server + API-key protection (DPAPI), plugins/webhooks, GeoIP (FreeIPAPI), VirusTotal, control-plane/lifecycle/pause-resume logic |
-| `crates/onl-cli` | `OpenNetLimit.CLI` (`onl.exe`) | Complete: full command set, Win32 named-pipe transport, API-key commands, `selftest`, `diagnose` (redacted zip), exit codes |
-| `crates/onl-ui` | `OpenNetLimit.UI` | Complete desktop app on eframe/egui 0.38 + egui_plot + rfd: real-time table with inline limits/Block/priority, connections, Ask mode, whole-PC limit card, rules editor + alerts, history charts + CSV export, settings (pause for games, diagnose, update toggle, language, theme), first-run wizard, demo fallback, pinned ("sticky") processes that stay at the top in pin order plus a whole-overview "Pin list" freeze (saved in `process-pins.txt` / `process-list-pin.txt`; explicit column sorts still apply and keep pinned apps on top), notification-area icon (the original OpenNetLimit.ico, also set as the window/taskbar icon) with minimize-to-tray, Show / Pause / Resume / Stay paused / Exit menu and live tooltips; tests cover the pure view-model logic |
+| `crates/onl-core` | `OpenNetLimit.Core` | Complete: models, JSON wire enums, rule matching (ports, scopes, schedules, port ranges/lists, domain aliases), `WholePcLimit` strict parser, profiles/profiles triggers, auto-pause, metered networks, PC-limit suggestion, history retention, backup/restore models, helpers, IPC command sets, update version logic |
+| `crates/onl-engine` | `OpenNetLimit.Engine` | Complete 1.3.1 engine: `TokenBucket`, `FairShare`, `PcLimitScope`, `ProcessRateLimiter` (shared per-app limits, per-process exceptions, quota slowdown budgets, whole-PC wire-size accounting with ACKs), `PacketScheduler` (per-flow FIFO, round-robin, CoDel drop, max wait), `UdpFragments`, `RuleEngine` (scope/family/profile matching, connection and unnamed counters), `QuotaTracker` (reset days, active hours, forecasts, history-based baselines), `RuleReconciler` (shared budgets, `skipPcLimit`, quota throttles, families), `AskGate`/`AskRules` (metered, covered prompts, wildcard/publisher answers), `BandwidthAlertTracker`, `FlowTracker` (TLS ClientHello names, name retention, name-unchecked tracking), `TrafficMonitor` (+ limit overruns, held-process PID-reuse protection), `ProcessFamilies`, `AutoPauseWatcher`, `HeldProcess`, `ProcessToken`, `ProcessImage`, `ServiceHosts` (SCM), `NetworkWatcher`/`NlmNetworks` (COM, user-metered networks), DNS resolver/cache/parser, `TlsHello`, `ConnectionLogger`, `SocketOwners`, `OsSocketTable`, WinDivert FFI + `WinDivertInterceptor` (TLS-SNI names, scope flags, families, rule counters, TCP close on block/close request), `DriverPreflight`, `DriverUnloader`, `WindowsDriverService`, `TunnelAdapters`, `RouteHops`, `LookupPortTunnels`, `TransitionServers`, `WindowsVpnServers` |
+| `crates/onl-service` | `OpenNetLimit.Service` | Complete 1.3.1 service: `EngineHost` (`ServiceBackend`), Windows service host + console mode (`onl-service.exe`), ACL-protected data folder with untrusted-file handling, state files (`rules.json`, `rules.removed.json`, `alerts.json`, `quotas.json`, `pc-limit.json`, `ask-mode.json`, `profiles.json`, `auto-pause.json`, `metered-networks.json`, `history.json`, `last-error.txt`, stay-paused marker), SQLite `traffic.db` with retention and daily line-speed maxima, named-pipe server with admin checks and 1 MB elevated lines, REST API router/server with Host/Origin validation and API-key protection (DPAPI), backup/restore with validation/preview, rule explain, connection close, profiles, auto-pause, metered networks, PC-limit suggestion, VirusTotal key (Credential Manager), plugins/webhooks (https-only, redacted URLs), GeoIP (FreeIPAPI), VirusTotal, control-plane/lifecycle/pause-resume logic, `notSaved` reporting |
+| `crates/onl-cli` | `OpenNetLimit.CLI` (`onl.exe`) | Complete 1.3.1 CLI: full command set with strict option parsing, speed units, new subcommands (`rules explain/missing`, `profile`, `backup`/`restore`, `data remove`, `update [install]`, `pc-limit suggest/check`, `metered`, `auto-pause`, `virustotal-key`, `connections close`, `ask metered`, `pause --for`, `history set/show`), Win32 named-pipe transport, API-key commands, `selftest`, `diagnose` (1.3.1 checks, redacted bundle), exit codes |
+| `crates/onl-ui` | `OpenNetLimit.UI` | Desktop app on eframe/egui 0.38 + egui_plot + rfd: speed units (bytes or bits per second, KB/MB or KiB/MiB caps), redesigned Settings with section list and Display card (theme, language, units, text size, on-top speeds), real-time table with inline limits/Block/priority, per-app icons and Windows file descriptions, one row per app with expandable processes, pinned rows + "Pin list" freeze (`process-pins.txt` / `process-list-pin.txt`), persisted sort column, rule form sections with the 1.3.1 fields, Rules tab layout with filter and More menu, alerts, History tab (ranges, internet/local split, Top apps, CSV hourly/daily/monthly), Ask mode, whole-PC limit card, undo toasts, notification-area icon with live tooltips and balloons, single-instance guard, topmost speeds window, first-run wizard, demo fallback, crash log; all strings in EN/ES/ZH. Not yet in the UI: connection-log tab, overrun notices, in-app editors for profiles/auto-pause/metered/backup/restore |
 | `crates/onl-mcp` | (new) | MCP server for AI agents: 26 tools, 5 resources, 4 prompts; legacy handshake revisions `2024-11-05`..`2025-11-25` and stateless `2026-07-28` (`server/discover`, per-request `_meta`, `resultType`, HTTP header validation `-32020`/`-32022`). Served over stdio by `onl mcp` (proxies to the service's `/mcp`, falling back to the CLI's REST/pipe transport for services without `/mcp`) and over Streamable HTTP by the service's `POST /mcp`. Security: loopback (`127.0.0.1`/`::1`) requests need no token; all other clients must send the API key token (Bearer or `X-OpenNetLimit-Key`) on every call; 401 carries `WWW-Authenticate: Bearer`, 403 when no key is configured. See `docs/mcp.md` |
 
-Tests: **707 passing** (`cargo test --workspace`).
+Tests: **921 passing** (`cargo test --workspace`).
 
 ## Compatibility notes
 
@@ -43,41 +43,63 @@ Tests: **707 passing** (`cargo test --workspace`).
   `rules.removed.json`. `quotas.json` keeps the C# shape and string enum names.
 - Timestamps use chrono `DateTime<Utc>` (RFC 3339), dates `NaiveDate`, times `TimeOfDay`
   (`HH:mm:ss`).
+- 1.3.1 data: `profiles.json`, `auto-pause.json`, `metered-networks.json` and `history.json`
+  follow the upstream shapes; old `quotas.json` entries without `resetDay`/`countingSince` load
+  as day 1 / now. State files not written by the service account are set aside as
+  `*.untrusted` rather than loaded.
+
+## OpenNetLimit 1.3.1 backport
+
+Landed in full:
+
+- Rule model and enforcement: `PortFilter` lists and ranges, `TrafficScope`, notes,
+  multi-stretch schedules, `limitEachProcess`, `includeChildren`, `skipPcLimit`, `resetDay`,
+  TLS-SNI domain names, match counters, over-limit tracking, alert validation.
+- Data plane: shared per-app limits across processes, fair packet scheduling (per-flow FIFO
+  lines, round-robin turns, CoDel head drop, max wait), wire-size whole-PC accounting with ACKs,
+  UDP fragment handling, DHCP-only bypass, fatal-error pass-through, TCP close on block and
+  connection-close requests.
+- Service: ProgramData ACL locking and untrusted state files, Program Files install/uninstall
+  scripts, REST Host/Origin 421 validation, pipe hardening and held-pipe retry, HTTPS-only
+  webhooks with redacted URLs, backup/restore with preview, history retention, `notSaved`
+  reporting, rule explain, connection close, profiles with triggers, anti-cheat auto-pause
+  watchlist, user-marked metered networks, PC-limit suggestion from daily line-speed maxima,
+  VirusTotal key in Credential Manager, `askWhenMetered`, quota reset days/forecasts.
+- CLI: strict options, speed units, all new subcommands and flags, 1.3.1 diagnose checks.
+- UI: speed units and bits/s, Settings redesign, rule form sections and new fields, per-app
+  icons and names, grouped app rows, undo toasts, tray tooltips/balloons, single-instance guard,
+  topmost speeds window, crash log, EN/ES/ZH strings, updated demo screenshots.
 
 ## Remaining gaps / TODOs
 
-- **1.3.1 backport in progress:** landed so far are the rule model additions (`PortFilter`
-  ranges and lists, `TrafficScope`, `note`, multi-stretch schedules, the `limitEachProcess`,
-  `includeChildren` and `skipPcLimit` flags, and their validation), the filled full-minute live
-  chart, remembered sort column, `onl help` exit code, the History tab (ranges, internet/local
-  totals, Top apps) and Rules tab layout, and the update check pointed at this repository.
-  Still to port: shared per-app limits across processes and packet pacing/fairness, wire-size
-  whole-PC accounting with ACKs, TLS-SNI domain matching, enforcement of the new rule fields,
-  security/service hardening (ProgramData ACLs, installing into Program Files, API host and pipe
-  checks, backup/restore), CLI parity (speed parsing, strict arguments, new subcommands), UI
-  polish (toasts with Undo, rule form sections, per-app icons, text size, connection log,
-  profiles and auto-pause) and the in-app updater.
 - **Not exercised live here (needs elevation + service install):** real WinDivert handle
-  open/packet loop, driver unload/reload, SCM control of the installed Rust service, default
-  `\\.\pipe\OpenNetLimit` from the Rust service, and UI interaction against a live engine. All
-  pure logic is unit-tested and the binaries build and start.
-- **REST HTTPS listener prefixes** are accepted by options but not served (needs HTTP.sys /
-  `netsh http add sslcert` TLS termination); plain HTTP loopback and remote HTTP work.
-- **UI:** tray balloon notifications and single-instance guard are not implemented (the tray
-  icon itself, minimize-to-tray, tooltips and the Show/Pause/Resume/Stay paused/Exit menu are);
-  diagnostics bundle is a JSON file rather than a zip; the update check asks this repository's
-  GitHub releases (`RoelandK/OpenNetLimit-rs`, not the original project's) through PowerShell
-  once a day and only offers a newer tag (cached answers from the original repository are
-  ignored); the tray icon uses the generic Windows application icon.
-- **Service:** the C# `RunPipeServer` crash-restart backoff and the driver signature-expiry
-  check are not ported (WinDivert preflight covers driver/signing failures); maintenance runs
-  even if the interceptor fails to start (keeps stats/quotas/alerts alive); logging uses
-  `eprintln!` (no Windows Event Log source).
-- **Monitoring:** `ServiceHosts` refreshes on its timer and on fast-refresh rather than watching
+  open/packet loop, driver unload/reload, data-folder ACL locking, SCM control of the installed
+  Rust service, default `\\.\pipe\OpenNetLimit` from the Rust service, `Install-Service.ps1` /
+  `Uninstall-Service.ps1` execution, and UI interaction against a live engine. All pure logic is
+  unit-tested and the binaries build and start.
+- **UI:** no connection-log tab, limit-overrun notices, or in-app editors yet for profiles,
+  auto-pause, metered networks, backup/restore, power watch and the in-app updater; History
+  retention is shown as chosen by the service rather than with its current values; the update
+  check asks this repository's GitHub releases (`RoelandK/OpenNetLimit-rs`, not the original
+  project's) through PowerShell once a day and only offers a newer tag (cached answers from the
+  original repository are ignored); diagnostics bundle is a JSON file rather than a zip; the
+  tray icon uses the generic Windows application icon.
+- **Engine/monitoring:** DNS-over-HTTPS-only names rely on TLS SNI rather than ETW DNS events;
+  signed-publisher verification in Ask mode and `wholePcLimit.followLine` are accepted in the
+  model but not enforced; line-speed totals aggregate all recorded bytes (the monitor has no
+  per-scope byte split); the driver signature-expiry check is not ported (WinDivert preflight
+  covers driver/signing failures); `ServiceHosts` refreshes on its timer rather than watching
   each svchost's exit handle; `NlmNetworks` polls every 4 seconds instead of subscribing to COM
   connection-point events.
+- **Service:** the C# `RunPipeServer` crash-restart backoff is not ported; maintenance runs even
+  if the interceptor fails to start (keeps stats/quotas/alerts alive); logging uses `eprintln!`
+  (the installer registers an event-log source, but nothing writes to it); `followLine` PC
+  limits are stored without enforcement.
+- **REST HTTPS listener prefixes** are accepted by options but not served (needs HTTP.sys /
+  `netsh http add sslcert` TLS termination); plain HTTP loopback and remote HTTP work.
 - **Packaging:** `scripts/build-release.ps1` assembles `dist/` with WinDivert 2.2.2 x64 files,
-  `mcp.md` and PowerShell install/uninstall scripts; there is no Inno Setup `.iss` installer yet.
+  `mcp.md` and the PowerShell install/uninstall scripts; there is no Inno Setup `.iss` installer
+  and no ARM64 build yet.
 - **MCP (new feature, not in the C# original):** `POST /mcp` answers `application/json` only
   (no SSE response stream; `GET`/`DELETE /mcp` return `405`, no sessions, no pagination, no
   list-changed notifications or `subscriptions/listen`). Auth uses the existing REST API key as

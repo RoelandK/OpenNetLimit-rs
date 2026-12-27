@@ -24,8 +24,17 @@ foreach ($name in 'onl-service.exe', 'onl.exe', 'onl-ui.exe') {
     }
 }
 
-if (Test-Path -LiteralPath $dist) { Remove-Item -LiteralPath $dist -Recurse -Force }
+if (Test-Path -LiteralPath $dist) {
+    try {
+        Remove-Item -LiteralPath $dist -Recurse -Force -ErrorAction Stop
+    }
+    catch {
+        # A shell or Explorer may hold the folder itself open: clear what is inside instead.
+        Get-ChildItem -LiteralPath $dist -Force | Remove-Item -Recurse -Force
+    }
+}
 $serviceDir = Join-Path $dist 'service'
+if (Test-Path -LiteralPath $serviceDir) { Remove-Item -LiteralPath $serviceDir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $serviceDir | Out-Null
 
 Copy-Item (Join-Path $release 'onl-service.exe') (Join-Path $serviceDir 'OpenNetLimit.Service.exe')
