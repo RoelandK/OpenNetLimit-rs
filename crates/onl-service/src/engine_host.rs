@@ -31,8 +31,8 @@ use onl_engine::interception::cancel_token::CancelToken;
 use onl_engine::interception::windivert_interceptor::{StartError, WinDivertInterceptor};
 use onl_engine::interception::FlowTracker;
 use onl_engine::monitoring::{
-    process_token, AutoPauseDecision, AutoPauseWatcher, ConnectionLogEntry, NetworkWatcher,
-    ServiceHosts, ServiceHostsSource, TrafficMonitor, TrafficUsageSource,
+    process_token, AuthenticodeSignerCache, AutoPauseDecision, AutoPauseWatcher, ConnectionLogEntry,
+    NetworkWatcher, ServiceHosts, ServiceHostsSource, TrafficMonitor, TrafficUsageSource,
 };
 use onl_engine::rate_limiting::ProcessRateLimiter;
 use onl_engine::rules::{
@@ -142,7 +142,13 @@ impl EngineHost {
         is_admin: bool,
         rest_options: RestApiOptions,
     ) -> Arc<Self> {
+        let signer_cache = AuthenticodeSignerCache::new();
+        let publisher_resolver = signer_cache.cached_resolver();
+        let publisher_unchecked = signer_cache.unchecked_checker();
+        BandwidthRule::set_default_publisher_resolver(Some(publisher_resolver.clone()));
         let rule_engine = Arc::new(RuleEngine::new());
+        rule_engine.set_publisher_resolver(Some(publisher_resolver.clone()));
+        rule_engine.set_publisher_unchecked(Some(publisher_unchecked));
         let rate_limiter = ProcessRateLimiter::new();
         let flows = Arc::new(FlowTracker::new());
         let service_hosts = Arc::new(ServiceHosts::new());
@@ -158,7 +164,7 @@ impl EngineHost {
             .and_then(|p| p.parent().map(|p| p.to_path_buf()))
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(|| PathBuf::from("."));
-        let ask_gate = AskGate::for_service(&flows, &exe_folder);
+        let ask_gate = AskGate::for_service_with_publisher(&flows, &exe_folder, publisher_resolver);
         let quota_tracker = Arc::new(QuotaTracker::new(
             rule_engine.clone(),
             traffic_monitor.clone() as Arc<dyn TrafficUsageSource>,
@@ -177,6 +183,29 @@ impl EngineHost {
         // Rules that include the programs a program starts cover the family's processes too.
         if let Some(families) = traffic_monitor.families() {
             reconciler.set_families(families);
+        }
+        // A background signature check can discover a publisher rule now matches; re-reconcile.
+        {
+            let rule_engine_for_callback = Arc::downgrade(&rule_engine);
+            let reconciler_for_callback = Arc::downgrade(&reconciler);
+            signer_cache.subscribe_publisher_verified(Arc::new(move |_path, _publisher| {
+                let (Some(rule_engine), Some(reconciler)) = (
+                    rule_engine_for_callback.upgrade(),
+                    reconciler_for_callback.upgrade(),
+                ) else {
+                    return;
+                };
+                if !rule_engine
+                    .get_all_rules()
+                    .iter()
+                    .any(|rule| rule.enabled && rule.publisher_filter.as_deref().is_some_and(|p| !p.trim().is_empty()))
+                {
+                    return;
+                }
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reconciler.reconcile())).is_err() {
+                    eprintln!("Rule reconciliation after Authenticode verification failed");
+                }
+            }));
         }
         let geoip = Arc::new(FreeIpApiGeoIpResolver::new(GeoIpOptions::from_env()));
         let geoip_for_lookup = geoip.clone();
