@@ -22,9 +22,11 @@ pub mod util;
 pub mod windows_service;
 
 pub use api::{
-    ApiKeyError, ApiKeySettings, ApiKeyStore, BodyReadError, MemoryKeyStore, ProtectedKeyStore,
-    RestApiOptions, RestApiRequest, RestApiResponse, RestApiRouter, RestApiServer,
-    RestApiServerHandle, RestClientLimits, ServerStartError, DEFAULT_API_URL,
+    tls_config_from_env, tls_config_from_values, ApiKeyError, ApiKeySettings, ApiKeyStore,
+    BodyReadError, MemoryKeyStore, ProtectedKeyStore, RestApiOptions, RestApiRequest,
+    RestApiResponse, RestApiRouter, RestApiServer, RestApiServerHandle, RestClientLimits,
+    ServerStartError, TlsCertificateConfig, TlsConfigError, DEFAULT_API_URL, TLS_CERT_PEM_ENV,
+    TLS_KEY_PEM_ENV, TLS_THUMBPRINT_ENV,
 };
 pub use backend::{
     BackendError, BackendErrorKind, InMemoryBackend, ServiceBackend,
