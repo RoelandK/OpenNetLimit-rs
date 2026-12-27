@@ -19,7 +19,13 @@ const DRIVER_NAME: &str = "WinDivert";
 const UNREADABLE: &str = "(couldn't read, see the warnings)";
 const MAX_EVENTS_TEXT: usize = 256 * 1024;
 const MAX_SELF_TEST_TEXT: usize = 64 * 1024;
-const DATA_FILES: [&str; 4] = ["alerts.json", "quotas.json", "pc-limit.json", "ask-mode.json"];
+const DATA_FILES: [&str; 5] = [
+    "alerts.json",
+    "quotas.json",
+    "pc-limit.json",
+    "ask-mode.json",
+    "history.json",
+];
 
 const SECRET_KEY_MARKERS: [&str; 16] = [
     "apikey",
@@ -69,6 +75,195 @@ pub struct DiagnoseResult {
     pub output_path: String,
     pub entries: Vec<String>,
     pub warnings: Vec<String>,
+    /// Things to check or fix on this PC, printed as warnings by `onl diagnose`.
+    pub cautions: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Local accounts, traffic shapers and driver block events (OpenNetLimit 1.3.1)
+// ---------------------------------------------------------------------------------------------
+
+/// Someone's account on this PC: its `DOMAIN\name`, and/or the name of its profile folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalAccount {
+    pub name: Option<String>,
+    pub profile_folder: Option<String>,
+}
+
+/// Other makers' network tools that slow some apps down so another one goes faster.
+struct Shaper {
+    name: &'static str,
+    turn_off: &'static str,
+    services: &'static [&'static str],
+}
+
+const TRAFFIC_SHAPERS: &[Shaper] = &[
+    Shaper {
+        name: "Killer networking",
+        turn_off: "turn off its prioritization and bandwidth control in Killer Intelligence Center, or in Killer Control Center on an older PC",
+        services: &["KNDBWM", "Killer Network Service"],
+    },
+    Shaper {
+        name: "Dell SmartByte",
+        turn_off: "turn it off in the SmartByte app, or uninstall SmartByte under Apps in Windows Settings",
+        services: &["SmartByte Network Service x64", "RNDBWM"],
+    },
+    Shaper {
+        name: "Lenovo Vantage",
+        turn_off: "turn off Network Boost in Lenovo Vantage, if your PC has it",
+        services: &["LenovoVantageService"],
+    },
+    Shaper {
+        name: "cFosSpeed",
+        turn_off: "turn off traffic shaping from the cFosSpeed icon by the clock",
+        services: &["cFosSpeedS"],
+    },
+];
+
+/// The running traffic shapers named in what `sc query` prints, with the caution text for each.
+/// Only what follows each line's first colon counts, so it reads the same in any language.
+pub fn traffic_shapers_in(running_services: &str) -> Vec<(String, String)> {
+    let running: HashSet<String> = running_services
+        .split('\n')
+        .map(|line| {
+            line.find(':')
+                .map(|i| line[i + 1..].trim())
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect();
+    let mut out = Vec::new();
+    for shaper in TRAFFIC_SHAPERS {
+        if shaper
+            .services
+            .iter()
+            .any(|s| running.iter().any(|r| r.eq_ignore_ascii_case(s)))
+        {
+            out.push((
+                shaper.name.to_string(),
+                format!(
+                    "{} is running on this PC. It can hold apps to a low speed whatever OpenNetLimit is set to. To rule it out, {}.",
+                    shaper.name, shaper.turn_off
+                ),
+            ));
+        }
+    }
+    out
+}
+
+/// A Code Integrity log entry about a WinDivert driver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriverBlockEvent {
+    pub time_utc: String,
+    pub event_id: i32,
+    pub policy_name: Option<String>,
+    pub policy_id: Option<String>,
+    pub file_path: Option<String>,
+    /// Whether the event is about OpenNetLimit's copy: true ours, false other, None unknown.
+    pub ours: Option<bool>,
+}
+
+const DRIVER_BLOCKED: i32 = 3077;
+const DRIVER_AUDITED: i32 = 3076;
+const DRIVER_POLICY_GUID_A: &str = "8f9cb695-5d48-48d6-a329-7202b44607e3";
+const DRIVER_POLICY_GUID_B: &str = "784c4414-79f4-4c32-a6a5-f0fb42a51d0d";
+
+fn known_policy_name(event: &DriverBlockEvent) -> Option<&'static str> {
+    let id = event
+        .policy_id
+        .as_deref()
+        .unwrap_or("")
+        .trim_matches(|c| c == '{' || c == '}')
+        .to_ascii_lowercase();
+    if id == DRIVER_POLICY_GUID_A || id == DRIVER_POLICY_GUID_B {
+        return Some("The Windows Driver Policy");
+    }
+    match id.as_str() {
+        "d2bda982-ccf6-4344-ac5b-0b44427b6816" => Some("Microsoft's vulnerable driver blocklist"),
+        "0283ac0f-fff1-49ae-ada1-8a933130cad6" | "1283ac0f-fff1-49ae-ada1-8a933130cad6" => {
+            Some("Smart App Control")
+        }
+        _ => None,
+    }
+}
+
+fn is_windows_driver_policy(event: &DriverBlockEvent) -> bool {
+    if known_policy_name(event) == Some("The Windows Driver Policy") {
+        return true;
+    }
+    event
+        .policy_name
+        .as_deref()
+        .is_some_and(|n| n.trim().eq_ignore_ascii_case("Windows Driver Policy"))
+}
+
+/// Mode of the Windows Driver Policy for the WinDivert driver:
+/// `blocking` (event 3077 about our copy), `audit` (event 3076 would block, only watching),
+/// or `not active`.
+pub fn driver_policy_mode(events: &[DriverBlockEvent]) -> &'static str {
+    let ours: Vec<&DriverBlockEvent> = events.iter().filter(|e| e.ours == Some(true)).collect();
+    if ours
+        .iter()
+        .any(|e| e.event_id == DRIVER_BLOCKED && is_windows_driver_policy(e))
+    {
+        return "blocking";
+    }
+    if ours
+        .iter()
+        .any(|e| e.event_id == DRIVER_AUDITED && is_windows_driver_policy(e))
+    {
+        return "audit";
+    }
+    "not active"
+}
+
+/// One line per event for `driver-block-events.txt`, with no folder names in it.
+pub fn describe_driver_blocks(events: &[DriverBlockEvent]) -> String {
+    if events.is_empty() {
+        return "The Code Integrity log has no events 3033, 3076 or 3077 about WinDivert64.sys.\n"
+            .to_string();
+    }
+    let mut text = String::new();
+    for entry in events {
+        let what = match entry.event_id {
+            DRIVER_BLOCKED => "blocked",
+            DRIVER_AUDITED => "would be blocked, but was allowed",
+            _ => "signature refused",
+        };
+        let stamp = entry
+            .time_utc
+            .replace('T', " ")
+            .chars()
+            .take(19)
+            .collect::<String>();
+        text.push_str(&format!(
+            "{stamp} UTC  event {}  WinDivert64.sys {what}",
+            entry.event_id
+        ));
+        if entry.event_id != 3033 {
+            let policy = known_policy_name(entry)
+                .map(str::to_string)
+                .or_else(|| {
+                    entry
+                        .policy_name
+                        .as_ref()
+                        .map(|n| format!("The App Control policy \"{n}\""))
+                })
+                .unwrap_or_else(|| "An App Control policy".to_string());
+            text.push_str(&format!("  by: {policy}"));
+            if let Some(id) = &entry.policy_id {
+                text.push_str(&format!(" {id}"));
+            }
+        }
+        let file = match entry.ours {
+            Some(true) => "  file: OpenNetLimit's",
+            Some(false) => "  file: at another path",
+            None => "  file: couldn't be matched",
+        };
+        text.push_str(file);
+        text.push('\n');
+    }
+    text
 }
 
 impl DiagnoseResult {
@@ -566,11 +761,15 @@ fn redact_account_sid_at(input: &str, i: usize) -> Option<(usize, String)> {
             }
         }
     }
-    const PREFIX: &str = "S-1-5-21";
-    if !starts_with_ci(input, i, PREFIX) {
+    // People's accounts: S-1-5-21 on a domain or local PC, and S-1-12-1 for a work or school account.
+    let prefix = if starts_with_ci(input, i, "S-1-5-21") {
+        "S-1-5-21"
+    } else if starts_with_ci(input, i, "S-1-12-1") {
+        "S-1-12-1"
+    } else {
         return None;
-    }
-    let mut j = i + PREFIX.len();
+    };
+    let mut j = i + prefix.len();
     let mut groups = 0;
     loop {
         if input.as_bytes().get(j) != Some(&b'-') {
@@ -590,7 +789,7 @@ fn redact_account_sid_at(input: &str, i: usize) -> Option<(usize, String)> {
     if groups == 0 {
         return None;
     }
-    Some((j, "S-1-5-21-[REDACTED]".to_string()))
+    Some((j, format!("{prefix}-[REDACTED]")))
 }
 
 fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
@@ -648,6 +847,148 @@ fn redact_this_pc(text: &str) -> String {
         result = out;
     }
     result
+}
+
+fn is_account_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '.'
+}
+
+/// Takes every account's `DOMAIN\name` out as `[REDACTED-ACCOUNT]`, and any name that's a folder
+/// after a slash (`\Dana.OFFICE\`, `/José/`) out as `<user>`, in text or JSON. Longest names
+/// first, so `Dana.OFFICE` isn't cut to `Dana`; JSON escapes and doubled backslashes are matched.
+pub fn redact_accounts(input: &str, accounts: &[LocalAccount]) -> String {
+    let mut domains: Vec<String> = vec!["[REDACTED-PC]".to_string()];
+    let mut names: Vec<String> = Vec::new();
+    for account in accounts {
+        if let Some(folder) = &account.profile_folder {
+            if !folder.is_empty() {
+                names.push(folder.clone());
+            }
+        }
+        if let Some(full) = &account.name {
+            if let Some((domain, name)) = full.split_once('\\') {
+                if !domain.is_empty() {
+                    domains.push(domain.to_string());
+                }
+                if !name.is_empty() {
+                    names.push(name.to_string());
+                }
+            }
+        }
+    }
+    let add_json_escaped = |list: &mut Vec<String>, word: &str| {
+        let encoded: String = word
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_string()
+                } else {
+                    let mut buf = [0u16; 2];
+                    let units = c.encode_utf16(&mut buf);
+                    units.iter().map(|u| format!("\\u{:04X}", u)).collect()
+                }
+            })
+            .collect();
+        if encoded != word {
+            list.push(encoded);
+        }
+    };
+    let domain_snapshot = domains.clone();
+    for d in &domain_snapshot {
+        add_json_escaped(&mut domains, d);
+    }
+    let name_snapshot = names.clone();
+    for n in &name_snapshot {
+        add_json_escaped(&mut names, n);
+    }
+    // "\n" in JSON is a line break, not an account called n.
+    names.retain(|n| n.chars().count() >= 2);
+    if names.is_empty() {
+        return input.to_string();
+    }
+    let sort_longest = |list: &mut Vec<String>| {
+        list.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()));
+        list.dedup();
+    };
+    sort_longest(&mut domains);
+    sort_longest(&mut names);
+
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    'outer: while i < input.len() {
+        let rest = &input[i..];
+        let ch = rest.chars().next().unwrap();
+        // Domain branch: domain then one or more slashes then a name, with word boundaries.
+        let before_ok = match input[..i].chars().next_back() {
+            Some(prev) => !is_account_word_char(prev) && prev != '-',
+            None => true,
+        };
+        if before_ok {
+            for domain in &domains {
+                if !starts_with_ci(rest, 0, domain) {
+                    continue;
+                }
+                let after_domain = i + domain.len();
+                let mut j = after_domain;
+                let bytes = input.as_bytes();
+                let slash_start = j;
+                while matches!(bytes.get(j), Some(b'\\') | Some(b'/')) {
+                    j += 1;
+                }
+                if j == slash_start {
+                    continue;
+                }
+                for name in &names {
+                    if input[j..].len() < name.len() || !starts_with_ci(input, j, name) {
+                        continue;
+                    }
+                    let end = j + name.len();
+                    let boundary_ok = match input[end..].chars().next() {
+                        Some(next) => !(next.is_alphanumeric() || next == '_'),
+                        None => true,
+                    };
+                    if boundary_ok {
+                        out.push_str("[REDACTED-ACCOUNT]");
+                        i = end;
+                        continue 'outer;
+                    }
+                }
+            }
+        }
+        // Slash branch: a name right after a slash becomes <user>.
+        if ch == '\\' || ch == '/' {
+            let bytes = input.as_bytes();
+            let slash_start = i;
+            let mut j = i;
+            while matches!(bytes.get(j), Some(b'\\') | Some(b'/')) {
+                j += 1;
+            }
+            let mut matched = false;
+            for name in &names {
+                if input[j..].len() < name.len() || !starts_with_ci(input, j, name) {
+                    continue;
+                }
+                let end = j + name.len();
+                let boundary_ok = match input[end..].chars().next() {
+                    Some(next) => !(next.is_alphanumeric() || next == '_'),
+                    None => true,
+                };
+                if boundary_ok {
+                    out.push_str(&input[slash_start..j]);
+                    out.push_str("<user>");
+                    i = end;
+                    matched = true;
+                    break;
+                }
+            }
+            if matched {
+                continue;
+            }
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn redact_ipv4_at(input: &str, i: usize) -> Option<(usize, String)> {
@@ -781,6 +1122,10 @@ fn redact_node(node: &mut Node, include_apps: bool) {
                 let key_lower = key.to_ascii_lowercase();
                 if is_secret_key(&key_lower) {
                     *child = Node::String("[REDACTED]".into());
+                    continue;
+                }
+                if key_lower == "note" {
+                    *child = Node::String("[OMITTED]".into());
                     continue;
                 }
                 if !include_apps && APP_IDENTITY_KEYS.contains(&key_lower.as_str()) {
@@ -1127,6 +1472,18 @@ pub trait DiagnoseSources {
     fn last_self_test_file(&self) -> String {
         last_self_test_path()
     }
+    /// What `sc query` prints for every service that's running.
+    fn running_services(&self) -> Result<String, String> {
+        Ok(String::new())
+    }
+    /// The accounts on this PC, so their names and profile folders can be taken out of the bundle.
+    fn accounts(&self) -> Result<Vec<LocalAccount>, String> {
+        Ok(Vec::new())
+    }
+    /// Entries from Windows' Code Integrity log about any WinDivert64.sys.
+    fn driver_block_events(&self) -> Result<Vec<DriverBlockEvent>, String> {
+        Ok(Vec::new())
+    }
 }
 
 pub struct RealSources;
@@ -1233,6 +1590,239 @@ impl DiagnoseSources for RealSources {
     fn query_service_config(&self, name: &str) -> Result<String, String> {
         run_sc("qc", name)
     }
+
+    fn running_services(&self) -> Result<String, String> {
+        let program = join_path(&system_dir(), "sc.exe");
+        run_program(&program, &["query"], 5, true)
+    }
+
+    fn accounts(&self) -> Result<Vec<LocalAccount>, String> {
+        let mut accounts: Vec<LocalAccount> = Vec::new();
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        let domain = std::env::var("USERDOMAIN").unwrap_or_default();
+        if !user.trim().is_empty() {
+            accounts.push(LocalAccount {
+                name: Some(format!("{domain}\\{user}")),
+                profile_folder: None,
+            });
+        }
+        let machine = std::env::var("COMPUTERNAME").unwrap_or_default();
+        // Local accounts from `net user`, so their names are hidden even when another account owns a file.
+        if let Ok(output) = run_program(
+            &join_path(&system_dir(), "net.exe"),
+            &["user"],
+            5,
+            true,
+        ) {
+            for line in output.lines() {
+                let name = line.trim();
+                if name.is_empty()
+                    || name.starts_with('-')
+                    || name.to_ascii_lowercase().starts_with("user accounts")
+                    || name.to_ascii_lowercase().starts_with("the command completed")
+                {
+                    continue;
+                }
+                for token in name.split_whitespace() {
+                    accounts.push(LocalAccount {
+                        name: Some(format!("{machine}\\{token}")),
+                        profile_folder: None,
+                    });
+                }
+            }
+        }
+        // Profile folders from Windows' ProfileList registry key (people, domain and work/school accounts).
+        if let Some(list) = RegKey::open_local_machine(
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList",
+        ) {
+            for sub in list.subkeys() {
+                let upper = sub.to_ascii_uppercase();
+                if !upper.starts_with("S-1-5-21-") && !upper.starts_with("S-1-12-1-") {
+                    continue;
+                }
+                let Some(key) = list.open_subkey(&sub) else {
+                    continue;
+                };
+                if let Some(path) = key.get_string("ProfileImagePath") {
+                    let folder = onl_core::windows_folders::file_name(path.trim_end_matches(['\\', '/']));
+                    if let Some(folder) = folder.filter(|f| !f.is_empty()) {
+                        accounts.push(LocalAccount {
+                            name: None,
+                            profile_folder: Some(folder),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(accounts)
+    }
+
+    fn driver_block_events(&self) -> Result<Vec<DriverBlockEvent>, String> {
+        let program = join_path(&system_dir(), "wevtutil.exe");
+        let xml = run_program(
+            &program,
+            &[
+                "qe",
+                "Microsoft-Windows-CodeIntegrity/Operational",
+                "/q:*[System[(EventID=3033 or EventID=3076 or EventID=3077)]]",
+                "/c:4000",
+                "/rd:true",
+                "/f:xml",
+                "/e:Events",
+            ],
+            20,
+            true,
+        )?;
+        let service_config = self.query_service_config(SERVICE_NAME).unwrap_or_default();
+        let mut events = parse_driver_block_events(&xml);
+        match_driver_events(&mut events, &driver_candidates(
+            self.query_service_config(DRIVER_NAME).ok().as_deref(),
+            Some(&service_config),
+        ));
+        Ok(events)
+    }
+}
+
+fn driver_candidates(driver_config: Option<&str>, service_config: Option<&str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(cfg) = driver_config {
+        if let Some(driver) = binary_path(cfg) {
+            if let Some(folder) = onl_dir(&driver) {
+                out.push(join_path(&folder, "WinDivert64.sys"));
+            }
+        }
+    }
+    if let Some(cfg) = service_config {
+        if let Some(service) = binary_path(cfg) {
+            if let Some(folder) = onl_dir(&service) {
+                out.push(join_path(&folder, "WinDivert64.sys"));
+                out.push(join_path(
+                    &join_path(&join_path(&folder, "runtimes"), "win-x64"),
+                    "native\\WinDivert64.sys",
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn device_tail(path: &str) -> String {
+    // "\Device\HarddiskVolume3\Program Files\OpenNetLimit\WinDivert64.sys" -> "Program Files\..."
+    let trimmed = path.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with(r"\device\") {
+        let rest = &trimmed[8..];
+        if let Some(idx) = rest.find('\\') {
+            return rest[idx + 1..].to_ascii_lowercase();
+        }
+        return rest.to_ascii_lowercase();
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 3 && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
+        return trimmed[3..].replace('/', "\\").to_ascii_lowercase();
+    }
+    trimmed.replace('/', "\\").to_ascii_lowercase()
+}
+
+pub fn match_driver_events(events: &mut [DriverBlockEvent], driver_files: &[String]) {
+    if events.is_empty() {
+        return;
+    }
+    let ours: Vec<String> = driver_files.iter().map(|p| device_tail(p)).collect();
+    for event in events.iter_mut() {
+        event.ours = match &event.file_path {
+            Some(file) if !file.trim().is_empty() && !ours.is_empty() => {
+                let tail = device_tail(file);
+                Some(ours.iter().any(|o| *o == tail))
+            }
+            _ => None,
+        };
+    }
+}
+
+/// Reads what `wevtutil qe /f:xml /e:Events` prints, keeping only events about a WinDivert driver.
+pub fn parse_driver_block_events(xml: &str) -> Vec<DriverBlockEvent> {
+    let mut events = Vec::new();
+    for block in split_event_blocks(xml) {
+        let event_id = extract_between(block, "<EventID>", "</EventID>")
+            .and_then(|s| s.trim().parse::<i32>().ok());
+        let time = extract_between(block, "SystemTime='", "'")
+            .or_else(|| extract_between(block, "SystemTime=\"", "\""))
+            .map(str::to_string);
+        let (Some(event_id), Some(time)) = (event_id, time) else {
+            continue;
+        };
+        let field = |name: &str| -> Option<String> {
+            let needles = [
+                format!("Name='{name}'>"),
+                format!("Name=\"{name}\">"),
+                format!("Name='{name}'/>"),
+            ];
+            for needle in needles {
+                if let Some(start) = block.find(&needle) {
+                    let rest = &block[start + needle.len()..];
+                    if needle.ends_with("/>") {
+                        return None;
+                    }
+                    let end = rest.find("</Data>")?;
+                    return Some(rest[..end].trim().to_string());
+                }
+            }
+            None
+        };
+        let file = field("File Name").or_else(|| field("FileNameBuffer"));
+        let original = field("OriginalFileName");
+        let is_driver = match &file {
+            Some(f) if !f.is_empty() => onl_core::windows_folders::file_name(f)
+                .map(|n| n.eq_ignore_ascii_case("WinDivert64.sys"))
+                .unwrap_or(false),
+            _ => original
+                .as_deref()
+                .map(|o| o.eq_ignore_ascii_case("WinDivert.sys"))
+                .unwrap_or(false),
+        };
+        if !is_driver {
+            continue;
+        }
+        let policy_name = field("PolicyName").filter(|s| !s.is_empty());
+        let policy_id = field("PolicyGUID").filter(|s| !s.is_empty());
+        events.push(DriverBlockEvent {
+            time_utc: time,
+            event_id,
+            policy_name,
+            policy_id,
+            file_path: file.filter(|s| !s.is_empty()),
+            ours: None,
+        });
+    }
+    events
+}
+
+/// Splits what `wevtutil qe /e:Events` prints into one slice per `<Event ...>` entry (not
+/// `<Events>`, `<EventID>`, `<EventData>` and the like).
+fn split_event_blocks(xml: &str) -> Vec<&str> {
+    let mut blocks = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(rel) = xml[search_from..].find("<Event") {
+        let start = search_from + rel;
+        let after = xml[start + "<Event".len()..].chars().next();
+        if matches!(after, Some('>') | Some(' ') | Some('\t') | Some('\r') | Some('\n')) {
+            if let Some(end_rel) = xml[start..].find("</Event>") {
+                blocks.push(&xml[start..start + end_rel]);
+                search_from = start + end_rel + "</Event>".len();
+                continue;
+            }
+            break;
+        }
+        search_from = start + "<Event".len();
+    }
+    blocks
+}
+
+fn extract_between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
+    let s = text.find(start)? + start.len();
+    let e = text[s..].find(end)? + s;
+    Some(&text[s..e])
 }
 
 fn run_sc(verb: &str, name: &str) -> Result<String, String> {
@@ -1355,6 +1945,16 @@ extern "system" {
         lpcb_data: *mut u32,
     ) -> i32;
     fn RegCloseKey(h_key: Hkey) -> i32;
+    fn RegEnumKeyExW(
+        h_key: Hkey,
+        dw_index: u32,
+        lp_name: *mut u16,
+        lpcch_name: *mut u32,
+        lp_reserved: *mut u32,
+        lp_class: *mut u16,
+        lpcch_class: *mut u32,
+        lpft_last_write_time: *mut u64,
+    ) -> i32;
 }
 
 #[link(name = "ntdll")]
@@ -1416,6 +2016,44 @@ impl RegKey {
             Ok(None)
         } else {
             Err(status as u32)
+        }
+    }
+
+    fn subkeys(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        let mut index = 0u32;
+        loop {
+            let mut buffer = [0u16; 256];
+            let mut len = buffer.len() as u32;
+            let status = unsafe {
+                RegEnumKeyExW(
+                    self.0,
+                    index,
+                    buffer.as_mut_ptr(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if status != 0 {
+                break;
+            }
+            names.push(String::from_utf16_lossy(&buffer[..len as usize]));
+            index += 1;
+        }
+        names
+    }
+
+    fn open_subkey(&self, name: &str) -> Option<Self> {
+        let sub = wide(name);
+        let mut handle: Hkey = std::ptr::null_mut();
+        let status = unsafe { RegOpenKeyExW(self.0, sub.as_ptr(), 0, KEY_READ, &mut handle) };
+        if status == 0 {
+            Some(RegKey(handle))
+        } else {
+            None
         }
     }
 
@@ -1570,6 +2208,17 @@ pub fn create_bundle(
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     let mut entry_names: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
+    let mut cautions: Vec<String> = Vec::new();
+    let accounts = match sources.accounts() {
+        Ok(list) => list,
+        Err(err) => {
+            warnings.push(format!(
+                "Could not read the names of the accounts on this PC, so look for them in the files before you share this: {}",
+                redact_text(&err)
+            ));
+            Vec::new()
+        }
+    };
     let write_entry = |entries: &mut Vec<(String, Vec<u8>)>,
                            entry_names: &mut Vec<String>,
                            name: &str,
@@ -1589,6 +2238,23 @@ pub fn create_bundle(
 
     let service_config_text = service_config.as_ref().ok().cloned();
     let driver_config_text = driver_config.as_ref().ok().cloned();
+    let running_services = sources.running_services();
+    let shaper_cautions: Vec<String> = match &running_services {
+        Ok(text) => traffic_shapers_in(text)
+            .into_iter()
+            .map(|(_, caution)| caution)
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    let shaper_names: Vec<String> = match &running_services {
+        Ok(text) => traffic_shapers_in(text)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    cautions.extend(shaper_cautions);
+    let driver_events = sources.driver_block_events();
 
     let mut env = String::new();
     env.push_str(&format!("OpenNetLimit version: {VERSION}\n"));
@@ -1607,6 +2273,24 @@ pub fn create_bundle(
         "Antivirus: {}\n",
         show(antivirus, "Could not read the antivirus products", &mut warnings)
     ));
+    match &running_services {
+        Err(err) => {
+            warnings.push(format!(
+                "Could not read which services are running: {}",
+                redact_text(err)
+            ));
+            env.push_str(&format!("Other traffic shapers: {UNREADABLE}\n"));
+        }
+        Ok(text) => {
+            let names = if shaper_names.is_empty() {
+                "none running".to_string()
+            } else {
+                shaper_names.join(", ")
+            };
+            let _ = text;
+            env.push_str(&format!("Other traffic shapers: {names}\n"));
+        }
+    }
     env.push_str(&format!(
         "Framework: Rust (onl {})\n",
         env!("CARGO_PKG_VERSION")
@@ -1655,6 +2339,25 @@ pub fn create_bundle(
         driver_files(driver_config_text.as_deref(), service_config_text.as_deref()),
         &mut warnings,
     );
+    env.push_str("--- Windows Driver Policy ---\n");
+    match &driver_events {
+        Ok(events) => {
+            let candidates = driver_candidates(
+                driver_config_text.as_deref(),
+                service_config_text.as_deref(),
+            );
+            let mut matched = events.clone();
+            match_driver_events(&mut matched, &candidates);
+            env.push_str(&format!(
+                "WinDivert driver policy mode: {}\n",
+                driver_policy_mode(&matched)
+            ));
+        }
+        Err(err) => {
+            env.push_str(&format!("WinDivert driver policy mode: {UNREADABLE}\n"));
+            let _ = err;
+        }
+    }
     env.push_str("--- Last self test ---\n");
     let self_test = read_self_test(sources, &mut env, &mut warnings);
     write_entry(&mut entries, &mut entry_names, "environment.txt", &env);
@@ -1673,6 +2376,22 @@ pub fn create_bundle(
             write_entry(&mut entries, &mut entry_names, "service-events.txt", &content);
         }
     }
+    match &driver_events {
+        Err(err) => warnings.push(format!(
+            "Could not read the Code Integrity event log: {}",
+            redact_text(err)
+        )),
+        Ok(events) => {
+            let candidates = driver_candidates(
+                driver_config_text.as_deref(),
+                service_config_text.as_deref(),
+            );
+            let mut matched = events.clone();
+            match_driver_events(&mut matched, &candidates);
+            let content = redact_text(&capped(&describe_driver_blocks(&matched), MAX_EVENTS_TEXT));
+            write_entry(&mut entries, &mut entry_names, "driver-block-events.txt", &content);
+        }
+    }
     if let Some(text) = &self_test {
         write_entry(
             &mut entries,
@@ -1684,15 +2403,16 @@ pub fn create_bundle(
 
     let data = Path::new(data_dir);
 
-    collect_endpoint(
-        "service-status.json",
-        "/api/v1/status",
-        true,
-        fetch_endpoint,
-        &mut entries,
-        &mut entry_names,
-        &mut warnings,
-    );
+    if let Some(status) = safe_fetch("/api/v1/status", fetch_endpoint, &mut warnings) {
+        entries.push((
+            "service-status.json".to_string(),
+            redact_json(&status, true).into_bytes(),
+        ));
+        entry_names.push("service-status.json".to_string());
+        if let Some(caution) = readable_virustotal_caution(&status) {
+            cautions.push(caution);
+        }
+    }
     collect_endpoint(
         "pc-limit.json",
         "/api/v1/pc-limit",
@@ -1819,6 +2539,10 @@ pub fn create_bundle(
             Node::Array(entry_names.iter().cloned().map(Node::String).collect()),
         ),
         (
+            "cautions".into(),
+            Node::Array(cautions.iter().cloned().map(Node::String).collect()),
+        ),
+        (
             "warnings".into(),
             Node::Array(warnings.iter().cloned().map(Node::String).collect()),
         ),
@@ -1830,6 +2554,13 @@ pub fn create_bundle(
         &manifest.to_pretty(),
     );
 
+    if !accounts.is_empty() {
+        for (_, data) in entries.iter_mut() {
+            let text = String::from_utf8_lossy(data).into_owned();
+            *data = redact_accounts(&text, &accounts).into_bytes();
+        }
+    }
+
     zip::write_zip(&mut out_file, &entries).map_err(|e| io_message(&e))?;
     out_file.flush().map_err(|e| io_message(&e))?;
 
@@ -1837,7 +2568,29 @@ pub fn create_bundle(
         output_path: full_output,
         entries: entry_names,
         warnings,
+        cautions,
     })
+}
+
+/// What to say when the service's status says its environment holds a VirusTotal key, or None.
+pub fn readable_virustotal_caution(status_json: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(status_json).ok()?;
+    if value.get("virusTotalKeyInEnvironment").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    let saved = value
+        .get("virusTotalKeySaved")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let variable = "OPENNETLIMIT_VIRUSTOTAL_API_KEY";
+    Some(format!(
+        "every account on this PC can read the VirusTotal key in {variable}. {}",
+        if saved {
+            "The service uses the saved key and ignores this one, so remove the variable."
+        } else {
+            "Save the key with `onl virustotal-key set` in an Administrator terminal, then remove the variable and restart the service."
+        }
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2659,5 +3412,159 @@ Log at C:/Users/Dana/AppData/Local/OpenNetLimit and C:\\\\Users\\\\Erin\\\\Deskt
         assert!(Path::new(&abs).is_absolute(), "{abs}");
         assert!(abs.ends_with("diag.zip"), "{abs}");
         assert!(!abs.contains(".."), "{abs}");
+    }
+
+    // ---- OpenNetLimit 1.3.1 diagnostics additions ----
+
+    #[test]
+    fn redact_accounts_hides_domain_names_and_profile_folders_everywhere() {
+        let accounts = vec![
+            LocalAccount {
+                name: Some("OFFICE\\Dana".into()),
+                profile_folder: None,
+            },
+            LocalAccount {
+                name: None,
+                profile_folder: Some("Dana.OFFICE".into()),
+            },
+            LocalAccount {
+                name: Some("CONTOSO\\José".into()),
+                profile_folder: Some("José".into()),
+            },
+        ];
+        let input = r#"OFFICE\dana and CONTOSO\José signed in. Couldn't open D:\Profiles\Dana.OFFICE\game.cfg or \Device\HarddiskVolume3\Users\José\x.txt. JSON "OFFICE\\Dana"."#;
+        let out = redact_accounts(input, &accounts);
+        assert_eq!(
+            out,
+            r#"[REDACTED-ACCOUNT] and [REDACTED-ACCOUNT] signed in. Couldn't open D:\Profiles\<user>\game.cfg or \Device\HarddiskVolume3\Users\<user>\x.txt. JSON "[REDACTED-ACCOUNT]"."#
+        );
+        // A bare word is left alone; only a name that's a folder after a slash is taken out.
+        assert_eq!(redact_accounts("Dana wrote it", &accounts), "Dana wrote it");
+        assert_eq!(redact_accounts("[REDACTED-PC]\\Dana", &accounts), "[REDACTED-ACCOUNT]");
+    }
+
+    #[test]
+    fn redact_accounts_matches_json_encoded_non_ascii_names() {
+        let accounts = vec![LocalAccount {
+            name: Some("CONTOSO\\José".into()),
+            profile_folder: None,
+        }];
+        let input = r#"{"user":"CONTOSO\\Jos\u00E9"}"#;
+        let out = redact_accounts(input, &accounts);
+        assert_eq!(out, r#"{"user":"[REDACTED-ACCOUNT]"}"#);
+    }
+
+    #[test]
+    fn work_or_school_account_sids_are_redacted_too() {
+        let input = "User: S-1-12-1-4444444444-555555555-666666666-777777777\n";
+        let out = redact_text(input);
+        assert!(!out.contains("4444444444"), "{out}");
+        assert!(out.contains("S-1-12-1-[REDACTED]"), "{out}");
+        assert!(!out.contains("555555555"), "{out}");
+    }
+
+    #[test]
+    fn redact_json_omits_rule_notes_even_with_apps() {
+        let json = r#"[{"processName":"game","note":"my private note","action":"Limit"}]"#;
+        for include_apps in [false, true] {
+            let out = redact_json(json, include_apps);
+            assert!(!out.contains("my private note"), "{out}");
+            assert!(out.contains("[OMITTED]"), "{out}");
+        }
+    }
+
+    #[test]
+    fn lists_other_traffic_shapers_with_where_to_turn_them_off() {
+        let running = "SERVICE_NAME: Dhcp\nSTATE : 4 RUNNING\nSERVICE_NAME: KNDBWM\nSTATE : 4 RUNNING\nSERVICE_NAME: LenovoVantageService\n";
+        let shapers = traffic_shapers_in(running);
+        let names: Vec<&str> = shapers.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["Killer networking", "Lenovo Vantage"]);
+        assert!(shapers[0].1.starts_with("Killer networking is running on this PC."));
+        assert!(shapers[0].1.contains("Killer Intelligence Center"));
+        assert!(shapers[1].1.contains("Network Boost in Lenovo Vantage"));
+        assert!(traffic_shapers_in("SERVICE_NAME: Dhcp").is_empty());
+        // SmartByte's two service names and cFosSpeed.
+        assert_eq!(traffic_shapers_in("x: SmartByte Network Service x64").len(), 1);
+        assert_eq!(traffic_shapers_in("x: cFosSpeedS")[0].0, "cFosSpeed");
+    }
+
+    #[test]
+    fn driver_block_events_parse_and_name_the_policy_mode() {
+        let xml = r#"<Events>
+<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><EventID>3077</EventID><TimeCreated SystemTime='2026-12-23T06:29:12.0000000Z'/></System><EventData><Data Name='File Name'>\Device\HarddiskVolume3\Apps\OpenNetLimit\WinDivert64.sys</Data><Data Name='PolicyName'>Windows Driver Policy</Data><Data Name='PolicyGUID'>{8f9cb695-5d48-48d6-a329-7202b44607e3}</Data></EventData></Event>
+<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><EventID>3077</EventID><TimeCreated SystemTime='2026-12-22T06:29:12.0000000Z'/></System><EventData><Data Name='File Name'>\Device\HarddiskVolume3\Other\WinDivert64.sys</Data><Data Name='PolicyName'>Windows Driver Policy</Data><Data Name='PolicyGUID'>{8f9cb695-5d48-48d6-a329-7202b44607e3}</Data></EventData></Event>
+<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><EventID>3004</EventID><TimeCreated SystemTime='2026-12-21T06:29:12.0000000Z'/></System><EventData><Data Name='FileNameBuffer'>\Device\HarddiskVolume3\Other\something.exe</Data></EventData></Event>
+</Events>"#;
+        let mut events = parse_driver_block_events(xml);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].event_id, 3077);
+        assert_eq!(events[0].policy_id.as_deref(), Some("{8f9cb695-5d48-48d6-a329-7202b44607e3}"));
+        assert_eq!(driver_policy_mode(&events), "not active"); // not matched to our files yet
+        match_driver_events(&mut events, &[r"C:\Apps\OpenNetLimit\WinDivert64.sys".to_string()]);
+        assert_eq!(events[0].ours, Some(true));
+        assert_eq!(events[1].ours, Some(false));
+        assert_eq!(driver_policy_mode(&events), "blocking");
+        let text = describe_driver_blocks(&events);
+        let lines: Vec<&str> = text.trim_end().split('\n').collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("2026-12-23 06:29:12 UTC  event 3077  WinDivert64.sys blocked"), "{}", lines[0]);
+        assert!(lines[0].contains("by: The Windows Driver Policy"), "{}", lines[0]);
+        assert!(lines[0].ends_with("file: OpenNetLimit's"), "{}", lines[0]);
+        assert!(lines[1].ends_with("file: at another path"), "{}", lines[1]);
+
+        // Audit mode: the Windows Driver Policy only records that it would block.
+        let audit = DriverBlockEvent {
+            time_utc: "2026-12-23T06:29:12Z".into(),
+            event_id: 3076,
+            policy_name: None,
+            policy_id: Some("{8f9cb695-5d48-48d6-a329-7202b44607e3}".into()),
+            file_path: None,
+            ours: Some(true),
+        };
+        assert_eq!(driver_policy_mode(&[audit.clone()]), "audit");
+        let other_policy = DriverBlockEvent {
+            policy_id: Some("{d2bda982-ccf6-4344-ac5b-0b44427b6816}".into()),
+            ..audit
+        };
+        assert_eq!(driver_policy_mode(&[other_policy]), "not active");
+        assert!(describe_driver_blocks(&[]).contains("no events 3033, 3076 or 3077"));
+    }
+
+    #[test]
+    fn readable_virustotal_key_status_becomes_a_caution() {
+        assert!(readable_virustotal_caution(r#"{"running":true}"#).is_none());
+        let unsaved = readable_virustotal_caution(
+            r#"{"virusTotalKeyInEnvironment":true,"virusTotalKeySaved":false}"#,
+        )
+        .unwrap();
+        assert!(unsaved.contains("Save the key with `onl virustotal-key set`"), "{unsaved}");
+        let saved = readable_virustotal_caution(
+            r#"{"virusTotalKeyInEnvironment":true,"virusTotalKeySaved":true}"#,
+        )
+        .unwrap();
+        assert!(saved.contains("ignores this one, so remove the variable"), "{saved}");
+    }
+
+    #[test]
+    fn bundle_includes_history_data_file() {
+        let tmp = TempDir::new("history-data");
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("history.json"), r#"{"hourlyDays":30,"dailyDays":0}"#).unwrap();
+        let zip_path = tmp.path().join("diag-history.zip");
+        let sources = FakeSources::quiet(&tmp.path().join("none.txt").to_string_lossy());
+        create_bundle(
+            zip_path.to_str().unwrap(),
+            false,
+            data.to_str().unwrap(),
+            &|_| Ok(None),
+            &sources,
+        )
+        .unwrap();
+        let entries = zip::read_stored_zip(&std::fs::read(&zip_path).unwrap()).unwrap();
+        assert!(read_entry(&entries, "data/history.json").is_some());
+        let manifest: serde_json::Value =
+            serde_json::from_str(read_entry(&entries, "manifest.json").unwrap()).unwrap();
+        assert_eq!(manifest["cautions"].as_array().unwrap().len(), 0);
     }
 }

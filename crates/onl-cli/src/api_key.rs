@@ -1,17 +1,55 @@
-//! Port of `ApiKeyCommand.cs`: `onl api-key set [--generate]` and `onl api-key clear`.
+//! Port of `ApiKeyCommand.cs`: `onl api-key` and `onl virustotal-key`, with `set` and `clear`.
 //!
 //! The key is never written by the CLI itself. It goes to the service over the local named pipe
-//! (`SET_API_KEY {"key":"..."}`), which takes it only from an administrator, and the service keeps
-//! it in its own Windows Credential Manager entry (target `OpenNetLimit/ApiKey`, LocalSystem's
-//! credential store; DPAPI-protected legacy file `%ProgramData%\OpenNetLimit\apikey.protected`).
+//! (`SET_API_KEY {"key":"..."}` / `SET_VIRUSTOTAL_KEY ...`), which takes it only from an
+//! administrator, and the service keeps it where only it can read it. It's never taken on the
+//! command line, where any program can read it.
 
 use crate::pipe::PipeError;
 use std::io::{Read, Write};
 
-pub const USAGE: &str = "Usage: onl api-key set [--generate] | onl api-key clear";
+/// One of the keys the service keeps.
+pub struct SavedKey {
+    /// What `onl` calls it.
+    pub command: &'static str,
+    /// What messages call it.
+    pub name: &'static str,
+    /// What the pipe's SET_ and CLEAR_ commands call it.
+    pub pipe_name: &'static str,
+    /// Whether `--generate` can make one, which it can't for another company's key.
+    pub can_generate: bool,
+}
 
-pub const ADMIN_HINT: &str =
-    "Setting or clearing the API key needs administrator rights. Run onl from an Administrator terminal.";
+pub const REST: SavedKey = SavedKey {
+    command: "api-key",
+    name: "API key",
+    pipe_name: "API_KEY",
+    can_generate: true,
+};
+
+pub const VIRUSTOTAL: SavedKey = SavedKey {
+    command: "virustotal-key",
+    name: "VirusTotal key",
+    pipe_name: "VIRUSTOTAL_KEY",
+    can_generate: false,
+};
+
+impl SavedKey {
+    pub fn usage(&self) -> String {
+        let generate = if self.can_generate { " [--generate]" } else { "" };
+        format!(
+            "Usage: onl {} set{generate} | onl {} clear",
+            self.command, self.command
+        )
+    }
+
+    pub fn admin_hint(&self) -> String {
+        format!(
+            "Setting or clearing the {} needs administrator rights. Run onl from an Administrator terminal.",
+            self.name
+        )
+    }
+}
 
 /// Where the key comes from and where the answers go. Tests fill it in.
 pub struct Terminal<'a> {
@@ -26,7 +64,8 @@ pub struct Terminal<'a> {
 /// The sender signature: one pipe command, one reply.
 pub type SendPipe<'a> = dyn Fn(&str) -> Result<(bool, String), PipeError> + 'a;
 
-pub fn run(
+fn run_kind(
+    kind: &SavedKey,
     args: &[String],
     terminal: &mut Terminal<'_>,
     send_pipe: &SendPipe<'_>,
@@ -35,19 +74,31 @@ pub fn run(
         .first()
         .map(|a| a.to_ascii_lowercase())
         .unwrap_or_default();
+    let generate = kind.can_generate
+        && verb == "set"
+        && args.len() == 2
+        && args[1].eq_ignore_ascii_case("--generate");
+    if args.len() > 1 && !generate {
+        // Not repeated back: it can be the key itself.
+        if verb == "set" {
+            let _ = writeln!(
+                terminal.error,
+                "Error: a key isn't taken on the command line, where any program can read it. Pipe it in, or type it at the prompt."
+            );
+        }
+        let _ = writeln!(terminal.error, "{}", kind.usage());
+        return 1;
+    }
     let command: String;
     let mut generated: Option<String> = None;
     match verb.as_str() {
         "set" => {
-            let generate = args
-                .iter()
-                .any(|a| a.eq_ignore_ascii_case("--generate"));
             let key = if generate {
                 let key = new_key();
                 generated = Some(key.clone());
                 Some(key)
             } else {
-                read_key(terminal)
+                read_key(kind, terminal)
             };
             let Some(key) = key else {
                 return 1;
@@ -56,13 +107,13 @@ pub fn run(
                 "{{\"key\":{}}}",
                 serde_json::to_string(&key).unwrap_or_else(|_| "\"\"".into())
             );
-            command = format!("SET_API_KEY {payload}");
+            command = format!("SET_{} {payload}", kind.pipe_name);
         }
         "clear" => {
-            command = "CLEAR_API_KEY".to_string();
+            command = format!("CLEAR_{}", kind.pipe_name);
         }
         _ => {
-            let _ = writeln!(terminal.error, "{USAGE}");
+            let _ = writeln!(terminal.error, "{}", kind.usage());
             return 1;
         }
     }
@@ -82,7 +133,7 @@ pub fn run(
     let (succeeded, body) = reply;
     if !succeeded {
         if crate::transport::is_admin_refusal(&body) {
-            let _ = writeln!(terminal.error, "{ADMIN_HINT}");
+            let _ = writeln!(terminal.error, "{}", kind.admin_hint());
         } else {
             let message = field(&body, "error").unwrap_or_else(|| body.clone());
             let _ = writeln!(terminal.error, "Error: {message}");
@@ -107,6 +158,22 @@ pub fn run(
             0
         }
     }
+}
+
+pub fn run(
+    args: &[String],
+    terminal: &mut Terminal<'_>,
+    send_pipe: &SendPipe<'_>,
+) -> i32 {
+    run_kind(&REST, args, terminal, send_pipe)
+}
+
+pub fn run_virustotal(
+    args: &[String],
+    terminal: &mut Terminal<'_>,
+    send_pipe: &SendPipe<'_>,
+) -> i32 {
+    run_kind(&VIRUSTOTAL, args, terminal, send_pipe)
 }
 
 /// 32 random bytes as lower-case hex, which travels in a header as it is.
@@ -148,17 +215,19 @@ extern "system" {
 
 /// The key piped in, or typed twice at a prompt that doesn't show it. `None`, with why on stderr,
 /// when there's none.
-fn read_key(terminal: &mut Terminal<'_>) -> Option<String> {
+fn read_key(kind: &SavedKey, terminal: &mut Terminal<'_>) -> Option<String> {
     let key: Option<String>;
     if terminal.input_redirected {
         let mut raw = Vec::new();
         let _ = terminal.input.read_to_end(&mut raw);
         key = Some(String::from_utf8_lossy(&raw).trim().to_string());
     } else {
-        let first = (terminal.read_hidden)("API key: ").map(|s| s.trim().to_string());
+        let first = (terminal.read_hidden)(&format!("{}: ", kind.name))
+            .map(|s| s.trim().to_string());
         if let Some(first_key) = &first {
             if !first_key.is_empty() {
-                let second = (terminal.read_hidden)("Type it again: ").map(|s| s.trim().to_string());
+                let second = (terminal.read_hidden)("Type it again: ")
+                    .map(|s| s.trim().to_string());
                 if second.as_deref() != Some(first_key.as_str()) {
                     let _ = writeln!(
                         terminal.error,
@@ -175,7 +244,12 @@ fn read_key(terminal: &mut Terminal<'_>) -> Option<String> {
         _ => {
             let _ = writeln!(
                 terminal.error,
-                "Error: no key given. Pipe one in, type one at the prompt, or use --generate."
+                "{}",
+                if kind.can_generate {
+                    "Error: no key given. Pipe one in, type one at the prompt, or use --generate."
+                } else {
+                    "Error: no key given. Pipe one in, or type one at the prompt."
+                }
             );
             None
         }
@@ -231,6 +305,9 @@ mod tests {
             String::from_utf8_lossy(&self.error).into_owned()
         }
         fn run(&mut self, args: &[&str], sender: &SendPipe<'_>) -> i32 {
+            self.run_kind(&REST, args, sender)
+        }
+        fn run_kind(&mut self, kind: &SavedKey, args: &[&str], sender: &SendPipe<'_>) -> i32 {
             let mut hidden = std::mem::take(&mut self.hidden);
             let mut prompts = Vec::new();
             let mut read_hidden = |prompt: &str| {
@@ -245,7 +322,7 @@ mod tests {
                 read_hidden: &mut read_hidden,
             };
             let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-            let code = run(&args, &mut terminal, sender);
+            let code = run_kind(kind, &args, &mut terminal, sender);
             drop(terminal);
             self.hidden = hidden;
             self.prompts = prompts;
@@ -271,6 +348,56 @@ mod tests {
         );
         assert_eq!(terminal.out_text(), "Saved the API key.");
         assert_eq!(terminal.err_text(), "");
+    }
+
+    #[test]
+    fn set_refuses_a_key_on_the_command_line() {
+        let mut terminal = FakeTerminal::redirected("");
+        let sent = RefCell::new(false);
+        let exit = terminal.run(&["set", "my-secret-key"], &|_| {
+            *sent.borrow_mut() = true;
+            Ok((true, "{}".to_string()))
+        });
+        assert_eq!(exit, 1);
+        assert!(!*sent.borrow());
+        let err = terminal.err_text();
+        assert!(err.contains("a key isn't taken on the command line"), "{err}");
+        assert!(!err.contains("my-secret-key"), "the key must not be echoed back: {err}");
+        assert!(err.contains("Usage: onl api-key set [--generate] | onl api-key clear"));
+    }
+
+    #[test]
+    fn virustotal_key_uses_its_own_pipe_commands_and_refuses_generate() {
+        let mut terminal = FakeTerminal::redirected("vt-key-0123456789abcdef\n");
+        let sent = RefCell::new(None);
+        let exit = terminal.run_kind(&VIRUSTOTAL, &["set"], &|command| {
+            *sent.borrow_mut() = Some(command.to_string());
+            Ok((true, r#"{"ok":true,"message":"Saved the VirusTotal key."}"#.to_string()))
+        });
+        assert_eq!(exit, 0);
+        assert_eq!(
+            sent.borrow().as_deref(),
+            Some(r#"SET_VIRUSTOTAL_KEY {"key":"vt-key-0123456789abcdef"}"#)
+        );
+        assert_eq!(terminal.out_text(), "Saved the VirusTotal key.");
+
+        let mut terminal = FakeTerminal::redirected("");
+        let sent = RefCell::new(None);
+        let exit = terminal.run_kind(&VIRUSTOTAL, &["clear"], &|command| {
+            *sent.borrow_mut() = Some(command.to_string());
+            Ok((true, "{}".to_string()))
+        });
+        assert_eq!(exit, 0);
+        assert_eq!(sent.borrow().as_deref(), Some("CLEAR_VIRUSTOTAL_KEY"));
+
+        // VirusTotal keys can't be generated: --generate is treated as an argument.
+        let mut terminal = FakeTerminal::redirected("");
+        let exit = terminal.run_kind(&VIRUSTOTAL, &["set", "--generate"], &|_| {
+            panic!("nothing should be sent")
+        });
+        assert_eq!(exit, 1);
+        assert!(terminal.err_text().contains("a key isn't taken on the command line"));
+        assert!(terminal.err_text().contains("Usage: onl virustotal-key set | onl virustotal-key clear"));
     }
 
     #[test]
@@ -344,6 +471,13 @@ mod tests {
         assert_eq!(exit, 1);
         assert!(terminal.err_text().contains("no key given"));
         assert!(terminal.err_text().contains("--generate"));
+
+        let mut terminal = FakeTerminal::redirected("   ");
+        let exit = terminal.run_kind(&VIRUSTOTAL, &["set"], &|_| panic!("nothing should be sent"));
+        assert_eq!(exit, 1);
+        let err = terminal.err_text();
+        assert!(err.contains("Error: no key given. Pipe one in, or type one at the prompt."));
+        assert!(!err.contains("--generate"));
     }
 
     #[test]
@@ -423,8 +557,6 @@ mod tests {
         assert_ne!(a, b);
     }
 
-    /// Round-trip through a fake service that keeps the key in a temp file (standing in for the
-    /// service's Credential Manager store): set stores it, clear removes it.
     #[test]
     fn api_key_round_trip_set_then_clear() {
         let dir = std::env::temp_dir().join(format!("onl-apikey-test-{}", std::process::id()));
