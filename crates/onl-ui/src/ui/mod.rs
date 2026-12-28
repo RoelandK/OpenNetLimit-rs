@@ -362,17 +362,30 @@ pub fn status_dot(ui: &mut Ui, color: Color32, size: f32) -> egui::Response {
     resp
 }
 
-/// The header badge: a rounded accent tile with "ON" painted in it.
-pub fn logo_badge(ui: &mut Ui, p: &Palette) {
+/// The OpenNetLimit-rs logo: the orange gear and circuit emblem with "RS" and flow arrows.
+const LOGO_PNG: &[u8] = include_bytes!("../../assets/logo-128.png");
+
+/// The header badge: this port's own logo, loaded once into a texture.
+pub fn logo_badge(ui: &mut Ui, _p: &Palette) {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::click());
-    ui.painter().rect_filled(rect, CornerRadius::same(10), p.accent_soft);
-    ui.painter().circle_stroke(rect.center(), 16.0, Stroke::new(1.0, p.accent));
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        "ON",
-        egui::FontId::proportional(15.0),
-        p.accent,
+    let ctx = ui.ctx().clone();
+    let id = egui::Id::new("onl_logo_badge_texture");
+    let texture = match ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        Some(texture) => texture,
+        None => {
+            let image = image::load_from_memory(LOGO_PNG).expect("embedded logo.png").to_rgba8();
+            let size = [image.width() as usize, image.height() as usize];
+            let color = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+            let texture = ctx.load_texture("onl_logo_badge", color, egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
+            texture
+        }
+    };
+    ui.painter().image(
+        texture.id(),
+        rect,
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        Color32::WHITE,
     );
     let _ = resp;
 }
@@ -610,6 +623,7 @@ pub fn draw_status_bar(app: &mut crate::app::OnlApp, root: &mut Ui) {
     let mut toggle_updates = false;
     let mut diagnose = false;
     let mut open_update = false;
+    let mut toggle_pause = false;
     egui::Panel::bottom("onl_status_bar")
         .resizable(false)
         .frame(
@@ -671,9 +685,35 @@ pub fn draw_status_bar(app: &mut crate::app::OnlApp, root: &mut Ui) {
                     {
                         diagnose = true;
                     }
+                    // Pause / unpause filtering and the WinDivert driver, right beside Diagnostics.
+                    let paused = app.is_paused();
+                    let can_control = app.can_control_engine();
+                    let label = text(
+                        lang,
+                        if paused { "StatusBar_Resume" } else { "StatusBar_Pause" },
+                    );
+                    let hint = text(
+                        lang,
+                        if paused { "StatusBar_ResumeHint" } else { "StatusBar_PauseHint" },
+                    );
+                    if ui
+                        .add_enabled(can_control, compact_button(label))
+                        .on_hover_text(hint)
+                        .clicked()
+                    {
+                        toggle_pause = true;
+                    }
                 });
             });
         });
+    if toggle_pause {
+        app.engine_working = true;
+        if app.is_paused() {
+            app.send(Job::Resume);
+        } else {
+            app.send(Job::Pause { stay: app.stay_paused });
+        }
+    }
     if toggle_updates {
         app.toggle_updates();
     }

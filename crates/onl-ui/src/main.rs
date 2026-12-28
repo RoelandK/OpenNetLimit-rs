@@ -46,8 +46,14 @@ fn main() -> eframe::Result {
     // Crash log next to the settings, written whenever a panic happens.
     settings::install_panic_hook();
     // One window per user and elevation level; a second launch brings the first one to the front.
-    let Some(guard) = single_instance::acquire(win_ffi::is_admin()) else {
-        return Ok(());
+    // The documentation screenshot mode runs beside a normal window, so it skips the guard.
+    let guard = if std::env::var_os("OPENNETLIMIT_UI_SCREENSHOT").is_some() {
+        None
+    } else {
+        let Some(guard) = single_instance::acquire(win_ffi::is_admin()) else {
+            return Ok(());
+        };
+        Some(guard)
     };
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()

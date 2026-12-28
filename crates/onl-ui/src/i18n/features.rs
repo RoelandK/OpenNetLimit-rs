@@ -3,6 +3,30 @@
 
 pub static FEATURE_STRINGS: &[(&str, &str, &str, &str)] = &[
     (
+        "StatusBar_Pause",
+        "Pause",
+        "Pausar",
+        "暂停",
+    ),
+    (
+        "StatusBar_Resume",
+        "Resume",
+        "Reanudar",
+        "继续",
+    ),
+    (
+        "StatusBar_PauseHint",
+        "Pause: stop all bandwidth limits and filtering (unloads the WinDivert driver).",
+        "Pausar: detiene todos los límites de ancho de banda y el filtrado (descarga el controlador WinDivert).",
+        "暂停：停止所有带宽限制和过滤（卸载 WinDivert 驱动）。",
+    ),
+    (
+        "StatusBar_ResumeHint",
+        "Resume: re-enable all bandwidth limits and filtering (reloads the WinDivert driver).",
+        "Reanudar: vuelve a activar todos los límites de ancho de banda y el filtrado (recarga el controlador WinDivert).",
+        "继续：重新启用所有带宽限制和过滤（重新加载 WinDivert 驱动）。",
+    ),
+    (
         "Settings_UnsavedTitle",
         "Save settings?",
         "¿Guardar la configuración?",

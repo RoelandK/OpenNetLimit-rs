@@ -452,7 +452,7 @@ struct ScreenshotRun {
 }
 
 impl OnlApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, guard: Guard) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, guard: Option<Guard>) -> Self {
         let ctx = &cc.egui_ctx;
         ui::install_fonts(ctx);
 
@@ -614,7 +614,7 @@ impl OnlApp {
                 None
             },
             notice: None,
-            _single_instance: Some(guard),
+            _single_instance: guard,
             last_poll: now - Duration::from_secs(5),
             last_update_check: now,
             screenshot: std::env::var("OPENNETLIMIT_UI_SCREENSHOT")

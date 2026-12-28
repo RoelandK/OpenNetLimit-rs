@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/assets/logo.png" width="128" alt="OpenNetLimit-rs logo"></p>
+
 # OpenNetLimit-rs
 
 A Rust rewrite of [OpenNetLimit](https://github.com/SysAdminDoc/OpenNetLimit) 1.3.1: per-application
@@ -209,9 +211,10 @@ progress and diagnostics are slightly simplified. The full checklist is in
 
 OpenNetLimit-rs is based on [OpenNetLimit](https://github.com/SysAdminDoc/OpenNetLimit) by
 SysAdminDoc, released under the MIT License (Copyright (c) 2026 OpenNetLimit Contributors). The
-original is the base for the behaviour, rule engine semantics, JSON and pipe formats, desktop
-layout and the application icon. This port keeps the original copyright notice and adds its own in
-[`LICENSE`](LICENSE); both are covered by the MIT License.
+original is the base for the behaviour, rule engine semantics, JSON and pipe formats and desktop
+layout; the OpenNetLimit-rs logo and application icon are original to this port. This port keeps
+the original copyright notice and adds its own in [`LICENSE`](LICENSE); both are covered by the
+MIT License.
 
 WinDivert (Copyright (c) Basil "basil00", <https://github.com/basil00/WinDivert>) is dual-licensed
 under LGPL-3.0 or GPL-2.0 and is shipped unmodified in release packages. Rust crates used are
