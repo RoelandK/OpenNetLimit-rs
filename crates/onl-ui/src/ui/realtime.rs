@@ -48,6 +48,18 @@ struct ColumnWidths {
     block: f32,
 }
 
+/// The 4px rounded color stripe on the left of the Download and Upload cards.
+fn accent_bar(ui: &mut Ui, color: egui::Color32, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(4.0, height), egui::Sense::hover());
+    ui.painter().rect_filled(rect, egui::CornerRadius::same(2), color);
+}
+
+/// A short rounded line swatch for the chart legend, matching the plotted stroke.
+fn legend_swatch(ui: &mut Ui, color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 4.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, egui::CornerRadius::same(2), color);
+}
+
 fn column_widths(eff: &[f32; table_columns::COLUMN_COUNT]) -> ColumnWidths {
     ColumnWidths {
         expand: eff[table_columns::COL_EXPAND],
@@ -75,22 +87,42 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
     let mut open_pc = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        // Download
+        // Download: cyan accent bar, label and value, matching the download line and legend.
         ui.allocate_ui_with_layout(egui::vec2(card_w, 86.0), Layout::top_down(Align::Min), |ui| {
             ui.set_min_size(egui::vec2(card_w, 86.0));
             ui::card(&p).show(ui, |ui| {
-                eyebrow(ui, &p, &text(lang, "Metric_Download"));
-                ui.label(RichText::new(speed::format_rate(app.total_down, unit)).size(21.0).strong().color(p.download));
-                subtitle(ui, &p, &text(lang, "Metric_LiveTotal"));
+                ui.horizontal(|ui| {
+                    accent_bar(ui, p.download, 54.0);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(text(lang, "Metric_Download")).size(10.5).strong().color(p.download));
+                        ui.label(
+                            RichText::new(speed::format_rate(app.total_down, unit))
+                                .size(21.0)
+                                .strong()
+                                .color(p.download),
+                        );
+                        subtitle(ui, &p, &text(lang, "Metric_LiveTotal"));
+                    });
+                });
             });
         });
-        // Upload
+        // Upload: mint-green accent bar, label and value, like the upload line and legend.
         ui.allocate_ui_with_layout(egui::vec2(card_w, 86.0), Layout::top_down(Align::Min), |ui| {
             ui.set_min_size(egui::vec2(card_w, 86.0));
             ui::card(&p).show(ui, |ui| {
-                eyebrow(ui, &p, &text(lang, "Metric_Upload"));
-                ui.label(RichText::new(speed::format_rate(app.total_up, unit)).size(21.0).strong().color(p.upload));
-                subtitle(ui, &p, &text(lang, "Metric_LiveTotal"));
+                ui.horizontal(|ui| {
+                    accent_bar(ui, p.upload, 54.0);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(text(lang, "Metric_Upload")).size(10.5).strong().color(p.upload));
+                        ui.label(
+                            RichText::new(speed::format_rate(app.total_up, unit))
+                                .size(21.0)
+                                .strong()
+                                .color(p.upload),
+                        );
+                        subtitle(ui, &p, &text(lang, "Metric_LiveTotal"));
+                    });
+                });
             });
         });
         // Active applications
@@ -166,10 +198,10 @@ fn draw_chart(app: &OnlApp, ui: &mut Ui, height: f32) {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 eyebrow(ui, &p, &text(lang, "Chart_WindowLabel"));
                 ui.label(RichText::new(text(lang, "Chart_Upload")).size(11.0).color(p.muted));
-                ui::status_dot(ui, p.upload, 14.0);
-                ui.add_space(6.0);
+                legend_swatch(ui, p.upload);
+                ui.add_space(8.0);
                 ui.label(RichText::new(text(lang, "Chart_Download")).size(11.0).color(p.muted));
-                ui::status_dot(ui, p.download, 14.0);
+                legend_swatch(ui, p.download);
             });
         });
         let max_v = app

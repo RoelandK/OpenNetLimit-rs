@@ -34,6 +34,15 @@ cargo build --release --workspace
 
 Tests: **1110 passing** (`cargo test --workspace`).
 
+## Additions over the original C# app
+
+- MCP server (`onl mcp` stdio bridge and `POST /mcp` on the service), with its own auth rules and
+  `docs/mcp.md`.
+- *Pin list* overview freeze (the upstream 1.3.1 only has per-app *Pin to top* and remembered
+  sort column).
+- Pause / Resume quick button in the bottom status bar.
+- Original OpenNetLimit-rs logo and app icon (gear, circuit and flow-arrow emblem with "RS").
+
 ## Compatibility notes
 
 - JSON is camelCase; enums serialize as the original numeric values and accept names or numbers

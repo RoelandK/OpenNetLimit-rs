@@ -94,6 +94,50 @@ on first run.
 - **Local automation**: loopback REST API on `127.0.0.1:47719` (keyed mutations, remote access
   opt-in, optional HTTPS) and an MCP server for AI agents.
 
+## Additions compared with the original
+
+Compared with the original OpenNetLimit 1.1.0 (the upstream 1.3.1 additions ported here):
+
+- **Settings tab** — Display (theme, language, byte/bit speeds, text size, *Speeds on top*),
+  Engine pause/resume, Updates (with in-app install), History retention, Service connection,
+  Diagnostics, plus in-app editors for anti-cheat auto-pause, metered networks and backup/restore.
+- **Pinning and sorting** — right-click *Pin to top* per app, remembered column sort, and a
+  separate *Pin list* toggle that freezes the whole table order.
+- **Grouped apps** — one row per program with its processes, connections and sub-tasks nested
+  underneath, per-app icons and Windows file descriptions instead of a flat process list.
+- **Connection log tab** — recent allowed, blocked and Ask-mode waiting connections with search,
+  All/Blocked/Waiting filters, copy and clear-local.
+- **Rule profiles and automation** — profiles with automatic program/network triggers and their
+  own whole-PC limit, anti-cheat auto-pause watchlist, user-marked metered networks,
+  Ask-on-metered, backup/restore with preview and undo, PC-limit suggestion/check/follow-line,
+  quota reset day, forecast and active hours, and *Include programs it starts* family rules.
+- **More rule controls** — sectioned rule form, notes, traffic scope (all/internet/local), port
+  ranges and lists, multiple schedule stretches, per-process limits for host programs, *Leave out
+  of the whole-PC limit*, shared per-app limits, fair packet pacing and wire-size/scope-split
+  accounting.
+- **Domain rules and publisher checks** — DNS, TLS SNI and Windows ETW DNS names; Authenticode
+  publisher verification in Ask mode with updater wildcard suggestions.
+- **Feedback and polish** — undo toasts, over-limit notices, speed units/sizes everywhere, text
+  size, themes, tray tooltips/balloons, single-instance guard, crash log, connection close, rule
+  explain/missing, zip diagnostics, Event Log output, ACL-locked data folder, HTTPS REST listener
+  prefixes, Event Log, pipe restart backoff, driver signature status, Inno Setup setup executable,
+  and the new CLI commands (`rules explain/missing`, `profile`, `auto-pause`, `metered`,
+  `backup`/`restore`, `history`, `data remove`, `update [install]`, `virustotal-key`,
+  `pc-limit suggest/check`, `ask metered`, `pause --for`, `connections close`).
+
+Unique to this Rust port (not in any C# OpenNetLimit version):
+
+- **MCP server for AI agents** — `onl mcp` over stdio and `POST /mcp` on the service: 26 tools,
+  5 resources, 4 prompts, legacy and 2026-07-28 MCP revisions, loopback without a token and
+  API-key auth for other clients (see [`docs/mcp.md`](docs/mcp.md)).
+- **Pin list overview freeze** — freeze the whole app table's order on top of per-app pinning;
+  remembered per user in `process-list-pin.txt`.
+- **Status-bar Pause / Resume button** — one click beside *Diagnostics file* to stop all limits
+  and filtering (unloads WinDivert) or re-enable them, with tooltips explaining each.
+- **Own logo and app icon** — the OpenNetLimit-rs gear, circuit and flow-arrow emblem with "RS",
+  used in the app, tray, installer, favicon and docs; a single self-contained Rust build with no
+  .NET runtime needed.
+
 ## MCP and the CLI
 
 ```powershell

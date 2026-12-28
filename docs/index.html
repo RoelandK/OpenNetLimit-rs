@@ -81,7 +81,7 @@
     <div class="wrap">
       <p class="kicker">Features</p>
       <h2>What it does</h2>
-      <p class="section-lead">The port tracks OpenNetLimit 1.3.1, with a few additions on top (an MCP server and a pinnable overview). Everything runs on the local PC; nothing is sent anywhere unless you turn a lookup service on.</p>
+      <p class="section-lead">The port tracks OpenNetLimit 1.3.1, with additions on top (an MCP server, a pinned table order, a status-bar Pause/Resume button and more — listed below). Everything runs on the local PC; nothing is sent anywhere unless you turn a lookup service on.</p>
 
       <div class="feature-grid">
         <article class="feature">
@@ -132,6 +132,28 @@
           <h3>1.3.1 conveniences</h3>
           <p>Bytes or bits per second, KB/MB or KiB/MiB data caps, per-app icons and names, undo toasts, text size, a topmost speed window, tray balloons and a single-instance guard. A connection-log tab, in-app editors for profiles, anti-cheat auto-pause, metered networks, backup/restore, history retention and updates, power watch, zip diagnostics, HTTPS REST prefixes, Event Log output, a signature-expiry check and an Inno Setup installer round out the backport.</p>
         </article>
+      </div>
+
+      <div class="callout" id="additions">
+        <p><strong>New compared with the original OpenNetLimit 1.1.0 (the upstream 1.3.1 additions):</strong></p>
+        <ul class="plain-list">
+          <li><strong>Settings tab</strong> — section list with Display (theme, language, byte or bit speeds, text size, "Speeds on top" window), Engine pause/resume, Updates (with in-app install), History retention, Service connection, Diagnostics, plus in-app editors for anti-cheat auto-pause, metered networks and backup/restore.</li>
+          <li><strong>Pinning and sorting</strong> — right-click <em>Pin to top</em> per app (with a pin marker), remembered column sort, and a separate <em>Pin list</em> toggle that freezes the whole table order.</li>
+          <li><strong>Grouped apps</strong> — one row per program with its processes, connections and sub-tasks nested underneath, per-app icons and Windows file descriptions instead of a flat process list.</li>
+          <li><strong>Connection log tab</strong> — recent allowed, blocked and Ask-mode waiting connections with search, All/Blocked/Waiting filters, copy and clear-local.</li>
+          <li><strong>Rule profiles and automation</strong> — profiles with automatic program/network triggers and their own whole-PC limit, anti-cheat auto-pause watchlist, user-marked metered networks, Ask-on-metered, backup/restore with preview and undo, PC-limit suggestion/check/follow-line, quota reset day, forecast and active hours, and <strong>Include programs it starts</strong> family rules.</li>
+          <li><strong>More rule controls</strong> — sectioned rule form, notes, traffic scope (all / internet / local), port ranges and lists, multiple schedule stretches per day, per-process limits for host programs, <em>Leave out of the whole-PC limit</em>, and shared per-app limits with fair packet pacing and wire-size/scope-split accounting.</li>
+          <li><strong>Domain rules that keep working</strong> — DNS lookups, TLS SNI host names and Windows ETW DNS events when running as Administrator; Ask mode verifies Authenticode publishers and can suggest updater wildcard rules.</li>
+          <li><strong>Feedback and polish</strong> — undo toasts, over-limit notices, row icons, speed units/sizes everywhere, text size, light/dark themes, tray tooltips and balloons, single-instance guard, crash log, connection close, rule explain/missing, zip diagnostics.</li>
+          <li><strong>Service and CLI</strong> — ACL-locked data folder, Program Files install with Inno Setup setup executable, Event Log output, pipe restart backoff, Host/Origin checks, HTTPS REST listener prefixes, HTTPS-only webhooks, driver signature status, and new CLI commands (<code>rules explain/missing</code>, <code>profile</code>, <code>auto-pause</code>, <code>metered</code>, <code>backup</code>/<code>restore</code>, <code>history</code>, <code>data remove</code>, <code>update [install]</code>, <code>virustotal-key</code>, <code>pc-limit suggest/check</code>, <code>ask metered</code>, <code>pause --for</code>, <code>connections close</code>).</li>
+        </ul>
+        <p><strong>Additions unique to this Rust port (not in any C# OpenNetLimit version):</strong></p>
+        <ul class="plain-list">
+          <li><strong>MCP server for AI agents</strong> — <code>onl mcp</code> over stdio and <code>POST /mcp</code> on the service (26 tools, 5 resources, 4 prompts, legacy and 2026-07-28 MCP revisions, loopback without a token and API-key auth for other clients). Details in the <a href="mcp.md">MCP guide</a>.</li>
+          <li><strong>Pin list overview freeze</strong> — freeze the whole app table's order on top of per-app pinning; remembered per user in <code>process-list-pin.txt</code>.</li>
+          <li><strong>Status-bar Pause / Resume button</strong> — one click beside Diagnostics to stop all limits and filtering (unloads WinDivert) or re-enable them.</li>
+          <li><strong>Own logo and app icon</strong> — the OpenNetLimit-rs gear, circuit and flow-arrow emblem with "RS", used in the app, tray, installer, favicon and docs, and a single self-contained Rust binary with no .NET runtime needed.</li>
+        </ul>
       </div>
     </div>
   </section>
