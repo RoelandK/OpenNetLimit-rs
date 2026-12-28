@@ -118,6 +118,8 @@ pub enum Job {
     QualitySave { change: QualitySettingsChange },
     SpeedTestStart,
     LatencyHistory { id: u64, hours: i32 },
+    NewAppAlertsRead,
+    NewAppAlertsSave { enabled: bool },
     Ports,
     HistoryRetentionRead { id: u64 },
     SaveHistoryRetention { id: u64, change: HistoryRetentionChange },
@@ -176,6 +178,8 @@ pub enum Event {
         buckets: Option<Vec<LatencyBucket>>,
         error: Option<String>,
     },
+    NewAppAlerts { status: Option<NewAppAlertsStatus>, error: Option<String> },
+    NewAppAlertsSaved { reply: Option<String> },
     Ports { rows: Option<Vec<crate::port_lookup::PortRow>>, error: Option<String> },
     HistoryRetentionRead { id: u64, reply: Option<String> },
     HistoryRetentionSaved { id: u64, reply: Option<String> },
@@ -439,6 +443,8 @@ impl Worker {
             Job::QualitySave { change } => self.handle_quality_save(change),
             Job::SpeedTestStart => self.handle_speed_test_start(),
             Job::LatencyHistory { id, hours } => self.handle_latency_history(id, hours),
+            Job::NewAppAlertsRead => self.handle_new_app_alerts_read(),
+            Job::NewAppAlertsSave { enabled } => self.handle_new_app_alerts_save(enabled),
             Job::Ports => self.handle_ports(),
             Job::HistoryRetentionRead { id } => self.handle_history_retention_read(id),
             Job::SaveHistoryRetention { id, change } => self.handle_history_retention_save(id, change),
@@ -1114,6 +1120,28 @@ impl Worker {
             },
         };
         self.emit(Event::LatencyHistory { id, buckets, error });
+    }
+
+    fn handle_new_app_alerts_read(&mut self) {
+        let (status, error) = match self.command("NEW_APP_ALERTS") {
+            None => (None, Some(text(self.lang, "Settings_NewAppAlertsFailed").to_string())),
+            Some(raw) => match serde_json::from_str::<NewAppAlertsStatus>(&raw) {
+                Ok(status) => (Some(status), None),
+                Err(_) => {
+                    let detail = actions::error_msg(Some(&raw))
+                        .map(|msg| msg.resolve(self.lang))
+                        .unwrap_or_else(|| text(self.lang, "Settings_NewAppAlertsFailed").to_string());
+                    (None, Some(detail))
+                }
+            },
+        };
+        self.emit(Event::NewAppAlerts { status, error });
+    }
+
+    fn handle_new_app_alerts_save(&mut self, enabled: bool) {
+        let payload = serde_json::json!({ "enabled": enabled }).to_string();
+        let reply = self.command(&format!("SET_NEW_APP_ALERTS {payload}"));
+        self.emit(Event::NewAppAlertsSaved { reply });
     }
 
     fn handle_ports(&mut self) {

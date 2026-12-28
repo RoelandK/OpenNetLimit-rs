@@ -14,8 +14,8 @@ use crate::util::{
 use onl_core::ipc::{CONNECTION_NOT_OPEN, RULE_NOT_FOUND};
 use onl_core::models::{
     AutoPauseConfig, BandwidthAlertRule, BandwidthRule, ConnectionHistoryQuery, HistoryRetentionChange,
-    HostHistoryQuery, MeteredNetworks, OpenConnection, QualitySettingsChange, WholePcLimit,
-    WholePcLimitChange,
+    HostHistoryQuery, MeteredNetworks, OpenConnection, QualitySettingsChange,
+    WholePcLimit, WholePcLimitChange,
 };
 use onl_core::normalize_process_name;
 use std::collections::HashMap;
@@ -213,6 +213,12 @@ impl RestApiRouter {
             ("GET", "/api/v1/hosts") => return self.get_hosts(&query),
             ("GET", "/api/v1/quality") => {
                 return RestApiResponse::json(200, &self.backend.quality());
+            }
+            ("GET", "/api/v1/alerts/new-apps") => {
+                return RestApiResponse::json(200, &self.backend.new_app_alerts());
+            }
+            ("PUT", "/api/v1/alerts/new-apps") => {
+                return self.set_new_app_alerts(&request.body);
             }
             ("PUT", "/api/v1/quality") => return self.set_quality(&request.body),
             ("GET", "/api/v1/quality/latency") => return self.get_latency_history(&query),
@@ -524,6 +530,17 @@ impl RestApiRouter {
         .normalized();
         match self.backend.connection_history(history_query) {
             Ok(events) => RestApiResponse::json(200, &events),
+            Err(e) => error_response(e),
+        }
+    }
+
+    fn set_new_app_alerts(&self, body: &str) -> RestApiResponse {
+        let enabled = match crate::backend::parse_new_app_alerts_request(body) {
+            Ok(enabled) => enabled,
+            Err(error) => return RestApiResponse::error(400, error),
+        };
+        match self.backend.set_new_app_alerts(enabled) {
+            Ok(status) => RestApiResponse::json(200, &status),
             Err(e) => error_response(e),
         }
     }

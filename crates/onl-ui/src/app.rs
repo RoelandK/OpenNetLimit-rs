@@ -3,6 +3,7 @@
 use crate::app_info::AppInfoCache;
 use crate::engine_pause::paused_detail;
 use crate::history::{self, HistoryEntry, ALL_PROCESSES};
+use crate::hotkeys::{HotkeyAction, HotkeysConfig};
 use crate::localization::{format as tr, text, Lang};
 use crate::power_watch::TransferPowerWatch;
 use crate::process_pins::ProcessPins;
@@ -384,6 +385,19 @@ pub struct OnlApp {
     pub latency_req_id: u64,
     pub latency_loaded_span: Option<history::HistorySpan>,
     pub latency_error: Option<String>,
+    /// New-app alerts status (toggle and recent first connections).
+    pub new_app_status: Option<NewAppAlertsStatus>,
+    pub new_app_pending: bool,
+    pub new_app_saving: bool,
+    pub new_app_message: Option<(String, bool)>,
+    pub seen_new_app_ids: HashSet<Uuid>,
+    pub new_app_initialized: bool,
+    /// The global shortcut editor on the Settings tab.
+    pub hotkey_pause_text: String,
+    pub hotkey_show_text: String,
+    pub hotkey_speeds_text: String,
+    pub hotkey_message: Option<(String, bool)>,
+    pub hotkey_errors: Vec<String>,
     /// The "Which process is using a port?" lookup dialog.
     pub port_lookup: crate::port_lookup::PortLookupState,
 
@@ -506,7 +520,11 @@ impl OnlApp {
         let (sort_column, sort_dir) = crate::process_sort::load()
             .unwrap_or((SortColumn::Download, SortDirection::Descending));
         let worker_handle = worker::spawn();
+        let hotkeys = HotkeysConfig::load();
         let tray = crate::tray::Tray::start(worker_handle.tx.clone());
+        if let Some(tray) = &tray {
+            tray.set_hotkeys(hotkeys.clone());
+        }
         // A copy launched as administrator takes over a power watch from the window it replaces.
         let hand_over = crate::ui::power_watch_ui::arguments_hand_over();
         let mut power_watch = TransferPowerWatch::for_main_window();
@@ -609,6 +627,17 @@ impl OnlApp {
             latency_req_id: 0,
             latency_loaded_span: None,
             latency_error: None,
+            new_app_status: None,
+            new_app_pending: false,
+            new_app_saving: false,
+            new_app_message: None,
+            seen_new_app_ids: HashSet::new(),
+            new_app_initialized: false,
+            hotkey_pause_text: hotkeys.text(HotkeyAction::PauseResume),
+            hotkey_show_text: hotkeys.text(HotkeyAction::ShowWindow),
+            hotkey_speeds_text: hotkeys.text(HotkeyAction::SpeedsOnTop),
+            hotkey_message: None,
+            hotkey_errors: Vec::new(),
             port_lookup: crate::port_lookup::PortLookupState::default(),
             diagnostics_message: None,
             diagnostics_detail: None,
@@ -930,6 +959,99 @@ impl OnlApp {
         self.send(Job::LatencyHistory { id: self.latency_req_id, hours });
     }
 
+    pub fn request_new_app_alerts(&mut self) {
+        if self.new_app_pending {
+            return;
+        }
+        self.new_app_pending = true;
+        self.send(Job::NewAppAlertsRead);
+    }
+
+    fn apply_new_app_alerts_status(&mut self, status: NewAppAlertsStatus) {
+        if self.new_app_initialized {
+            let mut fresh: Vec<NewAppEvent> = status
+                .events
+                .iter()
+                .filter(|event| !self.seen_new_app_ids.contains(&event.id))
+                .cloned()
+                .collect();
+            fresh.sort_by_key(|event| event.first_seen_at);
+            if status.enabled {
+                for event in fresh {
+                    let body = if event.process_name.trim().is_empty() {
+                        event.message.clone()
+                    } else {
+                        tr(self.lang, "Alert_NewAppBody", &[&event.process_name])
+                    };
+                    if !body.trim().is_empty() {
+                        self.set_notice(Notice {
+                            title: text(self.lang, "Alert_NewAppTitle"),
+                            body,
+                            warning: false,
+                            shown_at: Instant::now(),
+                        });
+                    }
+                }
+            }
+        }
+        for event in &status.events {
+            self.seen_new_app_ids.insert(event.id);
+        }
+        self.new_app_initialized = true;
+        self.new_app_status = Some(status);
+    }
+
+    pub fn save_new_app_alerts(&mut self, enabled: bool) {
+        if self.new_app_saving {
+            return;
+        }
+        self.new_app_saving = true;
+        self.new_app_message = None;
+        if let Some(status) = &mut self.new_app_status {
+            status.enabled = enabled;
+        }
+        self.send(Job::NewAppAlertsSave { enabled });
+    }
+
+    pub fn save_hotkeys(&mut self) {
+        let mut config = HotkeysConfig::default();
+        let entries = [
+            (HotkeyAction::PauseResume, self.hotkey_pause_text.as_str()),
+            (HotkeyAction::ShowWindow, self.hotkey_show_text.as_str()),
+            (HotkeyAction::SpeedsOnTop, self.hotkey_speeds_text.as_str()),
+        ];
+        for (action, value) in entries {
+            if config.set_text(action, value).is_err() {
+                self.hotkey_message = Some((text(self.lang, "Settings_ShortcutsInvalid").to_string(), true));
+                return;
+            }
+        }
+        if let Err(error) = config.save() {
+            self.hotkey_message = Some((
+                tr(self.lang, "Settings_ShortcutsFailed", &[&error]),
+                true,
+            ));
+            return;
+        }
+        self.hotkey_pause_text = config.text(HotkeyAction::PauseResume);
+        self.hotkey_show_text = config.text(HotkeyAction::ShowWindow);
+        self.hotkey_speeds_text = config.text(HotkeyAction::SpeedsOnTop);
+        self.hotkey_message = Some((text(self.lang, "Settings_ShortcutsSaved").to_string(), false));
+        self.hotkey_errors.clear();
+        if let Some(tray) = &self.tray {
+            tray.set_hotkeys(config);
+        }
+    }
+
+    pub fn reset_hotkeys_to_defaults(&mut self) {
+        let defaults = HotkeysConfig::default();
+        self.hotkey_pause_text = defaults.text(HotkeyAction::PauseResume);
+        self.hotkey_show_text = defaults.text(HotkeyAction::ShowWindow);
+        self.hotkey_speeds_text = defaults.text(HotkeyAction::SpeedsOnTop);
+        self.hotkey_message = None;
+        self.hotkey_errors.clear();
+    }
+
     pub fn request_connection_tab(&mut self) {
         if self.connection_log_view == crate::connection_log::ConnectionLogView::Hosts {
             self.request_host_history();
@@ -1173,6 +1295,7 @@ impl OnlApp {
                 self.request_service_management();
                 self.request_profiles();
                 self.request_quality();
+                self.request_new_app_alerts();
             }
             Tab::ConnectionLog => self.request_connection_tab(),
             _ => {}
@@ -1316,6 +1439,12 @@ impl OnlApp {
                     self.latency_buckets.clear();
                     self.latency_pending = false;
                     self.latency_loaded_span = None;
+                    self.new_app_status = None;
+                    self.new_app_pending = false;
+                    self.new_app_saving = false;
+                    self.new_app_message = None;
+                    self.new_app_initialized = false;
+                    self.seen_new_app_ids.clear();
                 } else {
                     // Switching between the real service and the demo backend (or changing which
                     // kind of demo mode is active) makes every list stale: drop it and reload.
@@ -1426,6 +1555,39 @@ impl OnlApp {
                         self.latency_error = None;
                     }
                     None => self.latency_error = error,
+                }
+            }
+            Event::NewAppAlerts { status, error } => {
+                self.new_app_pending = false;
+                match status {
+                    Some(status) => self.apply_new_app_alerts_status(status),
+                    None => {
+                        self.new_app_message = Some((
+                            error.unwrap_or_else(|| text(self.lang, "Settings_NewAppAlertsFailed").to_string()),
+                            true,
+                        ));
+                    }
+                }
+            }
+            Event::NewAppAlertsSaved { reply } => {
+                self.new_app_saving = false;
+                match reply
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<NewAppAlertsStatus>(raw).ok())
+                {
+                    Some(status) => {
+                        self.apply_new_app_alerts_status(status);
+                        self.new_app_message = Some((text(self.lang, "Settings_NewAppAlertsSaved").to_string(), false));
+                    }
+                    None => {
+                        let detail = reply
+                            .as_deref()
+                            .and_then(|raw| crate::actions::error_msg(Some(raw)))
+                            .map(|msg| msg.resolve(self.lang))
+                            .unwrap_or_else(|| text(self.lang, "Settings_NewAppAlertsFailed").to_string());
+                        self.new_app_message = Some((detail, true));
+                        self.request_new_app_alerts();
+                    }
                 }
             }
             Event::Ports { rows, error } => {
@@ -1677,6 +1839,12 @@ impl OnlApp {
         self.latency_req_id = self.latency_req_id.wrapping_add(1);
         self.latency_loaded_span = None;
         self.latency_error = None;
+        self.new_app_status = None;
+        self.new_app_pending = false;
+        self.new_app_saving = false;
+        self.new_app_message = None;
+        self.new_app_initialized = false;
+        self.seen_new_app_ids.clear();
         self.history_retention = None;
         self.history_retention_draft = None;
         self.history_retention_pending = false;
@@ -1700,6 +1868,7 @@ impl OnlApp {
             self.history_retention_draft = self.history_retention_current();
             self.request_history_retention();
             self.request_quality();
+            self.request_new_app_alerts();
         }
         if self.tab == Tab::Settings {
             self.request_service_management();
@@ -1933,7 +2102,12 @@ impl eframe::App for OnlApp {
 
         // Tray icon: refresh its tooltip and menu labels from the latest poll.
         if let Some(tray) = &self.tray {
-            if tray.take_speed_window_toggle() {
+            let toggled = tray.take_speed_window_toggle();
+            let hotkey_errors = tray.take_hotkey_errors();
+            if !hotkey_errors.is_empty() {
+                self.hotkey_errors = hotkey_errors;
+            }
+            if toggled {
                 let open = !self.speed_window_open;
                 self.set_speed_window_open(open);
                 self.settings_draft.speed_window_open = open;
@@ -1956,6 +2130,9 @@ impl eframe::App for OnlApp {
         if now.duration_since(self.last_poll) >= Duration::from_millis(1000) {
             self.last_poll = now;
             self.send_poll();
+            if self.poll_no % 2 == 0 {
+                self.request_new_app_alerts();
+            }
             if self.tab == Tab::ConnectionLog {
                 self.request_connection_tab();
             }

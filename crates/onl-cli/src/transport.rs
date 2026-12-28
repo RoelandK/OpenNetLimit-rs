@@ -399,6 +399,9 @@ pub fn try_map_to_pipe_command(
             if eq_path(path, "/api/v1/quotas") {
                 return Some("QUOTAS".into());
             }
+            if eq_path(path, "/api/v1/alerts/new-apps") {
+                return Some("NEW_APP_ALERTS".into());
+            }
             if eq_path(path, "/api/v1/alerts/events") {
                 return Some("ALERT_EVENTS".into());
             }
@@ -592,6 +595,9 @@ pub fn try_map_to_pipe_command(
             }
             if eq_path(path, "/api/v1/quality") {
                 return Some(format!("SET_QUALITY {}", compact_json(json_body)));
+            }
+            if eq_path(path, "/api/v1/alerts/new-apps") {
+                return Some(format!("SET_NEW_APP_ALERTS {}", compact_json(json_body)));
             }
             None
         }
@@ -1143,6 +1149,11 @@ mod tests {
         assert_eq!(
             map(HttpMethod::Put, "/api/v1/quality", Some(r#"{"pingTarget":"8.8.4.4"}"#)).as_deref(),
             Some(r#"SET_QUALITY {"pingTarget":"8.8.4.4"}"#)
+        );
+        assert_eq!(map(HttpMethod::Get, "/api/v1/alerts/new-apps", None).as_deref(), Some("NEW_APP_ALERTS"));
+        assert_eq!(
+            map(HttpMethod::Put, "/api/v1/alerts/new-apps", Some(r#"{"enabled":false}"#)).as_deref(),
+            Some(r#"SET_NEW_APP_ALERTS {"enabled":false}"#)
         );
         assert_eq!(map(HttpMethod::Get, "/api/v1/ports", None).as_deref(), Some("PORTS"));
         assert_eq!(map(HttpMethod::Get, "/api/v1/ports?port=443", None).as_deref(), Some("PORTS 443"));

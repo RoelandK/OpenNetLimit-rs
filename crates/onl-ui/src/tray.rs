@@ -9,6 +9,7 @@
 //! Show, and sends Pause/Resume jobs straight to the backend worker. The UI thread only pushes
 //! fresh menu labels and tooltip text through `Tray::set_state`.
 
+use crate::hotkeys::{HotkeyAction, HotkeysConfig};
 use crate::process_view::ProcessRow;
 use crate::worker::Job;
 use onl_core::models::WholePcLimit;
@@ -64,6 +65,10 @@ struct TrayShared {
     toggle_speed_window: std::sync::atomic::AtomicBool,
     /// A pending balloon notification: (title, body, warning).
     balloon: Mutex<Option<(String, String, bool)>>,
+    /// Global keyboard shortcuts wanted by the UI; the tray thread registers them.
+    hotkeys: Mutex<HotkeysConfig>,
+    /// Shortcuts Windows refused (usually because another program already owns them).
+    hotkey_errors: Mutex<Vec<String>>,
 }
 
 /// The tray icon owned by the app. Dropping it removes the icon and stops its message thread.
@@ -93,6 +98,8 @@ impl Tray {
                 jobs: Mutex::new(jobs),
                 toggle_speed_window: std::sync::atomic::AtomicBool::new(false),
                 balloon: Mutex::new(None),
+                hotkeys: Mutex::new(HotkeysConfig::default()),
+                hotkey_errors: Mutex::new(Vec::new()),
             });
             let for_thread = shared.clone();
             let thread = std::thread::Builder::new()
@@ -124,6 +131,24 @@ impl Tray {
     /// Returns true once after the tray menu's "Speeds on top" item was clicked.
     pub fn take_speed_window_toggle(&self) -> bool {
         self.shared.toggle_speed_window.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Replaces the global shortcuts and asks the tray thread to register them.
+    pub fn set_hotkeys(&self, config: HotkeysConfig) {
+        if let Ok(mut slot) = self.shared.hotkeys.lock() {
+            *slot = config;
+        }
+        #[cfg(windows)]
+        imp::reregister_hotkeys(&self.shared);
+    }
+
+    /// Windows refusals from the last registration attempt, if any. Cleared by reading.
+    pub fn take_hotkey_errors(&self) -> Vec<String> {
+        self.shared
+            .hotkey_errors
+            .lock()
+            .map(|mut errors| std::mem::take(&mut *errors))
+            .unwrap_or_default()
     }
 
     /// Shows a tray balloon notification (when alerts fire or the engine stops).
@@ -217,6 +242,7 @@ pub fn fit_tooltip(text: &str) -> String {
 #[cfg(windows)]
 mod imp {
     use super::{TrayMenuState, TrayShared};
+    use crate::hotkeys::HotkeyAction;
     use crate::worker::Job;
     use std::ffi::c_void;
     use std::ptr;
@@ -239,6 +265,8 @@ mod imp {
     const WM_TRAY: u32 = WM_APP + 1;
     const WM_TRAY_REFRESH: u32 = WM_APP + 2;
     const WM_TRAY_BALLOON: u32 = WM_APP + 3;
+    const WM_TRAY_HOTKEYS: u32 = WM_APP + 4;
+    const WM_HOTKEY: u32 = 0x0312;
     const WM_LBUTTONUP: u32 = 0x0202;
     const WM_LBUTTONDBLCLK: u32 = 0x0203;
     const WM_RBUTTONUP: u32 = 0x0205;
@@ -452,6 +480,43 @@ mod imp {
         fn DestroyIcon(icon: Hicon) -> i32;
         fn SendMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
         fn GetSystemMetrics(index: i32) -> i32;
+        fn RegisterHotKey(hwnd: Hwnd, id: i32, modifiers: u32, vk: u32) -> i32;
+        fn UnregisterHotKey(hwnd: Hwnd, id: i32) -> i32;
+    }
+
+    unsafe fn register_hotkeys(hwnd: Hwnd, shared: &TrayShared) {
+        let config = shared
+            .hotkeys
+            .lock()
+            .map(|config| config.clone())
+            .unwrap_or_default();
+        for action in HotkeyAction::ALL {
+            UnregisterHotKey(hwnd, action.id());
+        }
+        let mut errors = Vec::new();
+        for action in HotkeyAction::ALL {
+            if let Some(spec) = config.spec(action) {
+                if RegisterHotKey(hwnd, action.id(), spec.modifiers(), spec.vk) == 0 {
+                    errors.push(format!(
+                        "{} could not be registered; another program may already use it.",
+                        spec.format()
+                    ));
+                }
+            }
+        }
+        if let Ok(mut slot) = shared.hotkey_errors.lock() {
+            *slot = errors;
+        }
+    }
+
+    /// Asks the tray thread to register the shortcuts stored in `shared.hotkeys`.
+    pub fn reregister_hotkeys(shared: &TrayShared) {
+        let hwnd = shared.hwnd.load(Ordering::SeqCst);
+        if hwnd != 0 {
+            unsafe {
+                PostMessageW(hwnd, WM_TRAY_HOTKEYS, 0, 0);
+            }
+        }
     }
 
     #[link(name = "kernel32")]
@@ -768,6 +833,25 @@ mod imp {
                 }
                 0
             }
+            WM_TRAY_HOTKEYS => {
+                if let Some(shared) = GLOBAL.get() {
+                    register_hotkeys(hwnd, shared);
+                }
+                0
+            }
+            WM_HOTKEY => {
+                if let Some(shared) = GLOBAL.get() {
+                    match wparam as i32 {
+                        1 => toggle_pause(shared),
+                        2 => restore_window(shared),
+                        3 => {
+                            shared.toggle_speed_window.store(true, Ordering::SeqCst);
+                        }
+                        _ => {}
+                    }
+                }
+                0
+            }
             WM_CLOSE => {
                 DestroyWindow(hwnd);
                 0
@@ -840,6 +924,7 @@ mod imp {
                 shared.hwnd.store(0, Ordering::SeqCst);
                 return;
             }
+            register_hotkeys(hwnd, &shared);
 
             // Pump messages, waking five times a second to watch the main window for minimize.
             let mut icons_applied = false;
@@ -854,6 +939,9 @@ mod imp {
                 }
                 watch_main_window(&shared, small_icon, big_icon, &mut icons_applied);
                 MsgWaitForMultipleObjects(0, ptr::null(), 0, 200, QS_ALLINPUT);
+            }
+            for action in HotkeyAction::ALL {
+                UnregisterHotKey(hwnd, action.id());
             }
             Shell_NotifyIconW(NIM_DELETE, &mut data);
             for handle in [tray_icon, small_icon, big_icon] {

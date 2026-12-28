@@ -17,10 +17,11 @@ use onl_core::models::{
     AskAnswer, AskChoice, AskStatus, AutoPauseConfig, BandwidthAlertEvent, BandwidthAlertRule,
     BandwidthRule, ConnectionHistoryEvent, ConnectionHistoryQuery, GeoIpInfo, GeoIpStatus,
     HistoryRetention, HistoryRetentionChange, HistoryRetentionStatus, HostHistoryQuery,
-    HostUsageEntry, LatencyBucket, MeteredNetworks, NetworkState, OpenConnection, PcLimitSuggestion,
-    PluginManifest, ProcessTrafficInfo, ProcessVerificationInfo, ProcessVerificationStatus,
-    ProfileChoice, ProfileChooser, ProfilesSnapshot, ProfilesState, ProfileTriggers, QualitySettingsChange,
-    QualityStatus, RestoreResult, TrafficSnapshot, WholePcLimit, WholePcLimitChange,
+    HostUsageEntry, LatencyBucket, MeteredNetworks, NetworkState, NewAppAlertsStatus,
+    OpenConnection, PcLimitSuggestion, PluginManifest, ProcessTrafficInfo,
+    ProcessVerificationInfo, ProcessVerificationStatus, ProfileChoice, ProfileChooser,
+    ProfilesSnapshot, ProfilesState, ProfileTriggers, QualitySettingsChange, QualityStatus,
+    RestoreResult, TrafficSnapshot, WholePcLimit, WholePcLimitChange,
 };
 use onl_engine::monitoring::ConnectionLogEntry;
 use onl_engine::rules::QuotaState;
@@ -411,6 +412,14 @@ pub trait ServiceBackend: Send + Sync {
         Err(BackendError::unavailable("speed test unavailable"))
     }
 
+    // ---- New-app alerts ----
+    fn new_app_alerts(&self) -> NewAppAlertsStatus {
+        NewAppAlertsStatus::default()
+    }
+    fn set_new_app_alerts(&self, _enabled: bool) -> Result<NewAppAlertsStatus, BackendError> {
+        Err(BackendError::unavailable("notification settings unavailable"))
+    }
+
     /// Why changes to rules, alerts and the whole-PC limit are refused, or `None`.
     fn changes_refused(&self) -> Option<String> {
         None
@@ -464,6 +473,11 @@ pub trait ServiceBackend: Send + Sync {
             "RUN_SPEED_TEST" => {
                 let started = self.run_speed_test()?;
                 to_json(&serde_json::json!({ "started": started }))
+            }
+            "NEW_APP_ALERTS" => to_json(&self.new_app_alerts()),
+            "SET_NEW_APP_ALERTS" => {
+                let enabled = parse_new_app_alerts_request(payload).map_err(BackendError::invalid)?;
+                to_json(&self.set_new_app_alerts(enabled)?)
             }
             "EXPORT_RULES" => {
                 let exported = self.export_rules()?;
@@ -1146,6 +1160,16 @@ pub(crate) fn parse_host_history_query(payload: &str) -> Result<HostHistoryQuery
     Err("host history query must be JSON or a number of days".to_string())
 }
 
+/// Parses `{"enabled": bool}` for the new-app alerts toggle.
+pub(crate) fn parse_new_app_alerts_request(payload: &str) -> Result<bool, String> {
+    let value: serde_json::Value = serde_json::from_str(payload.trim())
+        .map_err(|e| format!("invalid notification settings: {e}"))?;
+    value
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .ok_or_else(|| "give {\"enabled\": true} or {\"enabled\": false}".to_string())
+}
+
 /// Parses a `LATENCY_HISTORY` payload: empty or a number of hours, or `{"hours": N}`.
 pub(crate) fn parse_latency_hours(payload: &str) -> Result<i32, String> {
     let trimmed = payload.trim();
@@ -1303,6 +1327,7 @@ pub struct InMemoryBackend {
     auto_pause: RwLock<AutoPauseConfig>,
     metered_networks: RwLock<MeteredNetworks>,
     ask_when_metered: AtomicBool,
+    new_app_alerts: RwLock<NewAppAlertsStatus>,
     virus_total_keys: RwLock<Option<Arc<VirusTotalKeySettings>>>,
 }
 
@@ -1344,6 +1369,7 @@ impl InMemoryBackend {
             auto_pause: RwLock::new(AutoPauseConfig::default()),
             metered_networks: RwLock::new(MeteredNetworks::default()),
             ask_when_metered: AtomicBool::new(false),
+            new_app_alerts: RwLock::new(NewAppAlertsStatus::default()),
             virus_total_keys: RwLock::new(None),
         }
     }
@@ -1460,6 +1486,16 @@ impl InMemoryBackend {
 }
 
 impl ServiceBackend for InMemoryBackend {
+    fn new_app_alerts(&self) -> NewAppAlertsStatus {
+        self.new_app_alerts.read().clone()
+    }
+
+    fn set_new_app_alerts(&self, enabled: bool) -> Result<NewAppAlertsStatus, BackendError> {
+        let mut status = self.new_app_alerts.write();
+        status.enabled = enabled;
+        Ok(status.clone())
+    }
+
     fn diagnostics(&self) -> DiagnosticInfo {
         let mut diag = self.diagnostics.read().clone();
         let profiles = self.profiles.read().clone();

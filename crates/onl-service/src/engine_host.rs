@@ -26,8 +26,9 @@ use onl_core::models::{
     AskAnswer, AskChoice, AskStatus, AutoPauseConfig, BandwidthAlertEvent, BandwidthAlertRule,
     BandwidthRule, ConnectionEventRecord, ConnectionFlowRecord, ConnectionHistoryEvent,
     ConnectionHistoryQuery, GeoIpInfo, HistoryRetention, HistoryRetentionChange,
-    HistoryRetentionStatus, HostHistoryQuery, HostUsageEntry, LatencyBucket, LatencySummary,
-    MeteredNetworks, NetworkState, OpenConnection, PcLimitSuggestion, ProcessTrafficInfo,
+    HistoryRetentionStatus, HostHistoryQuery, HostUsageEntry, KnownApp, KnownAppsFile,
+    LatencyBucket, LatencySummary, MeteredNetworks, NetworkState, NewAppAlertsStatus,
+    NewAppEvent, OpenConnection, PcLimitSuggestion, ProcessTrafficInfo,
     ProcessVerificationInfo, ProfileChoice, ProfileChooser, ProfileTriggers, ProfilesSnapshot,
     ProfilesState, QualitySettings, QualitySettingsChange, QualityStatus, RestoreResult,
     SpeedTestResult, TrafficSnapshot, WholePcLimit, WholePcLimitChange,
@@ -47,6 +48,7 @@ use onl_engine::rules::{
     RuleEngine, RuleReconciler,
 };
 use parking_lot::{Mutex, RwLock};
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -104,6 +106,11 @@ pub struct EngineHost {
     latency_thread_started: AtomicBool,
     speed_test_running: Arc<AtomicBool>,
     speed_test_latest: Arc<Mutex<Option<SpeedTestResult>>>,
+    /// Apps already seen online, the first-run seeding flag, and the informational alerts.
+    known_apps: Mutex<HashMap<String, KnownApp>>,
+    new_apps_seeded: AtomicBool,
+    new_app_events: Mutex<VecDeque<NewAppEvent>>,
+    new_app_alerts: RwLock<bool>,
     plugin_manager: Arc<PluginManager>,
     verifier: Arc<VirusTotalVerifier>,
     virus_total_options: VirusTotalOptions,
@@ -276,6 +283,8 @@ impl EngineHost {
         let quality = load_quality_settings(&data_dir.join("quality.json"));
         let ping_target = Arc::new(PingTargetState::new());
         ping_target.apply_settings(&quality);
+        let (known_apps, new_apps_seeded) = load_known_apps(&data_dir.join("known-apps.json"));
+        let new_app_alerts = load_new_app_alerts(&data_dir.join("notifications.json"));
         let line_follower = LineFollower::new(rate_limiter.clone(), traffic_monitor.clone(), {
             let interceptor = interceptor.clone();
             move || interceptor.is_running()
@@ -317,6 +326,10 @@ impl EngineHost {
             latency_thread_started: AtomicBool::new(false),
             speed_test_running: Arc::new(AtomicBool::new(false)),
             speed_test_latest: Arc::new(Mutex::new(None)),
+            known_apps: Mutex::new(known_apps),
+            new_apps_seeded: AtomicBool::new(new_apps_seeded),
+            new_app_events: Mutex::new(VecDeque::new()),
+            new_app_alerts: RwLock::new(new_app_alerts),
             plugin_manager,
             verifier,
             virus_total_options,
@@ -1086,6 +1099,122 @@ impl EngineHost {
         Ok(true)
     }
 
+    /// Sees which apps moved internet traffic for the first time and announces each once when
+    /// alerts are on. The first run seeds silently from current processes and app history.
+    fn detect_new_apps(&self) {
+        if !self.new_apps_seeded.load(Ordering::SeqCst) {
+            let mut apps = self.known_apps.lock();
+            for process in self.traffic_monitor.get_all_processes() {
+                if process.is_protected {
+                    continue;
+                }
+                if let Some((key, name, path)) = new_app_identity(&process) {
+                    apps.entry(key.clone()).or_insert(KnownApp {
+                        key,
+                        name,
+                        path,
+                        first_seen_at: chrono::Utc::now(),
+                    });
+                }
+            }
+            if let Some(db) = self.stats.lock().clone() {
+                if let Ok(entries) = db.get_top_processes(3650, 1_000) {
+                    for entry in entries {
+                        if entry.process_name.trim().is_empty() {
+                            continue;
+                        }
+                        let key = format!("name:{}", entry.process_name.to_lowercase());
+                        apps.entry(key.clone()).or_insert(KnownApp {
+                            key,
+                            name: entry.process_name,
+                            path: None,
+                            first_seen_at: chrono::Utc::now(),
+                        });
+                    }
+                }
+            }
+            save_known_apps(&self.data_dir.join("known-apps.json"), &apps);
+            drop(apps);
+            self.new_apps_seeded.store(true, Ordering::SeqCst);
+            return;
+        }
+        let alerts_on = *self.new_app_alerts.read();
+        let mut fresh: Vec<NewAppEvent> = Vec::new();
+        let mut changed = false;
+        {
+            let mut apps = self.known_apps.lock();
+            for process in self.traffic_monitor.get_all_processes() {
+                if process.is_protected {
+                    continue;
+                }
+                let internet_received = process.total_bytes_received.saturating_sub(process.local_bytes_received);
+                let internet_sent = process.total_bytes_sent.saturating_sub(process.local_bytes_sent);
+                if internet_received <= 0 && internet_sent <= 0 {
+                    continue;
+                }
+                let Some((key, name, path)) = new_app_identity(&process) else {
+                    continue;
+                };
+                if apps.contains_key(&key) {
+                    continue;
+                }
+                apps.insert(
+                    key.clone(),
+                    KnownApp {
+                        key,
+                        name: name.clone(),
+                        path: path.clone(),
+                        first_seen_at: chrono::Utc::now(),
+                    },
+                );
+                changed = true;
+                if alerts_on {
+                    fresh.push(NewAppEvent {
+                        id: Uuid::new_v4(),
+                        first_seen_at: chrono::Utc::now(),
+                        process_id: process.process_id,
+                        process_name: name.clone(),
+                        process_path: path,
+                        message: format!("{name} connected to the internet for the first time."),
+                    });
+                }
+            }
+            if changed {
+                save_known_apps(&self.data_dir.join("known-apps.json"), &apps);
+            }
+        }
+        if fresh.is_empty() {
+            return;
+        }
+        {
+            let mut events = self.new_app_events.lock();
+            for event in &fresh {
+                while events.len() >= 200 {
+                    events.pop_front();
+                }
+                events.push_back(event.clone());
+            }
+        }
+        for event in &fresh {
+            logging::info(format!("New app online: {}", event.message));
+            self.dispatch_plugin_event("app.firstSeen", Some(event));
+        }
+    }
+
+    fn new_app_alerts_status(&self) -> NewAppAlertsStatus {
+        NewAppAlertsStatus {
+            enabled: *self.new_app_alerts.read(),
+            events: self.new_app_events.lock().iter().cloned().collect(),
+        }
+    }
+
+    fn set_new_app_alerts_setting(&self, enabled: bool) -> Result<NewAppAlertsStatus, BackendError> {
+        save_new_app_alerts(&self.data_dir.join("notifications.json"), enabled)
+            .map_err(|error| BackendError::unavailable(format!("couldn't save notification settings: {error}")))?;
+        *self.new_app_alerts.write() = enabled;
+        Ok(self.new_app_alerts_status())
+    }
+
     /// Runs a scheduled speed test when due, skipping metered connections.
     fn maybe_run_scheduled_speed_test(self: &Arc<Self>) {
         let Some(interval) = self.quality.read().speed_test_schedule.interval_seconds() else {
@@ -1548,6 +1677,78 @@ fn describe_start_failure(error: &StartError) -> String {
     }
 }
 
+fn new_app_identity(process: &ProcessTrafficInfo) -> Option<(String, String, Option<String>)> {
+    let name = process.process_name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    if BandwidthRule::is_service_host(name, process.process_path.as_deref()) {
+        if let Some(services) = process.services.as_ref().filter(|list| !list.is_empty()) {
+            let joined = services.join("+");
+            return Some((
+                format!("service:{}", joined.to_lowercase()),
+                joined,
+                process.process_path.clone(),
+            ));
+        }
+    }
+    Some((format!("name:{}", name.to_lowercase()), name.to_string(), process.process_path.clone()))
+}
+
+fn load_known_apps(path: &std::path::Path) -> (HashMap<String, KnownApp>, bool) {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<KnownAppsFile>(&text) {
+            Ok(file) => (
+                file.apps.into_iter().map(|app| (app.key.clone(), app)).collect(),
+                true,
+            ),
+            Err(_) => (HashMap::new(), true),
+        },
+        Err(_) => (HashMap::new(), false),
+    }
+}
+
+fn save_known_apps(path: &std::path::Path, apps: &HashMap<String, KnownApp>) {
+    let mut list: Vec<KnownApp> = apps.values().cloned().collect();
+    list.sort_by(|a, b| a.key.cmp(&b.key));
+    let file = KnownAppsFile { apps: list };
+    if let Ok(json) = serde_json::to_string_pretty(&file) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, json);
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct NotificationSettings {
+    new_app_alerts: bool,
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self { new_app_alerts: true }
+    }
+}
+
+fn load_new_app_alerts(path: &std::path::Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<NotificationSettings>(&text).ok())
+        .map(|settings| settings.new_app_alerts)
+        .unwrap_or(true)
+}
+
+fn save_new_app_alerts(path: &std::path::Path, enabled: bool) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let json = serde_json::to_string_pretty(&NotificationSettings { new_app_alerts: enabled })
+        .map_err(|e| e.to_string())?;
+    std::fs::write(path, json).map_err(|e| e.to_string())
+}
+
 fn load_quality_settings(path: &std::path::Path) -> QualitySettings {
     match std::fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<QualitySettings>(&text) {
@@ -1580,6 +1781,7 @@ fn maintenance_loop(weak: Weak<EngineHost>, stats: Option<Arc<TrafficStatsDb>>) 
     let mut last_purge = Instant::now();
     let mut last_service_refresh = Instant::now();
     let mut last_program_watch = Instant::now();
+    let mut last_new_app_check = Instant::now();
     let mut last_stats_purge: Option<Instant> = None;
     loop {
         let Some(host) = weak.upgrade() else { return };
@@ -1639,6 +1841,10 @@ fn maintenance_loop(weak: Weak<EngineHost>, stats: Option<Arc<TrafficStatsDb>>) 
             last_program_watch = now;
             host.evaluate_profile();
             host.evaluate_auto_pause();
+        }
+        if now.duration_since(last_new_app_check) >= PROGRAM_WATCH_INTERVAL {
+            last_new_app_check = now;
+            host.detect_new_apps();
         }
         if now.duration_since(last_stats) >= STATS_INTERVAL {
             last_stats = now;
@@ -1878,6 +2084,14 @@ impl ServiceBackend for EngineHost {
 
     fn run_speed_test(&self) -> Result<bool, BackendError> {
         self.run_speed_test_now()
+    }
+
+    fn new_app_alerts(&self) -> NewAppAlertsStatus {
+        self.new_app_alerts_status()
+    }
+
+    fn set_new_app_alerts(&self, enabled: bool) -> Result<NewAppAlertsStatus, BackendError> {
+        self.set_new_app_alerts_setting(enabled)
     }
 
     fn open_connections(&self, process_id: Option<u32>) -> Vec<OpenConnection> {
@@ -2484,7 +2698,7 @@ impl ServiceBackend for EngineHost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onl_core::models::{RuleAction, RuleDirection};
+    use onl_core::models::{RuleAction, RuleDirection, TrafficScope};
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("onl_host_{tag}_{}", Uuid::new_v4()));
@@ -3163,6 +3377,74 @@ repeated_bytes_sent: 0,
             .unwrap();
         assert_eq!(cleared.settings.ping_target, None);
         assert_eq!(host.ping_target.override_ip(), None);
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_apps_are_seeded_silently_then_announced_once_and_toggleable() {
+        let dir = temp_dir("new_apps");
+        let host = EngineHost::with_admin(dir.clone(), true);
+        host.traffic_monitor.record_bytes(
+            5001,
+            "browser",
+            4096,
+            false,
+            None,
+            None,
+            None,
+            TrafficScope::Internet,
+            false,
+        );
+        host.detect_new_apps();
+        assert!(host.new_app_alerts().events.is_empty());
+        let saved = std::fs::read_to_string(dir.join("known-apps.json")).unwrap();
+        assert!(saved.contains("name:browser"), "{saved}");
+
+        host.traffic_monitor.record_bytes(
+            5002,
+            "newapp",
+            4096,
+            false,
+            Some(r"C:\Apps\newapp.exe"),
+            None,
+            None,
+            TrafficScope::Internet,
+            false,
+        );
+        host.detect_new_apps();
+        let status = host.new_app_alerts();
+        assert_eq!(status.events.len(), 1);
+        assert_eq!(status.events[0].process_name, "newapp");
+        assert!(status.events[0].message.contains("newapp"));
+        assert!(status.enabled);
+        host.detect_new_apps();
+        assert_eq!(host.new_app_alerts().events.len(), 1);
+
+        let off = host.set_new_app_alerts_setting(false).unwrap();
+        assert!(!off.enabled);
+        let saved = std::fs::read_to_string(dir.join("notifications.json")).unwrap();
+        assert!(saved.contains("\"newAppAlerts\": false"), "{saved}");
+        host.traffic_monitor.record_bytes(
+            5003,
+            "quietapp",
+            4096,
+            false,
+            None,
+            None,
+            None,
+            TrafficScope::Internet,
+            false,
+        );
+        host.detect_new_apps();
+        assert_eq!(host.new_app_alerts().events.len(), 1);
+        let known_text = std::fs::read_to_string(dir.join("known-apps.json")).unwrap();
+        assert!(known_text.contains("name:quietapp"), "{known_text}");
+
+        let (known, seeded) = load_known_apps(&dir.join("known-apps.json"));
+        assert!(seeded);
+        assert!(known.contains_key("name:quietapp"));
+        assert!(!load_new_app_alerts(&dir.join("notifications.json")));
         host.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

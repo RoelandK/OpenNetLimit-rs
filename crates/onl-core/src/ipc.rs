@@ -39,6 +39,7 @@ pub const READ_COMMANDS: &[&str] = &[
     "QUALITY",
     "LATENCY_HISTORY",
     "RUN_SPEED_TEST",
+    "NEW_APP_ALERTS",
 ];
 
 pub const WRITE_COMMANDS: &[&str] = &[
@@ -65,6 +66,7 @@ pub const WRITE_COMMANDS: &[&str] = &[
     "REVOKE_API_KEY",
     "SET_HISTORY",
     "SET_QUALITY",
+    "SET_NEW_APP_ALERTS",
     "RESTORE",
     "PREVIEW_RESTORE",
     "CLOSE_CONNECTION",

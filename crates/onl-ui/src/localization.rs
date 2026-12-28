@@ -313,6 +313,26 @@ pub static EXTRA: &[(&str, &str, &str, &str)] = &[
     ("DiagnoseWarning_ErrorAnswer", "The service answered {0} with an error: {1}", "El servicio respondió a {0} con un error: {1}", "服务对 {0} 返回了错误：{1}"),
     ("DiagnoseWarning_Fetch", "Could not fetch {0}: {1}", "No se pudo obtener {0}: {1}", "无法获取 {0}：{1}"),
     ("DiagnoseWarning_File", "Could not read {0}: {1}", "No se pudo leer {0}: {1}", "无法读取 {0}：{1}"),
+    // ----- New-app alerts and global shortcuts -----------------------------------------------
+    ("Settings_SectionAlertsShortcuts", "Alerts & shortcuts", "Alertas y atajos", "提醒和快捷键"),
+    ("Settings_NewAppAlerts", "Tell me when an app connects for the first time", "Avisarme cuando una app se conecte por primera vez", "应用首次联网时提醒我"),
+    ("Settings_NewAppAlertsHint", "Existing apps are remembered silently. Each new app is announced once with a tray notification and an app.firstSeen plugin event.", "Las apps existentes se recuerdan en silencio. Cada app nueva se anuncia una vez con una notificación de la bandeja y un evento app.firstSeen.", "已有应用会静默记住。每个新应用只通知一次，通过托盘通知和 app.firstSeen 插件事件。"),
+    ("Settings_NewAppAlertsSaved", "New-app alerts saved.", "Alertas de apps nuevas guardadas.", "新应用提醒已保存。"),
+    ("Settings_NewAppAlertsFailed", "Couldn't save the alert setting.", "No se pudo guardar el ajuste de alertas.", "无法保存提醒设置。"),
+    ("Settings_NewAppAlertsRecent", "Recent first connections", "Primeras conexiones recientes", "最近的首次连接"),
+    ("Settings_NewAppAlertsNone", "No new apps yet.", "Todavía no hay apps nuevas.", "尚无新应用。"),
+    ("Settings_ShortcutsTitle", "Global shortcuts", "Atajos globales", "全局快捷键"),
+    ("Settings_ShortcutsHint", "Work while OpenNetLimit-RS runs, including in the tray. Use Ctrl, Alt or Shift plus a letter, number or F1-F24; leave a box empty to turn that shortcut off.", "Funcionan mientras OpenNetLimit-RS se ejecuta, también en la bandeja. Usa Ctrl, Alt o Shift más una letra, número o F1-F24; deja un cuadro vacío para desactivar ese atajo.", "OpenNetLimit-RS 运行时（包括在托盘中）生效。使用 Ctrl、Alt 或 Shift 加字母、数字或 F1-F24；留空可关闭该快捷键。"),
+    ("Hotkey_PauseResume", "Pause or resume", "Pausar o reanudar", "暂停或继续"),
+    ("Hotkey_ShowWindow", "Show the window", "Mostrar la ventana", "显示窗口"),
+    ("Hotkey_SpeedsOnTop", "Speeds on top", "Velocidades encima", "网速置顶"),
+    ("Settings_ShortcutsSave", "Save shortcuts", "Guardar atajos", "保存快捷键"),
+    ("Settings_ShortcutsSaved", "Shortcuts saved.", "Atajos guardados.", "快捷键已保存。"),
+    ("Settings_ShortcutsInvalid", "Use Ctrl, Alt or Shift plus a letter, number or F1-F24, like Ctrl+Alt+P.", "Usa Ctrl, Alt o Shift más una letra, número o F1-F24, como Ctrl+Alt+P.", "使用 Ctrl、Alt 或 Shift 加字母、数字或 F1-F24，例如 Ctrl+Alt+P。"),
+    ("Settings_ShortcutsFailed", "Couldn't save shortcuts: {0}", "No se pudieron guardar los atajos: {0}", "无法保存快捷键：{0}"),
+    ("Settings_ShortcutsDefaults", "Reset to defaults", "Restablecer predeterminados", "恢复默认"),
+    ("Alert_NewAppTitle", "New app online", "Nueva app en línea", "新应用已联网"),
+    ("Alert_NewAppBody", "{0} connected to the internet for the first time.", "{0} se conectó a Internet por primera vez.", "{0} 首次连接到互联网。"),
 ];
 
 fn lookup_in(entries: &'static [(&'static str, &'static str)], key: &str) -> Option<&'static str> {

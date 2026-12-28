@@ -46,6 +46,7 @@ pub struct DemoService {
     pub profiles: ProfilesState,
     pub auto_pause: AutoPauseConfig,
     pub metered: MeteredNetworks,
+    pub new_app_alerts_enabled: bool,
     started_at: DateTime<Utc>,
     tick: u64,
     processes: Vec<DemoProcess>,
@@ -242,6 +243,7 @@ impl DemoService {
                 processes: vec![],
             },
             metered: MeteredNetworks { names: vec![] },
+            new_app_alerts_enabled: true,
             started_at: now - Duration::hours(2),
             tick: 0,
             processes,
@@ -1011,6 +1013,27 @@ impl DemoService {
             }
             "RUN_SPEED_TEST" => r#"{"started":false}"#.to_string(),
             "LATENCY_HISTORY" => "[]".to_string(),
+            "NEW_APP_ALERTS" => serde_json::to_string(&NewAppAlertsStatus {
+                enabled: self.new_app_alerts_enabled,
+                events: Vec::new(),
+            })
+            .unwrap_or_else(|_| "{}".into()),
+            "SET_NEW_APP_ALERTS" => {
+                let enabled = serde_json::from_str::<Value>(payload)
+                    .ok()
+                    .and_then(|value| value.get("enabled").and_then(|v| v.as_bool()));
+                match enabled {
+                    Some(enabled) => {
+                        self.new_app_alerts_enabled = enabled;
+                        serde_json::to_string(&NewAppAlertsStatus {
+                            enabled,
+                            events: Vec::new(),
+                        })
+                        .unwrap_or_else(|_| "{}".into())
+                    }
+                    None => error_reply("give {\"enabled\": true} or {\"enabled\": false}"),
+                }
+            }
             "HOSTS" => {
                 let now = Utc::now();
                 let entries = vec![

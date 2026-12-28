@@ -76,6 +76,12 @@ on first run.
   custom http(s) base URL), reports download, upload, ping and jitter, runs on demand or every 6
   hours/daily (scheduled runs skip metered connections), and the service's own traffic is exempt
   from rules, whole-PC accounting and statistics.
+- **New-app alerts and global shortcuts**: the first time an app moves internet traffic it is
+  announced once with a tray notification, a recent list in Settings and an `app.firstSeen` plugin
+  event; apps already known from running traffic and history are seeded silently in
+  `known-apps.json`, and the toggle is stored in `notifications.json`. Global shortcuts
+  `Ctrl+Alt+P` (pause/resume), `Ctrl+Alt+O` (show window) and `Ctrl+Alt+S` (speeds on top) work
+  while the app runs in the tray; they can be rebound or cleared in Settings (`hotkeys.json`).
 - **Quotas and alerts**: daily, weekly or monthly data caps with a reset day, Throttle / Block /
   Warn only, active-hours counting and a forecast of whether the cap will last; speed-threshold
   alerts with cooldowns.
@@ -161,6 +167,11 @@ Unique to this Rust port (not in any C# OpenNetLimit version):
   or automatic ping target shared by follow-line and `onl pc-limit check`, a latency chart in the
   History tab, and a Cloudflare or custom speed test (about 25 MB down and 10 MB up) on demand or
   every 6 hours/daily, skipped on metered connections.
+- **New-app alerts and global shortcuts** - first internet traffic from an app is announced once
+  (tray balloon, Settings list, `app.firstSeen` plugin event); `GET/PUT /api/v1/alerts/new-apps`
+  and `NEW_APP_ALERTS` / `SET_NEW_APP_ALERTS` expose the toggle and recent events. Default
+  shortcuts `Ctrl+Alt+P`, `Ctrl+Alt+O` and `Ctrl+Alt+S` work in the tray and are rebindable in
+  Settings > Alerts & shortcuts, stored per user in `hotkeys.json`.
 - **Port lookup** - *Port lookup* on the Connection log tab shows which process owns each local TCP
   or UDP socket, with search by port, process, PID or address. The CLI has `onl ports [PORT]` and
   the REST API has `GET /api/v1/ports?port=443`; `PORTS [PORT]` works over the local pipe too.
@@ -211,7 +222,7 @@ Requirements: Windows 10/11 x64, stable Rust and a C compiler for the bundled SQ
 MinGW-w64 gcc; the original port was developed with `x86_64-pc-windows-gnu` and MinGW in `PATH`).
 
 ```powershell
-cargo test --workspace          # 1150 tests
+cargo test --workspace          # 1154 tests
 cargo build --release --workspace
 ./scripts/build-release.ps1     # assembles .\dist and downloads WinDivert 2.2.2 x64
 ./scripts/build-installer.ps1   # optional: compiles OpenNetLimit-RS-<version>-setup.exe (Inno Setup 6.3+)
@@ -222,7 +233,9 @@ into `dist\`; when Inno Setup 6.3+ (`ISCC.exe`) is installed it also builds the 
 unless `-SkipInstaller` is passed. For development, `onl-service.exe --console` runs the service
 host in a console window. Data lives in `%ProgramData%\OpenNetLimit` (`rules.json`,
 `alerts.json`, `quotas.json`, `pc-limit.json`, `ask-mode.json`, `profiles.json`,
-`auto-pause.json`, `metered-networks.json`, `history.json`, `traffic.db`, ...).
+`auto-pause.json`, `metered-networks.json`, `history.json`, `quality.json`, `known-apps.json`,
+`notifications.json`, `traffic.db`, ...). Per-user UI settings such as `hotkeys.json` live in
+`%LOCALAPPDATA%\OpenNetLimit`.
 
 The REST listener supports `https://` prefixes with a certificate from
 `OPENNETLIMIT_TLS_CERT_PEM` + `OPENNETLIMIT_TLS_KEY_PEM` (PEM text or file path) or
@@ -247,7 +260,7 @@ It walks the tabs, saves `realtime.png`, `rules.png`, `history.png`, `settings.p
 
 ## Tests
 
-1150 tests pass with `cargo test --workspace`: rule matching and validation, token buckets / fair
+1154 tests pass with `cargo test --workspace`: rule matching and validation, token buckets / fair
 share / shared app limits / whole-PC limits, scope-split traffic accounting, follow-line
 adaptation, quota periods, reset days, forecasts and persistence, Ask mode with publisher
 verification, process families, TLS ClientHello parsing, flow tracking with clock-rollback-safe

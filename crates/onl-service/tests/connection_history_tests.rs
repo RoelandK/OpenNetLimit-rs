@@ -271,6 +271,11 @@ fn connection_history_and_host_routes_and_pipe_commands_respond() {
     assert_eq!(reply.status_code, 200, "{}", reply.body);
     assert_eq!(reply.body, "[]");
 
+    let req = RestApiRequest::new("GET", "/api/v1/alerts/new-apps", "", "", true, None);
+    let reply = router.handle(req);
+    assert_eq!(reply.status_code, 200, "{}", reply.body);
+    assert!(reply.body.contains("\"enabled\":true"), "{}", reply.body);
+
     let query = HostHistoryQuery { days: 0, limit: 9999 }.normalized();
     assert_eq!((query.days, query.limit), (1, 1000));
 }
