@@ -116,6 +116,8 @@ try {
     }
     $mcpDoc = Join-Path $root 'docs\mcp.md'
     if (Test-Path -LiteralPath $mcpDoc) { Copy-Item $mcpDoc $dist }
+    $skillsDir = Join-Path $root 'skills'
+    if (Test-Path -LiteralPath $skillsDir) { Copy-Item -LiteralPath $skillsDir -Destination (Join-Path $dist 'skills') -Recurse }
 
     $driverPlaced = $false
     if ($Arch -eq 'arm64' -and -not [string]::IsNullOrWhiteSpace($WinDivertArm64Dir)) {

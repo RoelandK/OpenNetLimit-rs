@@ -35,6 +35,14 @@ The token is the same API key the REST API uses:
 onl api-key set --generate
 ```
 
+**Revoking the key.** There is one key. Run `onl api-key clear` in an Administrator terminal to
+delete it, or replace it with `onl api-key set --generate`; the change takes effect immediately
+and every non-loopback MCP/REST client is refused (`403 Forbidden` when no key exists, `401`
+when a stale key is sent). Loopback `/mcp` calls stay allowed without a token by design. To stop
+the REST/MCP listener answering on other interfaces, remove `OPENNETLIMIT_API_URLS` and
+`OPENNETLIMIT_ENABLE_REMOTE_API` (or point the URLs at `http://127.0.0.1:47719/` only) and
+restart the service.
+
 Remote MCP only listens beyond loopback when the service is started with a remote listener
 prefix **and** remote access is enabled **and** an API key exists (set `onl api-key
 set --generate` first so the key is protected by DPAPI, not a plain environment variable):
@@ -107,6 +115,17 @@ The endpoint accepts HTTP `POST` with one JSON-RPC request or notification per r
 answered with `application/json` (or `202 Accepted` with no body for notifications). It is
 stateless: no `Mcp-Session-Id` is issued, `GET` and `DELETE` return `405`, and no SSE stream
 is offered.
+
+## Agent skill
+
+The repository ships an Agent Skills-format skill,
+[`skills/opennetlimit/SKILL.md`](../skills/opennetlimit/SKILL.md), that teaches coding agents
+when and how to use these tools (workflow, KB/s vs bytes/s, safety rules, key revocation). Copy
+it into your agent's skills folder, or run `scripts\install-skill.ps1` from the repository to
+install it for OpenCode (`~/.config/opencode/skills/opennetlimit/`), Claude Code
+(`~/.claude/skills/opennetlimit/`), Codex (`~/.agents/skills/opennetlimit/` and
+`~/.codex/skills/opennetlimit/`) and the shared `~/.agents/skills` folder. Per-client MCP
+config snippets are in [`skills/README.md`](../skills/README.md).
 
 ## Tools
 

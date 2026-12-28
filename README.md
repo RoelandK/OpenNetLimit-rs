@@ -131,7 +131,11 @@ Unique to this Rust port (not in any C# OpenNetLimit version):
 
 - **MCP server for AI agents** — `onl mcp` over stdio and `POST /mcp` on the service: 26 tools,
   5 resources, 4 prompts, legacy and 2026-07-28 MCP revisions, loopback without a token and
-  API-key auth for other clients (see [`docs/mcp.md`](docs/mcp.md)).
+  API-key auth for other clients. The readable guide is the
+  [MCP page](https://roelandk.github.io/OpenNetLimit-rs/mcp.html) (Markdown:
+  [`docs/mcp.md`](docs/mcp.md)), and a bundled Agent Skill
+  ([`skills/opennetlimit/SKILL.md`](skills/opennetlimit/SKILL.md), installed with
+  `scripts/install-skill.ps1`) teaches OpenCode, Claude Code and Codex how to use it.
 - **Pin list overview freeze** — freeze the whole app table's order on top of per-app pinning;
   remembered per user in `process-list-pin.txt`.
 - **Status-bar Pause / Resume button** — one click beside *Diagnostics file* to stop all limits

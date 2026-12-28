@@ -149,7 +149,7 @@
         </ul>
         <p><strong>Additions unique to this Rust port (not in any C# OpenNetLimit version):</strong></p>
         <ul class="plain-list">
-          <li><strong>MCP server for AI agents</strong> — <code>onl mcp</code> over stdio and <code>POST /mcp</code> on the service (26 tools, 5 resources, 4 prompts, legacy and 2026-07-28 MCP revisions, loopback without a token and API-key auth for other clients). Details in the <a href="mcp.md">MCP guide</a>.</li>
+          <li><strong>MCP server for AI agents</strong> — <code>onl mcp</code> over stdio and <code>POST /mcp</code> on the service (26 tools, 5 resources, 4 prompts, legacy and 2026-07-28 MCP revisions, loopback without a token and API-key auth for other clients), plus a bundled Agent Skill (<code>skills/opennetlimit/SKILL.md</code>, installed with <code>scripts/install-skill.ps1</code>) for OpenCode, Claude Code and Codex. Details in the <a href="mcp.html">MCP guide</a>.</li>
           <li><strong>Pin list overview freeze</strong> — freeze the whole app table's order on top of per-app pinning; remembered per user in <code>process-list-pin.txt</code>.</li>
           <li><strong>Status-bar Pause / Resume button</strong> — one click beside Diagnostics to stop all limits and filtering (unloads WinDivert) or re-enable them.</li>
           <li><strong>Version info section in Settings</strong> — build details (version, upstream base, build type, architecture, engine, license) and links back to the project page, source code, releases, issue tracker, MCP guide, third-party notices, license and the original OpenNetLimit.</li>
@@ -254,7 +254,7 @@ onl snapshot</code></pre>
 
       <div class="callout">
         <p><strong>Token rule.</strong> Requests to <code>/mcp</code> from <code>127.0.0.1</code> or <code>::1</code> need no token, so a local host works out of the box. Every other client must send the API key as <code>Authorization: Bearer &lt;key&gt;</code> (or <code>X-OpenNetLimit-Key</code>), even for read-only calls; create one with <code>onl api-key set --generate</code> in an Administrator terminal. Remote listening is opt-in through <code>OPENNETLIMIT_API_URLS</code> and <code>OPENNETLIMIT_ENABLE_REMOTE_API=1</code>.</p>
-        <p>The server speaks the handshake-based MCP revisions (2024-11-05 through 2025-11-25) and the stateless 2026-07-28 revision (<code>server/discover</code>, per-request metadata). Full setup notes, tool reference and curl examples are in the <a href="mcp.md">MCP guide</a>.</p>
+        <p>The server speaks the handshake-based MCP revisions (2024-11-05 through 2025-11-25) and the stateless 2026-07-28 revision (<code>server/discover</code>, per-request metadata). Full setup notes, tool reference and curl examples are in the <a href="mcp.html">MCP guide</a>.</p>
       </div>
     </div>
   </section>
@@ -357,7 +357,7 @@ SOFTWARE.</div>
       <a href="https://github.com/RoelandK/OpenNetLimit-rs">GitHub</a>
       <a href="https://github.com/RoelandK/OpenNetLimit-rs/releases">Releases</a>
       <a href="https://github.com/RoelandK/OpenNetLimit-rs/issues">Issues</a>
-      <a href="mcp.md">MCP guide</a>
+      <a href="mcp.html">MCP guide</a>
       <a href="https://github.com/RoelandK/OpenNetLimit-rs/blob/master/LICENSE">License</a>
     </span>
   </div>
