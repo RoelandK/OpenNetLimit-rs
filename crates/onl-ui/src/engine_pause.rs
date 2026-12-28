@@ -180,7 +180,7 @@ mod tests {
     fn after_pause_words_success_still_loaded_and_failure() {
         let ok = after_pause(Lang::En, Some(r#"{"running":false,"paused":true,"stayPaused":false}"#), Some(&status(true, false)), false);
         assert_eq!(ok.resolve_title(Lang::En), "Paused");
-        assert_eq!(ok.body, "Nothing from OpenNetLimit is loaded now, so you can start your game.");
+        assert_eq!(ok.body, "Nothing from OpenNetLimit-RS is loaded now, so you can start your game.");
         assert!(!ok.is_warning);
 
         let stay_not_saved = after_pause(Lang::En, Some("{}"), Some(&DiagnosticInfo { stay_paused: false, ..status(true, false) }), true);
@@ -226,7 +226,7 @@ mod tests {
         assert!(engine_stopped_notice(Lang::En, &starting).is_none());
         let failed = DiagnosticInfo { running: false, paused: false, engine_error: Some("WinDivert missing".into()), ..DiagnosticInfo::new() };
         let notice = engine_stopped_notice(Lang::En, &failed).unwrap();
-        assert_eq!(notice.resolve_title(Lang::En), "OpenNetLimit stopped limiting");
+        assert_eq!(notice.resolve_title(Lang::En), "OpenNetLimit-RS stopped limiting");
         assert_eq!(notice.body, "WinDivert missing");
     }
 }

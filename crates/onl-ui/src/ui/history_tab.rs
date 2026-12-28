@@ -163,12 +163,12 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                     let label = labels.get(index).cloned().unwrap_or_default();
                     received.push(
                         Bar::new(x - 0.19, entry.bytes_received.max(0) as f64 / unit)
-                            .name(format!("{label} — {received_name}"))
+                            .name(format!("{label} - {received_name}"))
                             .fill(p.download),
                     );
                     sent.push(
                         Bar::new(x + 0.19, entry.bytes_sent.max(0) as f64 / unit)
-                            .name(format!("{label} — {sent_name}"))
+                            .name(format!("{label} - {sent_name}"))
                             .fill(p.upload),
                     );
                 }

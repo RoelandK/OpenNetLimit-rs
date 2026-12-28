@@ -179,7 +179,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         publish_status(&mut state, SERVICE_START_PENDING, 0, 1, 30_000);
     }
 
-    logging::info("OpenNetLimit service starting");
+    logging::info("OpenNetLimit-RS service starting");
     let host: Arc<EngineHost> = EngineHost::new(default_data_dir());
     host.start();
 
@@ -187,14 +187,14 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         let mut state = SCM_STATE.lock();
         publish_status(&mut state, SERVICE_RUNNING, SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN, 0, 0);
     }
-    logging::info("OpenNetLimit service running");
+    logging::info("OpenNetLimit-RS service running");
 
     WaitForSingleObject(stop_event, INFINITE);
     {
         let mut state = SCM_STATE.lock();
         publish_status(&mut state, SERVICE_STOP_PENDING, 0, 2, 15_000);
     }
-    logging::info("OpenNetLimit service stopping");
+    logging::info("OpenNetLimit-RS service stopping");
     host.shutdown();
     SERVICE_STOP_EVENT.store(0, Ordering::SeqCst);
     CloseHandle(stop_event);
@@ -203,14 +203,14 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
         publish_status(&mut state, SERVICE_STOPPED, 0, 0, 0);
         state.status_handle = 0;
     }
-    logging::info("OpenNetLimit service stopped");
+    logging::info("OpenNetLimit-RS service stopped");
 }
 
 /// Connects to the Service Control Manager and runs as the `OpenNetLimit` service. Returns
 /// `false` when not started by the SCM; the caller should then run console mode.
 pub fn run_dispatcher() -> bool {
     logging::init();
-    logging::debug("OpenNetLimit service dispatcher starting");
+    logging::debug("OpenNetLimit-RS service dispatcher starting");
     let mut name = to_wide(SERVICE_NAME);
     let table = [
         ServiceTableEntryW {
@@ -295,12 +295,12 @@ pub fn run_console() {
 
     let host: Arc<EngineHost> = EngineHost::new(default_data_dir());
     host.start();
-    logging::info("OpenNetLimit service running in console mode. Press Ctrl+C to stop.");
+    logging::info("OpenNetLimit-RS service running in console mode. Press Ctrl+C to stop.");
 
     unsafe {
         WaitForSingleObject(stop_event, INFINITE);
     }
-    logging::info("OpenNetLimit service stopping");
+    logging::info("OpenNetLimit-RS service stopping");
     host.shutdown();
 
     CONSOLE_STOP_EVENT.store(0, Ordering::SeqCst);
@@ -311,7 +311,7 @@ pub fn run_console() {
         CloseHandle(done_event);
     }
     CONSOLE_DONE_EVENT.store(0, Ordering::SeqCst);
-    logging::info("OpenNetLimit service stopped");
+    logging::info("OpenNetLimit-RS service stopped");
 }
 
 #[cfg(test)]

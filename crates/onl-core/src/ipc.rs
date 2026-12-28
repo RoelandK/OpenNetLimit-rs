@@ -32,6 +32,8 @@ pub const READ_COMMANDS: &[&str] = &[
     "PC_LIMIT_SUGGESTION",
     "METERED_NETWORKS",
     "BACKUP",
+    "API_KEYS",
+    "PORTS",
 ];
 
 pub const WRITE_COMMANDS: &[&str] = &[
@@ -54,6 +56,8 @@ pub const WRITE_COMMANDS: &[&str] = &[
     // The REST API key lets a caller make every change above, so only administrators set it.
     "SET_API_KEY",
     "CLEAR_API_KEY",
+    "CREATE_API_KEY",
+    "REVOKE_API_KEY",
     "SET_HISTORY",
     "RESTORE",
     "PREVIEW_RESTORE",
@@ -75,7 +79,8 @@ pub fn is_valid_command(command: &str) -> bool {
 }
 
 pub fn requires_admin(command: &str) -> bool {
-    WRITE_COMMANDS.iter().any(|c| c.eq_ignore_ascii_case(command))
+    command.eq_ignore_ascii_case("API_KEYS")
+        || WRITE_COMMANDS.iter().any(|c| c.eq_ignore_ascii_case(command))
 }
 
 /// What a [`ServiceProblem`] is about. A later service can have more of them.

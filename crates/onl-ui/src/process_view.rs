@@ -1409,14 +1409,14 @@ mod tests {
         assert_eq!(limits_in_force(&processes, &WholePcLimit::OFF), 2);
         let pc = WholePcLimit { download_bytes_per_second: 1024, ..WholePcLimit::OFF };
         assert_eq!(limits_in_force(&processes, &pc), 3);
-        assert_eq!(tray_tooltip(Lang::En, true, None, 3), "OpenNetLimit (3 limits active)");
-        assert_eq!(tray_tooltip(Lang::En, true, None, 1), "OpenNetLimit (1 limit active)");
-        assert_eq!(tray_tooltip(Lang::En, true, None, 0), "OpenNetLimit (no limits active)");
-        assert_eq!(tray_tooltip(Lang::En, false, None, 0), "OpenNetLimit (not connected to the service)");
+        assert_eq!(tray_tooltip(Lang::En, true, None, 3), "OpenNetLimit-RS (3 limits active)");
+        assert_eq!(tray_tooltip(Lang::En, true, None, 1), "OpenNetLimit-RS (1 limit active)");
+        assert_eq!(tray_tooltip(Lang::En, true, None, 0), "OpenNetLimit-RS (no limits active)");
+        assert_eq!(tray_tooltip(Lang::En, false, None, 0), "OpenNetLimit-RS (not connected to the service)");
         let paused = DiagnosticInfo { paused: true, running: false, ..DiagnosticInfo::new() };
-        assert_eq!(tray_tooltip(Lang::En, true, Some(&paused), 2), "OpenNetLimit (paused)");
+        assert_eq!(tray_tooltip(Lang::En, true, Some(&paused), 2), "OpenNetLimit-RS (paused)");
         let stopped = DiagnosticInfo { running: false, paused: false, engine_error: Some("boom".into()), ..DiagnosticInfo::new() };
-        assert_eq!(tray_tooltip(Lang::En, true, Some(&stopped), 2), "OpenNetLimit (engine stopped)");
+        assert_eq!(tray_tooltip(Lang::En, true, Some(&stopped), 2), "OpenNetLimit-RS (engine stopped)");
         assert_eq!(fit_text("hello world", 8), "hello.");
     }
 

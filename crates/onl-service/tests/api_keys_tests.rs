@@ -230,6 +230,114 @@ fn set_api_key_mentions_waiting_remote_access_and_environment_key() {
 }
 
 #[test]
+fn named_keys_can_be_created_listed_used_and_revoked_individually() {
+    const LAPTOP_KEY: &str = "laptop-key-0123456789abcdef";
+    let store = Arc::new(MemoryKeyStore::new());
+    let options = RestApiOptions::create(None, Some(OLD_KEY), false, false);
+    let settings = Arc::new(ApiKeySettings::with_store(options.clone(), store.clone()));
+    let backend = Arc::new(InMemoryBackend::new().with_api_key_settings(settings));
+    let pipe = PipeServer::new(backend.clone());
+    let router = RestApiRouter::new(backend.clone(), options.clone());
+
+    let reply = pipe.process_command(
+        "CREATE_API_KEY",
+        &format!(r#"{{"name":"Laptop","key":"{LAPTOP_KEY}"}}"#),
+    );
+    let value: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(value["ok"], true, "{reply}");
+    assert!(value["message"].as_str().unwrap().contains("Laptop"));
+    assert!(!reply.contains(LAPTOP_KEY), "the secret must not be echoed: {reply}");
+
+    // Both the old default key and the new named key work.
+    assert!(router.authorize(&change_request(Some(LAPTOP_KEY))).is_none());
+    let list = pipe.process_command("API_KEYS", "");
+    let list: serde_json::Value = serde_json::from_str(&list).unwrap();
+    let keys = list["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 2);
+    let laptop = keys.iter().find(|k| k["name"] == "Laptop").unwrap();
+    assert!(laptop["lastUsedAt"].is_string(), "{list}");
+    let default = keys.iter().find(|k| k["name"] == "default").unwrap();
+    let default_id = default["id"].as_str().unwrap().to_string();
+    assert!(default["lastUsedAt"].is_null(), "{list}");
+    // Last-used is persisted to the store too.
+    assert!(store
+        .registered()
+        .iter()
+        .find(|k| k.name == "Laptop")
+        .and_then(|k| k.last_used_at)
+        .is_some());
+
+    assert!(router.authorize(&change_request(Some(OLD_KEY))).is_none());
+
+    // Revoking the named key stops only that key.
+    let reply = pipe.process_command("REVOKE_API_KEY", r#"{"idOrName":"Laptop"}"#);
+    let value: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(value["ok"], true, "{reply}");
+    assert_eq!(
+        router.authorize(&change_request(Some(LAPTOP_KEY))).unwrap().status_code,
+        401
+    );
+    assert!(router.authorize(&change_request(Some(OLD_KEY))).is_none());
+
+    // Revoking the remaining key by id leaves none configured.
+    let reply = pipe.process_command("REVOKE_API_KEY", &format!(r#"{{"idOrName":"{default_id}"}}"#));
+    assert!(reply.contains("\"ok\":true"), "{reply}");
+    let response = router.handle(change_request(Some(OLD_KEY)));
+    assert_eq!(response.status_code, 403);
+    assert!(response.body.contains("api key not configured"));
+    let list: serde_json::Value = serde_json::from_str(&pipe.process_command("API_KEYS", "")).unwrap();
+    assert_eq!(list["keys"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn named_key_rules_reject_duplicates_and_unknown_revokes() {
+    const LAPTOP_KEY: &str = "laptop-key-0123456789abcdef";
+    let store = Arc::new(MemoryKeyStore::new());
+    let options = RestApiOptions::create(None, Some(OLD_KEY), false, false);
+    let settings = Arc::new(ApiKeySettings::with_store(options.clone(), store));
+    let backend = Arc::new(InMemoryBackend::new().with_api_key_settings(settings));
+    let pipe = PipeServer::new(backend);
+
+    let reply = pipe.process_command("CREATE_API_KEY", &format!(r#"{{"name":"Laptop","key":"{LAPTOP_KEY}"}}"#));
+    assert!(reply.contains("\"ok\":true"), "{reply}");
+    let reply = pipe.process_command("CREATE_API_KEY", &format!(r#"{{"name":"laptop","key":"{NEW_KEY}"}}"#));
+    assert!(reply.contains("already an API key named"), "{reply}");
+    assert!(!reply.contains(NEW_KEY));
+    let reply = pipe.process_command("CREATE_API_KEY", &format!(r#"{{"name":"","key":"{NEW_KEY}"}}"#));
+    // No name picks a free automatic name instead of colliding.
+    assert!(reply.contains("\"ok\":true"), "{reply}");
+    let reply = pipe.process_command("CREATE_API_KEY", r#"{"name":"bad","key":"short"}"#);
+    assert!(reply.contains("at least 16"), "{reply}");
+    let reply = pipe.process_command("REVOKE_API_KEY", r#"{"idOrName":"nope"}"#);
+    assert!(reply.contains("no API key is named or has the id"), "{reply}");
+    let reply = pipe.process_command("REVOKE_API_KEY", "");
+    assert!(reply.contains("say which API key to revoke"), "{reply}");
+}
+
+#[test]
+fn set_replaces_named_keys_with_a_single_default_key() {
+    const LAPTOP_KEY: &str = "laptop-key-0123456789abcdef";
+    let store = Arc::new(MemoryKeyStore::new());
+    let options = RestApiOptions::create(None, Some(OLD_KEY), false, false);
+    let settings = Arc::new(ApiKeySettings::with_store(options.clone(), store.clone()));
+    let backend = Arc::new(InMemoryBackend::new().with_api_key_settings(settings));
+    let pipe = PipeServer::new(backend.clone());
+    let router = RestApiRouter::new(backend, options.clone());
+    pipe.process_command("CREATE_API_KEY", &format!(r#"{{"name":"Laptop","key":"{LAPTOP_KEY}"}}"#));
+    assert!(router.authorize(&change_request(Some(LAPTOP_KEY))).is_none());
+
+    let reply = pipe.process_command("SET_API_KEY", &format!(r#"{{"key":"{NEW_KEY}"}}"#));
+    assert!(reply.contains("\"ok\":true"), "{reply}");
+    let list: serde_json::Value = serde_json::from_str(&pipe.process_command("API_KEYS", "")).unwrap();
+    let keys = list["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0]["name"], "default");
+    assert_eq!(store.registered().len(), 1);
+    assert!(router.authorize(&change_request(Some(NEW_KEY))).is_none());
+    assert_eq!(router.authorize(&change_request(Some(LAPTOP_KEY))).unwrap().status_code, 401);
+}
+
+#[test]
 fn api_key_problem_rules() {
     assert_eq!(ApiKeySettings::problem(None).as_deref(), Some("give a key"));
     assert_eq!(ApiKeySettings::problem(Some("")).as_deref(), Some("give a key"));

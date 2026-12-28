@@ -1,11 +1,11 @@
 ---
 name: opennetlimit
-description: Use the OpenNetLimit MCP server to inspect live per-app bandwidth on Windows, add or change bandwidth limits/blocks/schedules/quotas/alerts, manage the whole-PC limit, read traffic history, answer Ask mode prompts, or pause/resume filtering. Use when the user asks what is using network bandwidth, wants to limit, block, prioritize or schedule an app, asks about quotas, alerts, Ask mode, or OpenNetLimit status.
+description: Use the OpenNetLimit-RS MCP server to inspect live per-app bandwidth on Windows, add or change bandwidth limits/blocks/schedules/quotas/alerts, manage the whole-PC limit, read traffic history, answer Ask mode prompts, or pause/resume filtering. Use when the user asks what is using network bandwidth, wants to limit, block, prioritize or schedule an app, asks about quotas, alerts, Ask mode, or OpenNetLimit-RS status.
 ---
 
-# OpenNetLimit MCP
+# OpenNetLimit-RS MCP
 
-OpenNetLimit is a Windows bandwidth limiter (service + WinDivert driver). Its MCP server exposes
+OpenNetLimit-RS is a Windows bandwidth limiter (service + WinDivert driver). Its MCP server exposes
 the same controls as the desktop app and `onl` CLI. Tools are named `get_status`,
 `get_traffic_snapshot`, `list_rules`, `add_rule`, `update_rule`, `remove_rule`, `import_rules`,
 `list_quotas`, `list_alert_rules`, `add_alert_rule`, `update_alert_rule`,
@@ -14,10 +14,10 @@ the same controls as the desktop app and `onl` CLI. Tools are named `get_status`
 `get_connection_log`, `get_ask_status`, `set_ask_mode`, `answer_ask`, `pause_engine`,
 `resume_engine`.
 
-If the OpenNetLimit tools are not present in this session, the server is not configured in the
-MCP host yet. Ask the user to add it (command `C:\Program Files\OpenNetLimit-rs\onl.exe` with
+If the OpenNetLimit-RS tools are not present in this session, the server is not configured in the
+MCP host yet. Ask the user to add it (command `C:\Program Files\OpenNetLimit-RS\onl.exe` with
 argument `mcp`, or URL `http://127.0.0.1:47719/mcp`); host snippets per client are in
-`skills/README.md` in the OpenNetLimit-rs repository.
+`skills/README.md` in the OpenNetLimit-RS repository.
 
 ## Workflow
 
@@ -82,9 +82,11 @@ argument `mcp`, or URL `http://127.0.0.1:47719/mcp`); host snippets per client a
 - If a write is refused for lack of permission, relay the service's message: changes need
   Administrator rights or a REST API key (`onl api-key set --generate` in an Administrator
   terminal); loopback `/mcp` avoids both.
-- To revoke the key: `onl api-key clear` in an Administrator terminal (or replace it with
-  `onl api-key set --generate`); non-loopback clients are refused immediately. To stop remote
-  listening, remove the `OPENNETLIMIT_API_URLS` and `OPENNETLIMIT_ENABLE_REMOTE_API` machine
-  environment variables and restart the OpenNetLimit service.
+- Keys are named; an administrator can manage them in a terminal: `onl api-key create --name
+  Laptop --generate` adds a key, `onl api-key list` shows names, ids and last-used times, and
+  `onl api-key revoke Laptop` (name or id) stops one key immediately while others keep working.
+  `onl api-key set --generate` replaces all saved keys and `onl api-key clear` removes all.
+  To stop remote listening, remove the `OPENNETLIMIT_API_URLS` and
+  `OPENNETLIMIT_ENABLE_REMOTE_API` machine environment variables and restart the service.
 - Never print, echo or store API keys in replies or files.
 - Full reference: `https://roelandk.github.io/OpenNetLimit-rs/mcp.html` (or `docs/mcp.md`).

@@ -1,4 +1,4 @@
-# OpenNetLimit — Rust port status
+# OpenNetLimit-RS port status
 
 A Rust rewrite of [OpenNetLimit](https://github.com/SysAdminDoc/OpenNetLimit) v1.3.1 (MIT),
 versioned with upstream. The original C# source is the reference for behaviour and wire formats.
@@ -32,18 +32,21 @@ cargo build --release --workspace
 | `crates/onl-ui` | `OpenNetLimit.UI` | Desktop app on eframe/egui 0.38 + egui_plot + rfd: speed units (bytes or bits per second, KB/MB or KiB/MiB caps), redesigned Settings with section list and Display card, real-time table with inline limits/Block/priority, per-app icons and Windows file descriptions, grouped app rows, pinned rows + "Pin list" freeze, persisted sort column, rule form sections with the 1.3.1 fields, Rules tab with profile toolbar and dialogs (profiles, triggers, profile whole-PC limit), alerts, History tab (ranges, internet/local split, Top apps, CSV hourly/daily/monthly), Connection log tab (search, All/Blocked/Waiting filters, refresh, copy, clear-local), Ask mode, whole-PC limit card, over-limit notices, undo toasts, in-app editors for auto-pause, metered networks, backup/restore (preview + undo), history retention, software update (release notes + install), power watch dialog, zip diagnostics bundle, notification-area icon with live tooltips and balloons, single-instance guard, topmost speeds window, first-run wizard, demo fallback, crash log, EN/ES/ZH strings. Not exposed in the UI: follow-line toggle (CLI only), tray profile submenu |
 | `crates/onl-mcp` | (new) | MCP server for AI agents: 26 tools, 5 resources, 4 prompts; legacy handshake revisions `2024-11-05`..`2025-11-25` and stateless `2026-07-28` (`server/discover`, per-request `_meta`, `resultType`, HTTP header validation `-32020`/`-32022`). Served over stdio by `onl mcp` (proxies to the service's `/mcp`, falling back to the CLI's REST/pipe transport for services without `/mcp`) and over Streamable HTTP by the service's `POST /mcp`. See `docs/mcp.md` |
 
-Tests: **1110 passing** (`cargo test --workspace`).
+Tests: **1121 passing** (`cargo test --workspace`).
 
 ## Additions over the original C# app
 
-- MCP server (`onl mcp` stdio bridge and `POST /mcp` on the service), with its own auth rules and
-  `docs/mcp.md`.
+- MCP server (`onl mcp` stdio bridge and `POST /mcp` on the service), with its own auth rules,
+  named API keys with last-used times and per-key revocation (`onl api-key create/list/revoke`),
+  and `docs/mcp.md` / `docs/mcp.html`.
 - *Pin list* overview freeze (the upstream 1.3.1 only has per-app *Pin to top* and remembered
   sort column).
+- Port lookup: the Connection log tab's *Port lookup* dialog, `onl ports [PORT]`, `GET /api/v1/ports`
+  and the `PORTS [PORT]` pipe command show which process owns each local TCP or UDP socket.
 - Pause / Resume quick button in the bottom status bar.
 - Version info section at the end of Settings: build details and links back to the project page,
   source, releases, issues, MCP guide, notices, license and the original project.
-- Original OpenNetLimit-rs logo and app icon: a gear, circuit and flow-arrow emblem with "ONL"
+- Original OpenNetLimit-RS logo and app icon: a gear, circuit and flow-arrow emblem with "ONL"
   (OpenNetLimit) and "RS" (Rust rebuild); blue arrows are download and green arrows are upload,
   matching the app's download/upload colours.
 

@@ -4,6 +4,7 @@
 pub mod connection_log_tab;
 pub mod dialogs;
 pub mod history_tab;
+pub mod port_lookup_ui;
 pub mod power_watch_ui;
 pub mod profiles_ui;
 pub mod realtime;
@@ -362,7 +363,7 @@ pub fn status_dot(ui: &mut Ui, color: Color32, size: f32) -> egui::Response {
     resp
 }
 
-/// The OpenNetLimit-rs logo: the orange gear and circuit emblem with "RS" and flow arrows.
+/// The OpenNetLimit-RS logo: the orange gear and circuit emblem with "RS" and flow arrows.
 const LOGO_PNG: &[u8] = include_bytes!("../../assets/logo-128.png");
 
 /// The header badge: this port's own logo, loaded once into a texture.

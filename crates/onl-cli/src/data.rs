@@ -85,7 +85,7 @@ pub fn run_with(
         ) {
             let _ = writeln!(
                 error,
-                "Error: the OpenNetLimit service didn't stop, so {folder} is still there. Stop it with `sc.exe stop OpenNetLimit`, then run this again."
+                "Error: the OpenNetLimit-RS service didn't stop, so {folder} is still there. Stop it with `sc.exe stop OpenNetLimit`, then run this again."
             );
             return 1;
         }
@@ -188,7 +188,7 @@ pub fn problem(folder: &str) -> Option<String> {
         || !name.eq_ignore_ascii_case("OpenNetLimit")
     {
         return Some(format!(
-            "'{folder}' isn't where OpenNetLimit keeps its data."
+            "'{folder}' isn't where OpenNetLimit-RS keeps its data."
         ));
     }
     let path = Path::new(folder);
@@ -396,7 +396,7 @@ mod tests {
             &|_| Ok((true, "{}".into())),
         );
         assert_eq!(code, 1);
-        assert!(String::from_utf8_lossy(&err).contains("isn't where OpenNetLimit keeps its data"));
+        assert!(String::from_utf8_lossy(&err).contains("isn't where OpenNetLimit-RS keeps its data"));
     }
 
     #[test]

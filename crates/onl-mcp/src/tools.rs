@@ -1,4 +1,4 @@
-//! MCP tool catalogue and the handlers that translate tool calls into OpenNetLimit REST-style
+//! MCP tool catalogue and the handlers that translate tool calls into OpenNetLimit-RS REST-style
 //! requests. The same handlers serve the stdio bridge (`onl mcp`) and the service's `/mcp`
 //! endpoint, so both expose identical tools.
 
@@ -126,7 +126,7 @@ pub fn tool_definitions() -> Value {
     let mut tools: Vec<Value> = Vec::new();
     let mut push = |value: Value| tools.push(value);
 
-    let mut t = readonly("Service status", "Get OpenNetLimit service status: whether the engine is running or paused, errors, active flows and rules, current network, and packet counters.", json!({}));
+    let mut t = readonly("Service status", "Get OpenNetLimit-RS service status: whether the engine is running or paused, errors, active flows and rules, current network, and packet counters.", json!({}));
     t["name"] = json!("get_status");
     push(t);
 

@@ -482,8 +482,8 @@ mod tests {
     #[test]
     fn console_lines_keep_the_upstream_timestamp_and_single_line_shape() {
         let now = Local.with_ymd_and_hms(2026, 12, 28, 9, 5, 7).single().unwrap();
-        let line = format_console_line(now, Level::Information, "OpenNetLimit service starting");
-        assert_eq!(line, "2026-12-28 09:05:07 info: OpenNetLimit service starting");
+        let line = format_console_line(now, Level::Information, "OpenNetLimit-RS service starting");
+        assert_eq!(line, "2026-12-28 09:05:07 info: OpenNetLimit-RS service starting");
         let multiline = format_console_line(now, Level::Warning, "first line\nsecond line\r\nthird");
         assert_eq!(multiline, "2026-12-28 09:05:07 warn: first line second line  third");
         assert!(!multiline.contains('\n'));
@@ -515,12 +515,12 @@ mod tests {
         let fallback = RecordingSink::new();
         let sink = EventLogSink::with_api(api.clone(), EVENT_SOURCE_NAME, Some(fallback.clone()));
         assert!(!sink.is_available());
-        sink.write(&LogRecord::new(Level::Error, "OpenNetLimit service stopping"));
+        sink.write(&LogRecord::new(Level::Error, "OpenNetLimit-RS service stopping"));
         assert!(api.report_calls.lock().is_empty());
         let records = fallback.records();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].level, Level::Error);
-        assert_eq!(records[0].message, "OpenNetLimit service stopping");
+        assert_eq!(records[0].message, "OpenNetLimit-RS service stopping");
         assert!(api.deregistered.lock().is_empty());
     }
 

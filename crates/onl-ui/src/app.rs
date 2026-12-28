@@ -362,6 +362,8 @@ pub struct OnlApp {
     pub connection_log_req_id: u64,
     pub connection_log_pending: bool,
     pub connection_log_selected: HashSet<usize>,
+    /// The "Which process is using a port?" lookup dialog.
+    pub port_lookup: crate::port_lookup::PortLookupState,
 
     // Settings
     pub diagnostics_message: Option<(String, bool)>,
@@ -564,6 +566,7 @@ impl OnlApp {
             connection_log_req_id: 0,
             connection_log_pending: false,
             connection_log_selected: HashSet::new(),
+            port_lookup: crate::port_lookup::PortLookupState::default(),
             diagnostics_message: None,
             diagnostics_detail: None,
             diagnostics_working: false,
@@ -1213,6 +1216,17 @@ impl OnlApp {
                         .iter()
                         .filter_map(|row| self.connection_log.entries.iter().position(|r| r == row))
                         .collect();
+                }
+            }
+            Event::Ports { rows, error } => {
+                self.port_lookup.loading = false;
+                match rows {
+                    Some(rows) => {
+                        self.port_lookup.rows = rows;
+                        self.port_lookup.loaded = true;
+                        self.port_lookup.error = None;
+                    }
+                    None => self.port_lookup.error = error,
                 }
             }
             Event::HistoryRetentionRead { id, reply } => {

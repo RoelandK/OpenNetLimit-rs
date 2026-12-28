@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>OpenNetLimit-rs - MCP server guide</title>
-  <meta name="description" content="OpenNetLimit MCP server guide: connect AI agents over stdio or Streamable HTTP, authentication, the 26 tools, resources, prompts, protocol revisions and curl examples.">
+  <title>OpenNetLimit-RS - MCP server guide</title>
+  <meta name="description" content="OpenNetLimit-RS MCP server guide: connect AI agents over stdio or Streamable HTTP, authentication, the 26 tools, resources, prompts, protocol revisions and curl examples.">
   <link rel="icon" href="assets/favicon.ico">
   <link rel="stylesheet" href="site.css">
 </head>
@@ -14,7 +14,7 @@
   <div class="wrap header-inner">
     <a class="brand" href="index.html#top">
       <span class="brand-mark" aria-hidden="true"><img src="assets/logo.png" width="30" height="30" alt=""></span>
-      <span class="brand-name">OpenNetLimit<span class="brand-suffix">-rs</span></span>
+      <span class="brand-name">OpenNetLimit<span class="brand-suffix">-RS</span></span>
     </a>
     <nav class="site-nav" aria-label="Main">
       <a href="index.html#features">Features</a>
@@ -32,8 +32,8 @@
   <section class="doc-hero">
     <div class="wrap">
       <p class="kicker">Guide</p>
-      <h1>OpenNetLimit MCP server</h1>
-      <p>OpenNetLimit exposes its controls to AI agents through a <a href="https://modelcontextprotocol.io">Model Context Protocol</a> (MCP) server. The same tools, resources and prompts are available over stdio and Streamable HTTP.</p>
+      <h1>OpenNetLimit-RS MCP server</h1>
+      <p>OpenNetLimit-RS exposes its controls to AI agents through a <a href="https://modelcontextprotocol.io">Model Context Protocol</a> (MCP) server. The same tools, resources and prompts are available over stdio and Streamable HTTP.</p>
     </div>
   </section>
 
@@ -67,7 +67,7 @@
           </tbody>
         </table>
       </div>
-      <p>Agents can use OpenNetLimit to inspect what is using bandwidth, add/change/remove per-app rules, manage quotas and alerts, read traffic history, answer Ask mode prompts, set the whole-PC limit, and pause/resume limiting for games.</p>
+      <p>Agents can use OpenNetLimit-RS to inspect what is using bandwidth, add/change/remove per-app rules, manage quotas and alerts, read traffic history, answer Ask mode prompts, set the whole-PC limit, and pause/resume limiting for games.</p>
 
       <h2 id="security">Security: token unless 127.0.0.1</h2>
       <p>The <code>/mcp</code> endpoint applies one rule:</p>
@@ -79,7 +79,13 @@
       <pre><code># In an Administrator terminal: generate a random key, store it with DPAPI and print it once
 onl api-key set --generate</code></pre>
       <div class="callout">
-        <p><strong>Revoking the key.</strong> There is one key. Run <code>onl api-key clear</code> in an Administrator terminal to delete it, or replace it with <code>onl api-key set --generate</code>; the change takes effect immediately and every non-loopback MCP/REST client is refused (<code>403 Forbidden</code> when no key exists, <code>401</code> when a stale key is sent). Loopback <code>/mcp</code> calls stay allowed without a token by design. To stop the REST/MCP listener answering on other interfaces, remove <code>OPENNETLIMIT_API_URLS</code> and <code>OPENNETLIMIT_ENABLE_REMOTE_API</code> (or point the URLs at <code>http://127.0.0.1:47719/</code> only) and restart the service:</p>
+        <p><strong>Named keys, last used and revoking one key.</strong> Each key has a name and id, so different clients can hold their own key and be revoked separately:</p>
+        <pre><code>onl api-key create --name Laptop --generate   # add a named key; prints the new secret once
+onl api-key list                              # name, id, created and last-used time
+onl api-key revoke Laptop                     # by name or id; stops working immediately
+onl api-key set --generate                    # replaces all saved keys with one default key
+onl api-key clear                             # removes all saved keys</code></pre>
+        <p><code>list</code> shows when each key was last used (updated whenever a request authenticates with it). A revoked key is refused from the next request while other keys keep working; with no key configured every non-loopback MCP/REST client is refused (<code>403 Forbidden</code> when no key exists, <code>401</code> when a stale key is sent). Loopback <code>/mcp</code> calls stay allowed without a token by design. To stop the REST/MCP listener answering on other interfaces, remove <code>OPENNETLIMIT_API_URLS</code> and <code>OPENNETLIMIT_ENABLE_REMOTE_API</code> (or point the URLs at <code>http://127.0.0.1:47719/</code> only) and restart the service:</p>
         <pre><code>[Environment]::SetEnvironmentVariable('OPENNETLIMIT_API_URLS', $null, 'Machine')
 [Environment]::SetEnvironmentVariable('OPENNETLIMIT_ENABLE_REMOTE_API', $null, 'Machine')
 Restart-Service OpenNetLimit</code></pre>
@@ -98,7 +104,7 @@ Restart-Service OpenNetLimit</code></pre>
       <pre><code>{
   "mcpServers": {
     "opennetlimit": {
-      "command": "C:\\Program Files\\OpenNetLimit\\onl.exe",
+      "command": "C:\\Program Files\\OpenNetLimit-RS\\onl.exe",
       "args": ["mcp"]
     }
   }
@@ -133,9 +139,9 @@ Restart-Service OpenNetLimit</code></pre>
             <tr><th scope="col">Agent</th><th scope="col">Skill folder</th><th scope="col">MCP config</th></tr>
           </thead>
           <tbody>
-            <tr><td><strong>OpenCode</strong></td><td><code>~/.config/opencode/skills/opennetlimit/</code></td><td><code>opencode.json</code>: <code>"mcp": {"servers": {"opennetlimit": {"type": "local", "command": ["C:\\Program Files\\OpenNetLimit-rs\\onl.exe", "mcp"]}}}</code></td></tr>
+            <tr><td><strong>OpenCode</strong></td><td><code>~/.config/opencode/skills/opennetlimit/</code></td><td><code>opencode.json</code>: <code>"mcp": {"servers": {"opennetlimit": {"type": "local", "command": ["C:\\Program Files\\OpenNetLimit-RS\\onl.exe", "mcp"]}}}</code></td></tr>
             <tr><td><strong>Claude Code / Desktop</strong></td><td><code>~/.claude/skills/opennetlimit/</code></td><td><code>mcpServers.opennetlimit</code> with <code>command</code> = <code>onl.exe</code> and <code>args</code> = <code>["mcp"]</code></td></tr>
-            <tr><td><strong>Codex</strong></td><td><code>~/.agents/skills/opennetlimit/</code> (also <code>~/.codex/skills/</code>)</td><td><code>config.toml</code>: <code>[mcp_servers.opennetlimit]</code>, <code>command = 'C:\Program Files\OpenNetLimit-rs\onl.exe'</code>, <code>args = ["mcp"]</code></td></tr>
+            <tr><td><strong>Codex</strong></td><td><code>~/.agents/skills/opennetlimit/</code> (also <code>~/.codex/skills/</code>)</td><td><code>config.toml</code>: <code>[mcp_servers.opennetlimit]</code>, <code>command = 'C:\Program Files\OpenNetLimit-RS\onl.exe'</code>, <code>args = ["mcp"]</code></td></tr>
           </tbody>
         </table>
       </div>
@@ -263,7 +269,7 @@ curl.exe -s -X POST http://192.168.1.20:47719/mcp -H "Content-Type: application/
 
 <footer class="site-footer">
   <div class="wrap footer-inner">
-    <span>OpenNetLimit-rs · MIT · Windows 10 / 11 x64 · based on OpenNetLimit by SysAdminDoc</span>
+    <span>OpenNetLimit-RS · MIT · Windows 10 / 11 x64 · based on OpenNetLimit by SysAdminDoc</span>
     <span class="footer-links">
       <a href="https://github.com/RoelandK/OpenNetLimit-rs">GitHub</a>
       <a href="https://github.com/RoelandK/OpenNetLimit-rs/releases">Releases</a>

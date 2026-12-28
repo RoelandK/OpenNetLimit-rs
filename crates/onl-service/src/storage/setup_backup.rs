@@ -144,7 +144,7 @@ impl SetupBackup {
         };
         if version > CURRENT_VERSION as i64 {
             return Err(
-                "This backup comes from a newer version of OpenNetLimit. Update this one first."
+                "This backup comes from a newer version of OpenNetLimit-RS. Update this one first."
                     .to_string(),
             );
         }

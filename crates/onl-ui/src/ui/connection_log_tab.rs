@@ -20,6 +20,7 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
     let mut refresh_clicked = false;
     let mut copy_clicked = false;
     let mut clear_clicked = false;
+    let mut open_ports = false;
     let mut toggle_index: Option<usize> = None;
 
     // ----- Header card: title, search, filters, Refresh / Copy / Clear ------------------------
@@ -57,6 +58,13 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                 );
                 if refresh.clicked() {
                     refresh_clicked = true;
+                }
+                if ui
+                    .add(compact_button(text(lang, "ConnLog_PortLookup")))
+                    .on_hover_text(text(lang, "ConnLog_PortLookupHint"))
+                    .clicked()
+                {
+                    open_ports = true;
                 }
                 for filter in [
                     ConnectionLogActionFilter::Waiting,
@@ -223,6 +231,9 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
     }
     if refresh_clicked {
         app.request_connection_log();
+    }
+    if open_ports {
+        app.port_lookup.open = true;
     }
     if copy_clicked {
         let selected: Vec<usize> = app.connection_log_selected.iter().copied().collect();

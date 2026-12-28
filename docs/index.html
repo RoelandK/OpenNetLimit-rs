@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>OpenNetLimit-rs — per-app bandwidth limits for Windows (Rust port)</title>
-  <meta name="description" content="OpenNetLimit-rs is a Rust rewrite of OpenNetLimit: a Windows service, desktop app and CLI that show per-process bandwidth and enforce limits through WinDivert. Includes a local REST API and an MCP server for AI agents.">
-  <meta property="og:title" content="OpenNetLimit-rs — per-app bandwidth limits for Windows">
+  <title>OpenNetLimit-RS - per-app bandwidth limits for Windows (Rust port)</title>
+  <meta name="description" content="OpenNetLimit-RS is a Rust rewrite of OpenNetLimit: a Windows service, desktop app and CLI that show per-process bandwidth and enforce limits through WinDivert. Includes a local REST API and an MCP server for AI agents.">
+  <meta property="og:title" content="OpenNetLimit-RS - per-app bandwidth limits for Windows">
   <meta property="og:description" content="Live per-process traffic, rules, quotas, history, CLI, REST API and MCP. A Rust rewrite of OpenNetLimit (MIT).">
   <meta property="og:type" content="website">
   <link rel="icon" href="assets/favicon.ico">
@@ -17,7 +17,7 @@
   <div class="wrap header-inner">
     <a class="brand" href="#top">
       <span class="brand-mark" aria-hidden="true"><img src="assets/logo.png" width="30" height="30" alt=""></span>
-      <span class="brand-name">OpenNetLimit<span class="brand-suffix">-rs</span></span>
+      <span class="brand-name">OpenNetLimit<span class="brand-suffix">-RS</span></span>
     </a>
     <nav class="site-nav" aria-label="Main">
       <a href="#features">Features</a>
@@ -38,7 +38,7 @@
       <div class="hero-copy">
         <p class="meta">Windows 10 / 11 · x64 · MIT · v1.3.1</p>
         <h1>See what each app is doing to your connection. Cap it or block it.</h1>
-        <p class="lead">OpenNetLimit is a Windows service, desktop app and command-line tool that show live per-process bandwidth and enforce the limits you set, through the signed WinDivert driver.</p>
+        <p class="lead">OpenNetLimit-RS is a Windows service, desktop app and command-line tool that show live per-process bandwidth and enforce the limits you set, through the signed WinDivert driver.</p>
         <p class="lead secondary">This repository is a from-scratch Rust rewrite of <a href="https://github.com/SysAdminDoc/OpenNetLimit">OpenNetLimit</a> (C# / .NET), keeping its rules, data files, pipe protocol and local REST API, and adding an MCP server so AI agents can use it too.</p>
         <div class="actions">
           <a class="button primary" href="https://github.com/RoelandK/OpenNetLimit-rs/releases/latest">Download from GitHub Releases</a>
@@ -48,7 +48,7 @@
       </div>
 
       <figure class="hero-shot">
-        <img src="assets/realtime.png" width="1392" height="1063" alt="OpenNetLimit desktop app, Real-time tab: download and upload cards, live throughput chart, and a per-app table with a pinned Steam row, inline limits, priority and Block buttons.">
+        <img src="assets/realtime.png" width="1392" height="1063" alt="OpenNetLimit-RS desktop app, Real-time tab: download and upload cards, live throughput chart, and a per-app table with a pinned Steam row, inline limits, priority and Block buttons.">
         <figcaption>Real-time tab, running on built-in sample data. Steam is pinned to the top; the whole-PC card and inline limits sit on the same screen.</figcaption>
       </figure>
     </div>
@@ -71,7 +71,7 @@
         </div>
         <div class="fact">
           <dt>Tests &amp; languages</dt>
-          <dd>1110 automated tests; UI in English, Español and 简体中文</dd>
+          <dd>1121 automated tests; UI in English, Español and 简体中文</dd>
         </div>
       </dl>
     </div>
@@ -81,7 +81,7 @@
     <div class="wrap">
       <p class="kicker">Features</p>
       <h2>What it does</h2>
-      <p class="section-lead">The port tracks OpenNetLimit 1.3.1, with additions on top (an MCP server, a pinned table order, a status-bar Pause/Resume button and more — listed below). Everything runs on the local PC; nothing is sent anywhere unless you turn a lookup service on.</p>
+      <p class="section-lead">The port tracks OpenNetLimit 1.3.1, with additions on top (an MCP server, a pinned table order, a status-bar Pause/Resume button and more - listed below). Everything runs on the local PC; nothing is sent anywhere unless you turn a lookup service on.</p>
 
       <div class="feature-grid">
         <article class="feature">
@@ -137,23 +137,24 @@
       <div class="callout" id="additions">
         <p><strong>New compared with the original OpenNetLimit 1.1.0 (the upstream 1.3.1 additions):</strong></p>
         <ul class="plain-list">
-          <li><strong>Settings tab</strong> — section list with Display (theme, language, byte or bit speeds, text size, "Speeds on top" window), Engine pause/resume, Updates (with in-app install), History retention, Service connection, Diagnostics, plus in-app editors for anti-cheat auto-pause, metered networks and backup/restore.</li>
-          <li><strong>Pinning and sorting</strong> — right-click <em>Pin to top</em> per app (with a pin marker), remembered column sort, and a separate <em>Pin list</em> toggle that freezes the whole table order.</li>
-          <li><strong>Grouped apps</strong> — one row per program with its processes, connections and sub-tasks nested underneath, per-app icons and Windows file descriptions instead of a flat process list.</li>
-          <li><strong>Connection log tab</strong> — recent allowed, blocked and Ask-mode waiting connections with search, All/Blocked/Waiting filters, copy and clear-local.</li>
-          <li><strong>Rule profiles and automation</strong> — profiles with automatic program/network triggers and their own whole-PC limit, anti-cheat auto-pause watchlist, user-marked metered networks, Ask-on-metered, backup/restore with preview and undo, PC-limit suggestion/check/follow-line, quota reset day, forecast and active hours, and <strong>Include programs it starts</strong> family rules.</li>
-          <li><strong>More rule controls</strong> — sectioned rule form, notes, traffic scope (all / internet / local), port ranges and lists, multiple schedule stretches per day, per-process limits for host programs, <em>Leave out of the whole-PC limit</em>, and shared per-app limits with fair packet pacing and wire-size/scope-split accounting.</li>
-          <li><strong>Domain rules that keep working</strong> — DNS lookups, TLS SNI host names and Windows ETW DNS events when running as Administrator; Ask mode verifies Authenticode publishers and can suggest updater wildcard rules.</li>
-          <li><strong>Feedback and polish</strong> — undo toasts, over-limit notices, row icons, speed units/sizes everywhere, text size, light/dark themes, tray tooltips and balloons, single-instance guard, crash log, connection close, rule explain/missing, zip diagnostics.</li>
-          <li><strong>Service and CLI</strong> — ACL-locked data folder, Program Files install with Inno Setup setup executable, Event Log output, pipe restart backoff, Host/Origin checks, HTTPS REST listener prefixes, HTTPS-only webhooks, driver signature status, and new CLI commands (<code>rules explain/missing</code>, <code>profile</code>, <code>auto-pause</code>, <code>metered</code>, <code>backup</code>/<code>restore</code>, <code>history</code>, <code>data remove</code>, <code>update [install]</code>, <code>virustotal-key</code>, <code>pc-limit suggest/check</code>, <code>ask metered</code>, <code>pause --for</code>, <code>connections close</code>).</li>
+          <li><strong>Settings tab</strong> - section list with Display (theme, language, byte or bit speeds, text size, "Speeds on top" window), Engine pause/resume, Updates (with in-app install), History retention, Service connection, Diagnostics, plus in-app editors for anti-cheat auto-pause, metered networks and backup/restore.</li>
+          <li><strong>Pinning and sorting</strong> - right-click <em>Pin to top</em> per app (with a pin marker), remembered column sort, and a separate <em>Pin list</em> toggle that freezes the whole table order.</li>
+          <li><strong>Grouped apps</strong> - one row per program with its processes, connections and sub-tasks nested underneath, per-app icons and Windows file descriptions instead of a flat process list.</li>
+          <li><strong>Connection log tab</strong> - recent allowed, blocked and Ask-mode waiting connections with search, All/Blocked/Waiting filters, copy and clear-local.</li>
+          <li><strong>Rule profiles and automation</strong> - profiles with automatic program/network triggers and their own whole-PC limit, anti-cheat auto-pause watchlist, user-marked metered networks, Ask-on-metered, backup/restore with preview and undo, PC-limit suggestion/check/follow-line, quota reset day, forecast and active hours, and <strong>Include programs it starts</strong> family rules.</li>
+          <li><strong>More rule controls</strong> - sectioned rule form, notes, traffic scope (all / internet / local), port ranges and lists, multiple schedule stretches per day, per-process limits for host programs, <em>Leave out of the whole-PC limit</em>, and shared per-app limits with fair packet pacing and wire-size/scope-split accounting.</li>
+          <li><strong>Domain rules that keep working</strong> - DNS lookups, TLS SNI host names and Windows ETW DNS events when running as Administrator; Ask mode verifies Authenticode publishers and can suggest updater wildcard rules.</li>
+          <li><strong>Feedback and polish</strong> - undo toasts, over-limit notices, row icons, speed units/sizes everywhere, text size, light/dark themes, tray tooltips and balloons, single-instance guard, crash log, connection close, rule explain/missing, zip diagnostics.</li>
+          <li><strong>Service and CLI</strong> - ACL-locked data folder, Program Files install with Inno Setup setup executable, Event Log output, pipe restart backoff, Host/Origin checks, HTTPS REST listener prefixes, HTTPS-only webhooks, driver signature status, and new CLI commands (<code>rules explain/missing</code>, <code>profile</code>, <code>auto-pause</code>, <code>metered</code>, <code>backup</code>/<code>restore</code>, <code>history</code>, <code>data remove</code>, <code>update [install]</code>, <code>virustotal-key</code>, <code>pc-limit suggest/check</code>, <code>ask metered</code>, <code>pause --for</code>, <code>connections close</code>).</li>
         </ul>
         <p><strong>Additions unique to this Rust port (not in any C# OpenNetLimit version):</strong></p>
         <ul class="plain-list">
-          <li><strong>MCP server for AI agents</strong> — <code>onl mcp</code> over stdio and <code>POST /mcp</code> on the service (26 tools, 5 resources, 4 prompts, legacy and 2026-07-28 MCP revisions, loopback without a token and API-key auth for other clients), plus a bundled Agent Skill (<code>skills/opennetlimit/SKILL.md</code>, installed with <code>scripts/install-skill.ps1</code>) for OpenCode, Claude Code and Codex. Details in the <a href="mcp.html">MCP guide</a>.</li>
-          <li><strong>Pin list overview freeze</strong> — freeze the whole app table's order on top of per-app pinning; remembered per user in <code>process-list-pin.txt</code>.</li>
-          <li><strong>Status-bar Pause / Resume button</strong> — one click beside Diagnostics to stop all limits and filtering (unloads WinDivert) or re-enable them.</li>
-          <li><strong>Version info section in Settings</strong> — build details (version, upstream base, build type, architecture, engine, license) and links back to the project page, source code, releases, issue tracker, MCP guide, third-party notices, license and the original OpenNetLimit.</li>
-          <li><strong>Own logo and app icon</strong> — the OpenNetLimit-rs gear, circuit and flow-arrow emblem with <strong>ONL</strong> (OpenNetLimit) and <strong>RS</strong> (Rust rebuild), used in the app, tray, installer, favicon and docs: the <strong style="color:#2CCAF6">blue arrows are download</strong> and the <strong style="color:#4BE5A2">green arrows are upload</strong>, circling the marks inside the gear; plus a single self-contained Rust binary with no .NET runtime needed.</li>
+          <li><strong>MCP server for AI agents</strong> - <code>onl mcp</code> over stdio and <code>POST /mcp</code> on the service (26 tools, 5 resources, 4 prompts, legacy and 2026-07-28 MCP revisions, loopback without a token and named API keys with last-used times and per-key revocation for other clients), plus a bundled Agent Skill (<code>skills/opennetlimit/SKILL.md</code>, installed with <code>scripts/install-skill.ps1</code>) for OpenCode, Claude Code and Codex. Details in the <a href="mcp.html">MCP guide</a>.</li>
+          <li><strong>Pin list overview freeze</strong> - freeze the whole app table's order on top of per-app pinning; remembered per user in <code>process-list-pin.txt</code>.</li>
+          <li><strong>Port lookup</strong> - <em>Port lookup</em> on the Connection log tab shows which process owns each local TCP or UDP socket, with search by port, process, PID or address. The CLI has <code>onl ports [PORT]</code> and the REST API has <code>GET /api/v1/ports?port=443</code>; <code>PORTS [PORT]</code> works over the local pipe too.</li>
+          <li><strong>Status-bar Pause / Resume button</strong> - one click beside Diagnostics to stop all limits and filtering (unloads WinDivert) or re-enable them.</li>
+          <li><strong>Version info section in Settings</strong> - build details (version, upstream base, build type, architecture, engine, license) and links back to the project page, source code, releases, issue tracker, MCP guide, third-party notices, license and the original OpenNetLimit.</li>
+          <li><strong>Own logo and app icon</strong> - the OpenNetLimit-RS gear, circuit and flow-arrow emblem with <strong>ONL</strong> (OpenNetLimit) and <strong>RS</strong> (Rust rebuild), used in the app, tray, installer, favicon and docs: the <strong style="color:#2CCAF6">blue arrows are download</strong> and the <strong style="color:#4BE5A2">green arrows are upload</strong>, circling the marks inside the gear; plus a single self-contained Rust binary with no .NET runtime needed.</li>
         </ul>
       </div>
     </div>
@@ -164,19 +165,19 @@
       <p class="kicker">Screenshots</p>
       <h2>Rules, schedules, alerts, history and settings</h2>
       <figure class="wide-shot">
-        <img src="assets/rules.png" width="1392" height="1063" loading="lazy" alt="OpenNetLimit Rules tab: a table of bandwidth rules per program with limits, schedules and groups, and an Alerts table underneath.">
+        <img src="assets/rules.png" width="1392" height="1063" loading="lazy" alt="OpenNetLimit-RS Rules tab: a table of bandwidth rules per program with limits, schedules and groups, and an Alerts table underneath.">
         <figcaption>Rules tab (sample data): filter box, limits, blocks, schedules, groups, data caps and state per program, with bandwidth alerts underneath.</figcaption>
       </figure>
       <figure class="wide-shot shot-gap">
-        <img src="assets/history.png" width="1392" height="1063" loading="lazy" alt="OpenNetLimit History tab: 24-hour bar chart of received and sent data with round axis labels, range choices and a Top apps table with share bars.">
+        <img src="assets/history.png" width="1392" height="1063" loading="lazy" alt="OpenNetLimit-RS History tab: 24-hour bar chart of received and sent data with round axis labels, range choices and a Top apps table with share bars.">
         <figcaption>History tab (sample data): internet and local totals, 24 hours to 12 months, a bar per hour or day, and the Top apps table for the selected range.</figcaption>
       </figure>
       <figure class="wide-shot shot-gap">
-        <img src="assets/connection-log.png" width="1392" height="1063" loading="lazy" alt="OpenNetLimit Connection log tab: table of recent connections with time, process, action, protocol, remote host, and rule, plus filter box and All/Blocked/Waiting filters.">
+        <img src="assets/connection-log.png" width="1392" height="1063" loading="lazy" alt="OpenNetLimit-RS Connection log tab: table of recent connections with time, process, action, protocol, remote host, and rule, plus filter box and All/Blocked/Waiting filters.">
         <figcaption>Connection log tab (sample data): recent allowed, blocked and Ask-mode waiting connections, filterable and copyable.</figcaption>
       </figure>
       <figure class="wide-shot shot-gap">
-        <img src="assets/settings.png" width="1392" height="1063" loading="lazy" alt="OpenNetLimit Settings tab: section list on the left, Display card with theme, language, speed units and text size, Engine card with Pause for games and Resume, Updates, and History retention.">
+        <img src="assets/settings.png" width="1392" height="1063" loading="lazy" alt="OpenNetLimit-RS Settings tab: section list on the left, Display card with theme, language, speed units and text size, Engine card with Pause for games and Resume, Updates, and History retention.">
         <figcaption>Settings tab: theme, language, speed units (bytes or bits per second) and text size, next to engine pause/resume, updates, history retention, auto-pause, metered networks and backup/restore.</figcaption>
       </figure>
     </div>
@@ -188,14 +189,14 @@
       <h2>A service, a driver, and thin clients</h2>
       <p class="section-lead">The service owns all state and runs as LocalSystem. The desktop app and CLI talk to it over a named pipe; when they are not elevated they fall back to the loopback HTTP API. AI agents use the same HTTP listener or the stdio bridge.</p>
 
-      <div class="diagram" role="img" aria-label="Diagram: the desktop UI, CLI and AI agents talk to the OpenNetLimit service over a named pipe or local HTTP; the service enforces limits with the WinDivert driver.">
+      <div class="diagram" role="img" aria-label="Diagram: the desktop UI, CLI and AI agents talk to the OpenNetLimit-RS service over a named pipe or local HTTP; the service enforces limits with the WinDivert driver.">
         <div class="diagram-clients">
           <div class="box"><strong>OpenNetLimit.UI.exe</strong><span>eframe / egui desktop app</span></div>
           <div class="box"><strong>onl.exe</strong><span>CLI and <code>onl mcp</code></span></div>
           <div class="box"><strong>AI agents</strong><span>MCP over stdio or HTTP</span></div>
         </div>
         <div class="diagram-link">named pipe <code>\\.\pipe\OpenNetLimit</code> · HTTP <code>127.0.0.1:47719</code> (REST + <code>/mcp</code>)</div>
-        <div class="box service"><strong>OpenNetLimit service</strong><span>rules, quotas, alerts, Ask mode, history, plugins</span></div>
+        <div class="box service"><strong>OpenNetLimit-RS service</strong><span>rules, quotas, alerts, Ask mode, history, plugins</span></div>
         <div class="diagram-link">WinDivert 2.2.2</div>
         <div class="box"><strong>WinDivert driver</strong><span>packet interception and re-injection</span></div>
       </div>
@@ -231,29 +232,29 @@ onl stats top --days 7
 onl pc-limit set --download 10240 --upload 1024
 onl pause --stay-paused
 onl snapshot</code></pre>
-          <p>Read-only commands work from any local account. Changes go over the named pipe (needs an elevated prompt) or over the REST API with an API key created by <code>onl api-key set --generate</code>.</p>
+          <p>Read-only commands work from any local account. Changes go over the named pipe (needs an elevated prompt) or over the REST API with an API key created by <code>onl api-key create --name laptop --generate</code> (named keys can be listed with <code>onl api-key list</code>, which shows last-used times, and revoked with <code>onl api-key revoke laptop</code>).</p>
           <p>Other commands cover rules import/export, groups, quotas, connections, alerts, Ask mode, history statistics, <code>selftest</code> and a redacted <code>diagnose</code> zip for bug reports.</p>
         </div>
         <div>
           <h3>MCP for AI agents</h3>
-          <p>OpenNetLimit is also an MCP server, so an agent can check traffic, add rules, answer Ask prompts or pause limiting with its own tools. Pick the transport your MCP host supports:</p>
-          <p><strong>1. stdio</strong> — desktop hosts such as Claude Desktop, Cursor, VS Code and OpenCode launch the bridge themselves. Add this to the host's MCP config:</p>
+          <p>OpenNetLimit-RS is also an MCP server, so an agent can check traffic, add rules, answer Ask prompts or pause limiting with its own tools. Pick the transport your MCP host supports:</p>
+          <p><strong>1. stdio</strong> - desktop hosts such as Claude Desktop, Cursor, VS Code and OpenCode launch the bridge themselves. Add this to the host's MCP config:</p>
           <pre><code>{
   "mcpServers": {
     "opennetlimit": {
-      "command": "C:\\Program Files\\OpenNetLimit\\onl.exe",
+      "command": "C:\\Program Files\\OpenNetLimit-RS\\onl.exe",
       "args": ["mcp"]
     }
   }
 }</code></pre>
-          <p><strong>2. Streamable HTTP</strong> — any host that takes a URL uses the service directly:</p>
+          <p><strong>2. Streamable HTTP</strong> - any host that takes a URL uses the service directly:</p>
           <pre><code>POST http://127.0.0.1:47719/mcp</code></pre>
           <p>With the service running and the host pointed at either one, ask in plain language: <em>"What is using my bandwidth right now?"</em>, <em>"Limit steam to 2 MB/s download"</em>, <em>"Which rules are active?"</em> or <em>"Pause limiting for gaming and stay paused."</em> The 26 tools cover status, live snapshots, rules, quotas, alert rules and events, the whole-PC limit, statistics, connections, Ask mode and pause/resume; 5 resources (<code>opennetlimit://status</code>, <code>snapshot</code>, <code>rules</code>, <code>pc-limit</code>, <code>docs/mcp</code>) and 4 prompts come with them.</p>
         </div>
       </div>
 
       <div class="callout">
-        <p><strong>Token rule.</strong> Requests to <code>/mcp</code> from <code>127.0.0.1</code> or <code>::1</code> need no token, so a local host works out of the box. Every other client must send the API key as <code>Authorization: Bearer &lt;key&gt;</code> (or <code>X-OpenNetLimit-Key</code>), even for read-only calls; create one with <code>onl api-key set --generate</code> in an Administrator terminal. Remote listening is opt-in through <code>OPENNETLIMIT_API_URLS</code> and <code>OPENNETLIMIT_ENABLE_REMOTE_API=1</code>.</p>
+        <p><strong>Token rule.</strong> Requests to <code>/mcp</code> from <code>127.0.0.1</code> or <code>::1</code> need no token, so a local host works out of the box. Every other client must send the API key as <code>Authorization: Bearer &lt;key&gt;</code> (or <code>X-OpenNetLimit-Key</code>), even for read-only calls; create a named key with <code>onl api-key create --name laptop --generate</code> in an Administrator terminal, list keys and last-used times with <code>onl api-key list</code>, and revoke one with <code>onl api-key revoke laptop</code>. Remote listening is opt-in through <code>OPENNETLIMIT_API_URLS</code> and <code>OPENNETLIMIT_ENABLE_REMOTE_API=1</code>.</p>
         <p>The server speaks the handshake-based MCP revisions (2024-11-05 through 2025-11-25) and the stateless 2026-07-28 revision (<code>server/discover</code>, per-request metadata). Full setup notes, tool reference and curl examples are in the <a href="mcp.html">MCP guide</a>.</p>
       </div>
     </div>
@@ -268,7 +269,7 @@ onl snapshot</code></pre>
       <div class="release-box">
         <div>
           <h3>Latest release</h3>
-          <p>The installer <code>OpenNetLimit-rs-&lt;tag&gt;-setup.exe</code>, or one zip with everything needed to run it: <code>onl.exe</code>, <code>OpenNetLimit.UI.exe</code>, <code>service\OpenNetLimit.Service.exe</code>, <code>WinDivert.dll</code>, <code>WinDivert64.sys</code>, the install and uninstall scripts, <code>mcp.md</code>, README, PORTING notes and license files.</p>
+          <p>The installer <code>OpenNetLimit-RS-&lt;tag&gt;-setup.exe</code>, or one zip with everything needed to run it: <code>onl.exe</code>, <code>OpenNetLimit.UI.exe</code>, <code>service\OpenNetLimit.Service.exe</code>, <code>WinDivert.dll</code>, <code>WinDivert64.sys</code>, the install and uninstall scripts, <code>mcp.md</code>, README, PORTING notes and license files.</p>
           <div class="actions">
             <a class="button primary" href="https://github.com/RoelandK/OpenNetLimit-rs/releases/latest">Open the latest release</a>
             <a class="button" href="https://github.com/RoelandK/OpenNetLimit-rs/releases">All releases</a>
@@ -277,8 +278,8 @@ onl snapshot</code></pre>
         <div class="install">
           <h3>Install</h3>
           <ol>
-            <li>Unpack the zip to a folder such as <code>C:\Tools\OpenNetLimit</code>.</li>
-            <li>Open an Administrator PowerShell there and run <code>.\Install-Service.ps1</code>. It registers the <code>OpenNetLimit</code> service and starts it.</li>
+            <li>Unpack the zip to a folder such as <code>C:\Tools\OpenNetLimit-RS</code>.</li>
+            <li>Open an Administrator PowerShell there and run <code>.\Install-Service.ps1</code>. It registers the <code>OpenNetLimit-RS</code> service and starts it.</li>
             <li>Start <code>OpenNetLimit.UI.exe</code>. The CLI is <code>onl.exe</code> (add the folder to your <code>PATH</code> to use it anywhere).</li>
           </ol>
         </div>
@@ -286,7 +287,7 @@ onl snapshot</code></pre>
 
       <h3>Build from source</h3>
       <pre><code>git clone https://github.com/RoelandK/OpenNetLimit-rs.git
-cd OpenNetLimit-rs
+cd OpenNetLimit-RS
 cargo test --workspace
 cargo build --release --workspace
 .\scripts\build-release.ps1</code></pre>
@@ -314,8 +315,8 @@ cargo build --release --workspace
 
       <div class="credits">
         <div>
-          <p><img src="assets/logo.png" width="72" height="72" alt="OpenNetLimit-rs logo: green arrows for upload and blue arrows for download around the ONL and RS marks inside a gear" style="float:left;margin:0 14px 6px 0"> <strong>About the logo:</strong> the blue arrows stand for <strong>download</strong> and the green arrows for <strong>upload</strong>, circling the <strong>ONL</strong> (OpenNetLimit) and <strong>RS</strong> (Rust rebuild) marks inside a gear — matching the blue download and green upload colours in the app and chart.</p>
-          <p>OpenNetLimit-rs is a Rust rewrite of <a href="https://github.com/SysAdminDoc/OpenNetLimit">OpenNetLimit</a> by SysAdminDoc. The original C# / .NET project is the base for the behaviour, rule engine semantics, JSON and pipe formats and desktop layout; the OpenNetLimit-rs logo and application icon (the gear, circuit and flow-arrow emblem with "RS") are original to this port. The original's license is the MIT License, copyright &copy; 2026 OpenNetLimit Contributors.</p>
+          <p><img src="assets/logo.png" width="72" height="72" alt="OpenNetLimit-RS logo: green arrows for upload and blue arrows for download around the ONL and RS marks inside a gear" style="float:left;margin:0 14px 6px 0"> <strong>About the logo:</strong> the blue arrows stand for <strong>download</strong> and the green arrows for <strong>upload</strong>, circling the <strong>ONL</strong> (OpenNetLimit) and <strong>RS</strong> (Rust rebuild) marks inside a gear - matching the blue download and green upload colours in the app and chart.</p>
+          <p>OpenNetLimit-RS is a Rust rewrite of <a href="https://github.com/SysAdminDoc/OpenNetLimit">OpenNetLimit</a> by SysAdminDoc. The original C# / .NET project is the base for the behaviour, rule engine semantics, JSON and pipe formats and desktop layout; the OpenNetLimit-RS logo and application icon (the gear, circuit and flow-arrow emblem with "RS") are original to this port. The original's license is the MIT License, copyright &copy; 2026 OpenNetLimit Contributors.</p>
           <p>This port is released under the same MIT License. Both copyright notices are kept in <a href="https://github.com/RoelandK/OpenNetLimit-rs/blob/master/LICENSE">LICENSE</a>, so the original copyright and permission notice travel with every copy and substantial portion of the work.</p>
           <p>WinDivert (&copy; Basil "basil00", <a href="https://github.com/basil00/WinDivert">github.com/basil00/WinDivert</a>) is dual-licensed under LGPL-3.0 or GPL-2.0; the prebuilt <code>WinDivert.dll</code> and <code>WinDivert64.sys</code> are included unmodified in the release package. The Rust crates used (eframe and egui, egui_plot, rfd, rusqlite with SQLite, serde, chrono, sha2 and others) are under their respective MIT or Apache-2.0 licenses. See <a href="https://github.com/RoelandK/OpenNetLimit-rs/blob/master/THIRD-PARTY-NOTICES.txt">THIRD-PARTY-NOTICES.txt</a> and <code>Cargo.lock</code>.</p>
           <p>This project is not affiliated with or endorsed by the original author.</p>
@@ -352,7 +353,7 @@ SOFTWARE.</div>
 
 <footer class="site-footer">
   <div class="wrap footer-inner">
-    <span>OpenNetLimit-rs · MIT · Windows 10 / 11 x64 · based on OpenNetLimit by SysAdminDoc</span>
+    <span>OpenNetLimit-RS · MIT · Windows 10 / 11 x64 · based on OpenNetLimit by SysAdminDoc</span>
     <span class="footer-links">
       <a href="https://github.com/RoelandK/OpenNetLimit-rs">GitHub</a>
       <a href="https://github.com/RoelandK/OpenNetLimit-rs/releases">Releases</a>

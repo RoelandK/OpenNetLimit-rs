@@ -1,10 +1,10 @@
-# OpenNetLimit agent skill
+# OpenNetLimit-RS agent skill
 
 `skills/opennetlimit/SKILL.md` is an Agent Skills-format skill that teaches coding agents
 (OpenCode, Claude Code, Codex and other hosts following the `SKILL.md` convention) how to use
-the OpenNetLimit MCP server: the tools, units, workflows, safety rules and how to revoke a key.
+the OpenNetLimit-RS MCP server: the tools, units, workflows, safety rules and how to revoke a key.
 
-It works together with the MCP server itself, which ships in the OpenNetLimit release
+It works together with the MCP server itself, which ships in the OpenNetLimit-RS release
 (`onl.exe mcp` over stdio, or `POST http://127.0.0.1:47719/mcp` on the service).
 
 ## Install the skill
@@ -29,15 +29,15 @@ Restart or reload your agent after installing so it picks up the new skill.
 
 ## Add the MCP server
 
-The skill assumes the OpenNetLimit MCP server is configured. Use the path where OpenNetLimit is
-installed; the installer puts it in `C:\Program Files\OpenNetLimit-rs\`.
+The skill assumes the OpenNetLimit-RS MCP server is configured. Use the path where OpenNetLimit-RS is
+installed; the installer puts it in `C:\Program Files\OpenNetLimit-RS\`.
 
 **OpenCode** (`opencode.json` / `opencode.jsonc`, inside the existing `mcp.servers` block):
 
 ```json
 "opennetlimit": {
   "type": "local",
-  "command": ["C:\\Program Files\\OpenNetLimit-rs\\onl.exe", "mcp"]
+  "command": ["C:\\Program Files\\OpenNetLimit-RS\\onl.exe", "mcp"]
 }
 ```
 
@@ -47,7 +47,7 @@ installed; the installer puts it in `C:\Program Files\OpenNetLimit-rs\`.
 {
   "mcpServers": {
     "opennetlimit": {
-      "command": "C:\\Program Files\\OpenNetLimit-rs\\onl.exe",
+      "command": "C:\\Program Files\\OpenNetLimit-RS\\onl.exe",
       "args": ["mcp"]
     }
   }
@@ -58,7 +58,7 @@ installed; the installer puts it in `C:\Program Files\OpenNetLimit-rs\`.
 
 ```toml
 [mcp_servers.opennetlimit]
-command = 'C:\Program Files\OpenNetLimit-rs\onl.exe'
+command = 'C:\Program Files\OpenNetLimit-RS\onl.exe'
 args = ["mcp"]
 ```
 

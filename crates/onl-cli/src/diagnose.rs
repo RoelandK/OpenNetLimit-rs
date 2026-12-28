@@ -142,7 +142,7 @@ pub fn traffic_shapers_in(running_services: &str) -> Vec<(String, String)> {
             out.push((
                 shaper.name.to_string(),
                 format!(
-                    "{} is running on this PC. It can hold apps to a low speed whatever OpenNetLimit is set to. To rule it out, {}.",
+                    "{} is running on this PC. It can hold apps to a low speed whatever OpenNetLimit-RS is set to. To rule it out, {}.",
                     shaper.name, shaper.turn_off
                 ),
             ));
@@ -256,7 +256,7 @@ pub fn describe_driver_blocks(events: &[DriverBlockEvent]) -> String {
             }
         }
         let file = match entry.ours {
-            Some(true) => "  file: OpenNetLimit's",
+            Some(true) => "  file: OpenNetLimit-RS's",
             Some(false) => "  file: at another path",
             None => "  file: couldn't be matched",
         };
@@ -2257,7 +2257,7 @@ pub fn create_bundle(
     let driver_events = sources.driver_block_events();
 
     let mut env = String::new();
-    env.push_str(&format!("OpenNetLimit version: {VERSION}\n"));
+    env.push_str(&format!("OpenNetLimit-RS version: {VERSION}\n"));
     env.push_str("Made by: onl\n");
     env.push_str(&format!("Generated UTC: {}\n", o_format(Utc::now())));
     env.push_str(&format!("OS: {} ({})\n", os_description(), os_architecture()));
@@ -2369,7 +2369,7 @@ pub fn create_bundle(
         )),
         Ok(text) => {
             let content = if text.trim().is_empty() {
-                "The Application event log has no entries from OpenNetLimit.".to_string()
+                "The Application event log has no entries from OpenNetLimit-RS.".to_string()
             } else {
                 redact_text(&capped(&text, MAX_EVENTS_TEXT))
             };
@@ -3209,7 +3209,7 @@ Log at C:/Users/Dana/AppData/Local/OpenNetLimit and C:\\\\Users\\\\Erin\\\\Deskt
         let self_test = tmp.path().join("last-selftest.txt");
         std::fs::write(
             &self_test,
-            "OpenNetLimit self test: 256.0 KB/s upload limit on onl\n  limited 262.1 KB/s  ok\nPASS\nlog in C:\\Users\\Bob\\AppData",
+            "OpenNetLimit-RS self test: 256.0 KB/s upload limit on onl\n  limited 262.1 KB/s  ok\nPASS\nlog in C:\\Users\\Bob\\AppData",
         )
         .unwrap();
         let service_exe = service_folder.join("OpenNetLimit.Service.exe");
@@ -3327,7 +3327,7 @@ Log at C:/Users/Dana/AppData/Local/OpenNetLimit and C:\\\\Users\\\\Erin\\\\Deskt
             calls.borrow_mut().push(ep.to_string());
             match ep {
                 "/api/v1/rules" => Err("{\"error\":\"stats unavailable\"}".to_string()),
-                "/api/v1/status" => Err("The OpenNetLimit service didn't answer in time.".to_string()),
+                "/api/v1/status" => Err("The OpenNetLimit-RS service didn't answer in time.".to_string()),
                 _ => Ok(None),
             }
         };
@@ -3509,7 +3509,7 @@ Log at C:/Users/Dana/AppData/Local/OpenNetLimit and C:\\\\Users\\\\Erin\\\\Deskt
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("2026-12-23 06:29:12 UTC  event 3077  WinDivert64.sys blocked"), "{}", lines[0]);
         assert!(lines[0].contains("by: The Windows Driver Policy"), "{}", lines[0]);
-        assert!(lines[0].ends_with("file: OpenNetLimit's"), "{}", lines[0]);
+        assert!(lines[0].ends_with("file: OpenNetLimit-RS's"), "{}", lines[0]);
         assert!(lines[1].ends_with("file: at another path"), "{}", lines[1]);
 
         // Audit mode: the Windows Driver Policy only records that it would block.

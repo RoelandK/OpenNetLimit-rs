@@ -409,8 +409,8 @@ mod imp {
     fn describe_connect_error(code: Dword) -> String {
         match code {
             ERROR_FILE_NOT_FOUND | ERROR_PIPE_BUSY => "Service not running".to_string(),
-            5 => "Access is denied while opening the OpenNetLimit service pipe.".to_string(),
-            other => format!("Couldn't open the OpenNetLimit service pipe (error {other})."),
+            5 => "Access is denied while opening the OpenNetLimit-RS service pipe.".to_string(),
+            other => format!("Couldn't open the OpenNetLimit-RS service pipe (error {other})."),
         }
     }
 

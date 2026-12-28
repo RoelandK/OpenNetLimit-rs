@@ -4,7 +4,8 @@
 //! persistence, readable by the service account), with the older DPAPI machine-scope file
 //! `%ProgramData%\OpenNetLimit\apikey.protected` migrated on first load.
 
-use crate::paths::legacy_api_key_path;
+use super::api_key_settings::RegisteredKey;
+use crate::paths::{api_keys_path, legacy_api_key_path};
 use std::ffi::{c_void, OsStr};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
@@ -116,6 +117,52 @@ impl ProtectedKeyStore {
             std::fs::remove_file(&legacy).map_err(|e| e.to_string())?;
         }
         Ok(())
+    }
+
+    /// Loads the named API keys, migrating the old single key as `default` on first run.
+    pub fn load_registered_keys() -> Vec<RegisteredKey> {
+        let path = api_keys_path();
+        if let Ok(encrypted) = std::fs::read(&path) {
+            if let Ok(plain) = Self::dpapi_unprotect(&encrypted) {
+                if let Ok(keys) = serde_json::from_slice::<Vec<RegisteredKey>>(&plain) {
+                    if keys.iter().any(|key| !key.key.trim().is_empty()) {
+                        return keys;
+                    }
+                }
+            }
+        }
+        let Some(legacy) = Self::load_key() else {
+            return Vec::new();
+        };
+        let entry = RegisteredKey::new("default", legacy);
+        let migrated = Self::save_registered_keys(std::slice::from_ref(&entry)).is_ok();
+        if migrated {
+            let _ = Self::delete_key();
+        }
+        vec![entry]
+    }
+
+    /// Saves the named API keys in the service's DPAPI-protected data file.
+    pub fn save_registered_keys(keys: &[RegisteredKey]) -> Result<(), String> {
+        let json = serde_json::to_vec(keys).map_err(|e| e.to_string())?;
+        let encrypted = Self::dpapi_protect(&json)?;
+        let path = api_keys_path();
+        if let Some(dir) = path.parent() {
+            if !dir.as_os_str().is_empty() {
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            }
+        }
+        std::fs::write(&path, encrypted).map_err(|e| e.to_string())
+    }
+
+    /// Removes the named API keys file. Missing is already removed.
+    pub fn delete_registered_keys() -> Result<(), String> {
+        let path = api_keys_path();
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     /// Loads the VirusTotal key saved with `onl virustotal-key set`, or None.

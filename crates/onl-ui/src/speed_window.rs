@@ -399,7 +399,7 @@ mod imp {
         unsafe {
             let instance = GetModuleHandleW(std::ptr::null());
             let class_name = wide("OpenNetLimitSpeedWindow");
-            let window_name = wide("OpenNetLimit speeds");
+            let window_name = wide("OpenNetLimit-RS speeds");
             let class = WndClassW {
                 style: 0,
                 lpfn_wnd_proc: Some(wnd_proc),

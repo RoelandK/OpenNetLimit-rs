@@ -89,7 +89,7 @@ jobs:
           RUN_NUMBER: ${{ github.run_number }}
         run: |
           $tag = if ($env:REF_TYPE -eq 'tag') { $env:REF_NAME } else { "dev-$($env:RUN_NUMBER)" }
-          $name = "OpenNetLimit-rs-$tag-win-x64"
+          $name = "OpenNetLimit-RS-$tag-win-x64"
           Copy-Item -LiteralPath dist -Destination $name -Recurse
           Compress-Archive -Path $name -DestinationPath "$name.zip"
           "ZIP=$name.zip" | Out-File -FilePath $env:GITHUB_ENV -Append
@@ -98,10 +98,10 @@ jobs:
         if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
-          name: OpenNetLimit-rs ${{ github.ref_name }}
+          name: OpenNetLimit-RS ${{ github.ref_name }}
           files: |
-            OpenNetLimit-rs-*-win-x64.zip
-            artifacts/OpenNetLimit-rs-*-setup.exe
+            OpenNetLimit-RS-*-win-x64.zip
+            artifacts/OpenNetLimit-RS-*-setup.exe
           fail_on_unmatched_files: true
           generate_release_notes: true
 
@@ -111,8 +111,8 @@ jobs:
         with:
           name: opennetlimit-rs-win-x64
           path: |
-            OpenNetLimit-rs-*-win-x64.zip
-            artifacts/OpenNetLimit-rs-*-setup.exe
+            OpenNetLimit-RS-*-win-x64.zip
+            artifacts/OpenNetLimit-RS-*-setup.exe
 
   arm64-readiness:
     name: Verify ARM64 compile readiness (no ARM64 package)

@@ -20,6 +20,7 @@ mod i18n;
 mod localization;
 mod overrun;
 mod pipe_client;
+mod port_lookup;
 mod power_watch;
 mod process_pins;
 mod redaction;
@@ -59,12 +60,12 @@ fn main() -> eframe::Result {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([window_fit::DEFAULT_WIDTH, window_fit::DEFAULT_HEIGHT])
             .with_min_inner_size([window_fit::MIN_WIDTH, window_fit::MIN_HEIGHT])
-            .with_title("OpenNetLimit")
-            .with_app_id("OpenNetLimit"),
+            .with_title("OpenNetLimit-RS")
+            .with_app_id("OpenNetLimit-RS"),
         ..Default::default()
     };
     eframe::run_native(
-        "OpenNetLimit",
+        "OpenNetLimit-RS",
         options,
         Box::new(move |cc| Ok(Box::new(app::OnlApp::new(cc, guard)) as Box<dyn eframe::App>)),
     )

@@ -65,9 +65,9 @@ fn table(lang: Lang) -> &'static [(&'static str, &'static str)] {
 /// Strings for controls the egui port adds that have no counterpart in the WPF resource files
 /// (the Settings tab, text-based import/export and file-dialog titles). Sorted by key.
 pub static EXTRA: &[(&str, &str, &str, &str)] = &[
-    ("AdminBanner_Text", "OpenNetLimit isn't running as administrator. Changes are disabled — restart it as administrator to edit rules, limits and settings.", "¿OpenNetLimit no se está ejecutando como administrador? Los cambios están deshabilitados: reinícialo como administrador para editar reglas, límites y configuración.", "OpenNetLimit 当前未以管理员身份运行，更改已禁用。请以管理员身份重新启动以编辑规则、限制和设置。"),
+    ("AdminBanner_Text", "OpenNetLimit-RS isn't running as administrator. Changes are disabled; restart it as administrator to edit rules, limits and settings.", "¿OpenNetLimit-RS no se está ejecutando como administrador? Los cambios están deshabilitados: reinícialo como administrador para editar reglas, límites y configuración.", "OpenNetLimit-RS 当前未以管理员身份运行，更改已禁用。请以管理员身份重新启动以编辑规则、限制和设置。"),
     ("AdminBanner_Button", "Restart as administrator", "Reiniciar como administrador", "以管理员身份重新启动"),
-    ("AdminBanner_RestartFailed", "OpenNetLimit couldn't restart as administrator (the elevation prompt was cancelled or denied).", "OpenNetLimit no pudo reiniciarse como administrador (se canceló o denegó el aviso de elevación).", "OpenNetLimit 无法以管理员身份重新启动（提升权限提示被取消或拒绝）。"),
+    ("AdminBanner_RestartFailed", "OpenNetLimit-RS couldn't restart as administrator (the elevation prompt was cancelled or denied).", "OpenNetLimit-RS no pudo reiniciarse como administrador (se canceló o denegó el aviso de elevación).", "OpenNetLimit-RS 无法以管理员身份重新启动（提升权限提示被取消或拒绝）。"),
     ("Columns_Reset", "Reset columns", "Restablecer columnas", "重置列宽"),
     ("Columns_ResizeHint", "Drag to resize this column. Double-click to reset all columns to their designed widths.", "Arrastra para cambiar el ancho de esta columna. Haz doble clic para restablecer todas las columnas.", "拖动以调整此列宽度。双击可将所有列恢复为默认宽度。"),
     ("ProcessList_PinHint", "Pin to top: keep this row at the top of the list so it stops moving around.", "Fijar arriba: mantén esta fila en la parte superior de la lista para que deje de moverse.", "固定到顶部：将此行保留在列表顶部，使其不再移动。"),
@@ -232,7 +232,7 @@ pub static EXTRA: &[(&str, &str, &str, &str)] = &[
     ("ConnLog_CopyHint", "Copies the selected rows, or every row showing when none are selected", "Copia las filas seleccionadas, o todas las visibles si no hay ninguna", "复制已选行；未选择时复制所有可见行"),
     ("ConnLog_ClearHint", "Empties this list. The service keeps its own log.", "Vacía esta lista. El servicio conserva su propio registro.", "清空此列表。服务自己的日志会保留。"),
     ("ConnLog_RuleAskMode", "Ask mode", "Modo de pregunta", "询问模式"),
-    ("Empty_NotConnected", "Not connected to the OpenNetLimit service, so there's nothing to show yet. This fills in as soon as it's back.", "No hay conexión con el servicio de OpenNetLimit, así que todavía no hay nada que mostrar. Se llenará en cuanto vuelva.", "尚未连接到 OpenNetLimit 服务，暂无内容可显示。服务恢复后会自动填充。"),
+    ("Empty_NotConnected", "Not connected to the OpenNetLimit-RS service, so there's nothing to show yet. This fills in as soon as it's back.", "No hay conexión con el servicio de OpenNetLimit-RS, así que todavía no hay nada que mostrar. Se llenará en cuanto vuelva.", "尚未连接到 OpenNetLimit-RS 服务，暂无内容可显示。服务恢复后会自动填充。"),
     // ----- History retention (1.3.1) ----------------------------------------------------------
     ("Settings_RetentionDays", "{0} days", "{0} días", "{0} 天"),
     ("Settings_HistoryHourly", "Keep hourly detail", "Guardar el detalle por hora", "保留每小时明细"),
@@ -246,8 +246,8 @@ pub static EXTRA: &[(&str, &str, &str, &str)] = &[
     ("History_Restored", "Traffic history is kept as long as before. Nothing was removed.", "El historial de tráfico se guarda tanto tiempo como antes. No se eliminó nada.", "流量历史的保留时间已恢复原样，没有删除任何数据。"),
     ("History_RestoredLate", "Traffic history is kept as long as before, but the cleanup at {0} had already removed the older part.", "El historial de tráfico se guarda tanto tiempo como antes, pero la limpieza del {0} ya había eliminado la parte más antigua.", "流量历史的保留时间已恢复原样，但 {0} 的清理已删除较早的部分。"),
     ("Problem_NotSaved", "What you changed is in force but couldn't be saved to {0}, so a restart will lose it: {1}", "Lo que cambiaste ya se aplica, pero no se pudo guardar en {0}, así que se perderá al reiniciar: {1}", "所做的更改已生效，但无法保存到 {0}，重启后会丢失：{1}"),
-    ("Settings_AutoPauseReadOnly", "To change this, run OpenNetLimit as administrator with the service connected.", "Para cambiar esto, ejecuta OpenNetLimit como administrador con el servicio conectado.", "若要更改，请以管理员身份运行 OpenNetLimit 并连接服务。"),
-    ("Settings_InvalidServiceResponse", "The service sent back something OpenNetLimit couldn't read.", "El servicio respondió algo que OpenNetLimit no pudo leer.", "服务返回了 OpenNetLimit 无法读取的内容。"),
+    ("Settings_AutoPauseReadOnly", "To change this, run OpenNetLimit-RS as administrator with the service connected.", "Para cambiar esto, ejecuta OpenNetLimit-RS como administrador con el servicio conectado.", "若要更改，请以管理员身份运行 OpenNetLimit-RS 并连接服务。"),
+    ("Settings_InvalidServiceResponse", "The service sent back something OpenNetLimit-RS couldn't read.", "El servicio respondió algo que OpenNetLimit-RS no pudo leer.", "服务返回了 OpenNetLimit-RS 无法读取的内容。"),
     // ----- Limit-overrun notices (1.3.1) ------------------------------------------------------
     ("Overrun_Title", "Limit didn't hold", "El límite no se cumplió", "限速未生效"),
     ("Overrun_DownloadVerb", "downloaded", "descargó", "下载了"),

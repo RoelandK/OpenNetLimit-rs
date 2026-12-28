@@ -479,7 +479,7 @@ impl DemoService {
             return Err("This isn't a backup of the setup. A backup says its version.".to_string());
         }
         if version > 1 {
-            return Err("This backup comes from a newer version of OpenNetLimit. Update this one first.".to_string());
+            return Err("This backup comes from a newer version of OpenNetLimit-RS. Update this one first.".to_string());
         }
         if let Some((unknown, _)) = file
             .iter()
@@ -988,6 +988,12 @@ impl DemoService {
                 let entries = crate::connection_log::demo_entries(Utc::now());
                 serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into())
             }
+            "PORTS" => serde_json::json!([
+                {"protocol":"Tcp","localAddress":"0.0.0.0","localPort":27036,"processId":10288,"processName":"steam","processPath":r"C:\Program Files (x86)\Steam\steam.exe"},
+                {"protocol":"Tcp","localAddress":"127.0.0.1","localPort":9222,"processId":6220,"processName":"chrome","processPath":r"C:\Program Files\Google\Chrome\Application\chrome.exe"},
+                {"protocol":"Tcp","localAddress":"::","localPort":445,"processId":4,"processName":"System","processPath":null},
+                {"protocol":"Udp","localAddress":"0.0.0.0","localPort":51820,"processId":30844,"processName":"Teams","processPath":r"C:\Program Files\WindowsApps\Teams.exe"}
+            ]).to_string(),
             "HISTORY" => serde_json::to_string(&self.history_status(None)).unwrap_or_else(|_| "{}".into()),
             "SET_HISTORY" => match HistoryRetentionChange::parse(payload) {
                 Ok(change) => {

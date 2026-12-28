@@ -269,7 +269,7 @@ pub fn send_async(
         }
         Err(err) => {
             http_error = Some(if err.is_timeout {
-                HttpError::new("The OpenNetLimit service didn't answer in time.")
+                HttpError::new("The OpenNetLimit-RS service didn't answer in time.")
             } else {
                 err
             });
@@ -405,6 +405,14 @@ pub fn try_map_to_pipe_command(
             }
             if eq_path(path, "/api/v1/connections") {
                 return Some("CONNECTION_LOG".into());
+            }
+            if eq_path(path, "/api/v1/ports") {
+                return Some(
+                    match query.get("port") {
+                        Some(port) if !port.trim().is_empty() => format!("PORTS {}", port.trim()),
+                        _ => "PORTS".into(),
+                    },
+                );
             }
             if eq_path(path, "/api/v1/connections/open") {
                 return Some(
@@ -902,7 +910,7 @@ mod tests {
             Duration::from_secs(100),
         )
         .unwrap_err();
-        assert_eq!(err.message, "The OpenNetLimit service didn't answer in time.");
+        assert_eq!(err.message, "The OpenNetLimit-RS service didn't answer in time.");
 
         let sent = Mutex::new(Vec::new());
         let pipe = |command: &str, _: Option<Duration>| {
@@ -1065,6 +1073,9 @@ mod tests {
         assert_eq!(map(HttpMethod::Get, "/api/v1/alerts/events", None).as_deref(), Some("ALERT_EVENTS"));
         assert_eq!(map(HttpMethod::Get, "/api/v1/groups", None).as_deref(), Some("GROUPS"));
         assert_eq!(map(HttpMethod::Get, "/api/v1/connections", None).as_deref(), Some("CONNECTION_LOG"));
+        assert_eq!(map(HttpMethod::Get, "/api/v1/ports", None).as_deref(), Some("PORTS"));
+        assert_eq!(map(HttpMethod::Get, "/api/v1/ports?port=443", None).as_deref(), Some("PORTS 443"));
+        assert_eq!(map(HttpMethod::Get, "/api/v1/ports?port=", None).as_deref(), Some("PORTS"));
         assert_eq!(map(HttpMethod::Get, "/api/v1/connections/open?pid=1234", None).as_deref(), Some("CONNECTIONS 1234"));
         assert_eq!(map(HttpMethod::Get, "/api/v1/connections/open", None).as_deref(), Some("CONNECTIONS"));
         assert_eq!(map(HttpMethod::Get, "/api/v1/groups/My%20Group", None).as_deref(), Some("GROUP_RULES My Group"));
@@ -1190,7 +1201,7 @@ mod tests {
         assert!(matches!(err, PipeError::ReplyTimeout(_)));
         assert_eq!(
             err.message(),
-            "The OpenNetLimit service didn't answer within 0 seconds."
+            "The OpenNetLimit-RS service didn't answer within 0 seconds."
         );
         assert!(started.elapsed() < Duration::from_millis(700));
         server.join().unwrap();
@@ -1206,7 +1217,7 @@ mod tests {
         assert_eq!(err, PipeError::Closed);
         assert_eq!(
             err.message(),
-            "The OpenNetLimit service closed the pipe without replying."
+            "The OpenNetLimit-RS service closed the pipe without replying."
         );
         server.join().unwrap();
     }

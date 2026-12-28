@@ -1,15 +1,15 @@
-<p align="center"><img src="docs/assets/logo.png" width="128" alt="OpenNetLimit-rs logo: green arrows for upload and blue arrows for download around the ONL and RS marks inside a gear"></p>
+<p align="center"><img src="docs/assets/logo.png" width="128" alt="OpenNetLimit-RS logo: green arrows for upload and blue arrows for download around the ONL and RS marks inside a gear"></p>
 
-<p align="center"><sub>The OpenNetLimit-rs logo: green arrows are upload, blue arrows are download, circling the <strong>ONL</strong> (OpenNetLimit) and <strong>RS</strong> (Rust rebuild) marks inside the gear.</sub></p>
+<p align="center"><sub>The OpenNetLimit-RS logo: green arrows are upload, blue arrows are download, circling the <strong>ONL</strong> (OpenNetLimit) and <strong>RS</strong> (Rust rebuild) marks inside the gear.</sub></p>
 
-# OpenNetLimit-rs
+# OpenNetLimit-RS
 
 A Rust rewrite of [OpenNetLimit](https://github.com/SysAdminDoc/OpenNetLimit) 1.3.1: per-application
 bandwidth control for Windows. A service enforces download and upload limits through the signed
 WinDivert driver; a desktop app, a command-line tool, a loopback REST API and an MCP server talk to
 it.
 
-![OpenNetLimit desktop app on the Real-time tab, with Steam pinned to the top and inline limits in the per-app table](docs/assets/realtime.png)
+![OpenNetLimit-RS desktop app on the Real-time tab, with Steam pinned to the top and inline limits in the per-app table](docs/assets/realtime.png)
 
 *Real-time tab on built-in sample data. The pushpin keeps Steam at the top; limits, priority and
 Block are edited directly in the row.*
@@ -21,12 +21,12 @@ Project page: [`docs/index.html`](docs/index.html) (ready for GitHub Pages, serv
 New builds are published as **GitHub Releases**:
 <https://github.com/RoelandK/OpenNetLimit-rs/releases/latest>
 
-Each release attaches `OpenNetLimit-rs-<tag>-win-x64.zip` and the Inno Setup installer
-`OpenNetLimit-rs-<tag>-setup.exe`, built by the [release workflow](.github/workflows/release.yml)
+Each release attaches `OpenNetLimit-RS-<tag>-win-x64.zip` and the Inno Setup installer
+`OpenNetLimit-RS-<tag>-setup.exe`, built by the [release workflow](.github/workflows/release.yml)
 from the tagged commit. The zip contains:
 
 ```
-OpenNetLimit-rs-<tag>-win-x64\
+OpenNetLimit-RS-<tag>-win-x64\
   Install-Service.ps1          run from an Administrator PowerShell
   Uninstall-Service.ps1
   onl.exe                      CLI + `onl mcp`
@@ -38,7 +38,7 @@ OpenNetLimit-rs-<tag>-win-x64\
     WinDivert64.sys
 ```
 
-Install: run `OpenNetLimit-rs-<tag>-setup.exe` (per-machine, installs under Program Files and
+Install: run `OpenNetLimit-RS-<tag>-setup.exe` (per-machine, installs under Program Files and
 registers the service), or unpack the zip, run `.\Install-Service.ps1` from an Administrator
 PowerShell, then start `OpenNetLimit.UI.exe`. Builds are not code-signed, so SmartScreen may warn
 on first run.
@@ -92,7 +92,8 @@ on first run.
   files set aside, Host/Origin checks on the REST listener, HTTPS listener prefixes via TLS
   certificate config, HTTPS-only webhooks, the service installed under Program Files, Windows
   Event Log output, crash-restart backoff for the pipe server, driver signature-expiry status,
-  API keys protected with DPAPI and the VirusTotal key in Credential Manager.
+  named API keys protected with DPAPI with per-key last-used times and revocation, and the
+  VirusTotal key in Credential Manager.
 - **Local automation**: loopback REST API on `127.0.0.1:47719` (keyed mutations, remote access
   opt-in, optional HTTPS) and an MCP server for AI agents.
 
@@ -100,26 +101,26 @@ on first run.
 
 Compared with the original OpenNetLimit 1.1.0 (the upstream 1.3.1 additions ported here):
 
-- **Settings tab** — Display (theme, language, byte/bit speeds, text size, *Speeds on top*),
+- **Settings tab** - Display (theme, language, byte/bit speeds, text size, *Speeds on top*),
   Engine pause/resume, Updates (with in-app install), History retention, Service connection,
   Diagnostics, plus in-app editors for anti-cheat auto-pause, metered networks and backup/restore.
-- **Pinning and sorting** — right-click *Pin to top* per app, remembered column sort, and a
+- **Pinning and sorting** - right-click *Pin to top* per app, remembered column sort, and a
   separate *Pin list* toggle that freezes the whole table order.
-- **Grouped apps** — one row per program with its processes, connections and sub-tasks nested
+- **Grouped apps** - one row per program with its processes, connections and sub-tasks nested
   underneath, per-app icons and Windows file descriptions instead of a flat process list.
-- **Connection log tab** — recent allowed, blocked and Ask-mode waiting connections with search,
+- **Connection log tab** - recent allowed, blocked and Ask-mode waiting connections with search,
   All/Blocked/Waiting filters, copy and clear-local.
-- **Rule profiles and automation** — profiles with automatic program/network triggers and their
+- **Rule profiles and automation** - profiles with automatic program/network triggers and their
   own whole-PC limit, anti-cheat auto-pause watchlist, user-marked metered networks,
   Ask-on-metered, backup/restore with preview and undo, PC-limit suggestion/check/follow-line,
   quota reset day, forecast and active hours, and *Include programs it starts* family rules.
-- **More rule controls** — sectioned rule form, notes, traffic scope (all/internet/local), port
+- **More rule controls** - sectioned rule form, notes, traffic scope (all/internet/local), port
   ranges and lists, multiple schedule stretches, per-process limits for host programs, *Leave out
   of the whole-PC limit*, shared per-app limits, fair packet pacing and wire-size/scope-split
   accounting.
-- **Domain rules and publisher checks** — DNS, TLS SNI and Windows ETW DNS names; Authenticode
+- **Domain rules and publisher checks** - DNS, TLS SNI and Windows ETW DNS names; Authenticode
   publisher verification in Ask mode with updater wildcard suggestions.
-- **Feedback and polish** — undo toasts, over-limit notices, speed units/sizes everywhere, text
+- **Feedback and polish** - undo toasts, over-limit notices, speed units/sizes everywhere, text
   size, themes, tray tooltips/balloons, single-instance guard, crash log, connection close, rule
   explain/missing, zip diagnostics, Event Log output, ACL-locked data folder, HTTPS REST listener
   prefixes, Event Log, pipe restart backoff, driver signature status, Inno Setup setup executable,
@@ -129,21 +130,25 @@ Compared with the original OpenNetLimit 1.1.0 (the upstream 1.3.1 additions port
 
 Unique to this Rust port (not in any C# OpenNetLimit version):
 
-- **MCP server for AI agents** — `onl mcp` over stdio and `POST /mcp` on the service: 26 tools,
+- **MCP server for AI agents** - `onl mcp` over stdio and `POST /mcp` on the service: 26 tools,
   5 resources, 4 prompts, legacy and 2026-07-28 MCP revisions, loopback without a token and
-  API-key auth for other clients. The readable guide is the
+  named API keys with last-used times and per-key revocation for other clients. The readable
+  guide is the
   [MCP page](https://roelandk.github.io/OpenNetLimit-rs/mcp.html) (Markdown:
   [`docs/mcp.md`](docs/mcp.md)), and a bundled Agent Skill
   ([`skills/opennetlimit/SKILL.md`](skills/opennetlimit/SKILL.md), installed with
   `scripts/install-skill.ps1`) teaches OpenCode, Claude Code and Codex how to use it.
-- **Pin list overview freeze** — freeze the whole app table's order on top of per-app pinning;
+- **Pin list overview freeze** - freeze the whole app table's order on top of per-app pinning;
   remembered per user in `process-list-pin.txt`.
-- **Status-bar Pause / Resume button** — one click beside *Diagnostics file* to stop all limits
+- **Port lookup** - *Port lookup* on the Connection log tab shows which process owns each local TCP
+  or UDP socket, with search by port, process, PID or address. The CLI has `onl ports [PORT]` and
+  the REST API has `GET /api/v1/ports?port=443`; `PORTS [PORT]` works over the local pipe too.
+- **Status-bar Pause / Resume button** - one click beside *Diagnostics file* to stop all limits
   and filtering (unloads WinDivert) or re-enable them, with tooltips explaining each.
-- **Version info section in Settings** — build details (version, upstream base, build type,
+- **Version info section in Settings** - build details (version, upstream base, build type,
   architecture, engine, license) and links back to the project page, source code, releases,
   issue tracker, MCP guide, third-party notices, license and the original OpenNetLimit.
-- **Own logo and app icon** — the OpenNetLimit-rs gear, circuit and flow-arrow emblem with "RS",
+- **Own logo and app icon** - the OpenNetLimit-RS gear, circuit and flow-arrow emblem with "RS",
   used in the app, tray, installer, favicon and docs; a single self-contained Rust build with no
   .NET runtime needed.
 
@@ -161,7 +166,10 @@ hosts. The service also serves `POST http://127.0.0.1:47719/mcp` (Streamable HTT
 responses). Loopback requests from `127.0.0.1` / `::1` need no token; every other client must
 send the API key as `Authorization: Bearer <key>` or `X-OpenNetLimit-Key: <key>` even for
 read-only calls (`401` + `WWW-Authenticate` when missing or wrong, `403` when no key is
-configured). Create a key with `onl api-key set --generate` in an Administrator terminal.
+configured). Create a named key with `onl api-key create --name laptop --generate` in an
+Administrator terminal, list saved keys with `onl api-key list` (names, ids, creation and last-used
+times) and revoke one with `onl api-key revoke laptop` (or its id). `onl api-key set` replaces all
+saved keys with one `default` key, and `onl api-key clear` removes them all.
 
 The 26 tools cover status, live snapshots, rules, quotas, alert rules and events, the whole-PC
 limit, statistics, connections, Ask mode and pause/resume, plus resources and prompts. The
@@ -172,7 +180,8 @@ stateless 2026-07-28 revision. Setup, curl examples and protocol details are in
 REST API and CLI notes: read-only commands work from any local account; changes go over the
 named pipe (needs an elevated prompt) or the REST API with an API key. The REST listener is
 disabled unless `OPENNETLIMIT_API_URLS` / options enable it; remote listening needs a saved API
-key and `OPENNETLIMIT_ENABLE_REMOTE_API=1`. API keys are protected with DPAPI.
+key and `OPENNETLIMIT_ENABLE_REMOTE_API=1`. Named API keys are protected with DPAPI, record when
+each one was last used, and can be revoked one at a time.
 
 ## Build from source
 
@@ -180,10 +189,10 @@ Requirements: Windows 10/11 x64, stable Rust and a C compiler for the bundled SQ
 MinGW-w64 gcc; the original port was developed with `x86_64-pc-windows-gnu` and MinGW in `PATH`).
 
 ```powershell
-cargo test --workspace          # 1110 tests
+cargo test --workspace          # 1121 tests
 cargo build --release --workspace
 ./scripts/build-release.ps1     # assembles .\dist and downloads WinDivert 2.2.2 x64
-./scripts/build-installer.ps1   # optional: compiles OpenNetLimit-rs-<version>-setup.exe (Inno Setup 6.3+)
+./scripts/build-installer.ps1   # optional: compiles OpenNetLimit-RS-<version>-setup.exe (Inno Setup 6.3+)
 ```
 
 `scripts/build-release.ps1` also copies `docs/mcp.md`, `LICENSE` and `THIRD-PARTY-NOTICES.txt`
@@ -210,13 +219,13 @@ It walks the tabs, saves `realtime.png`, `rules.png`, `history.png`, `settings.p
 | `crates/onl-core` | lib `onl_core` | Models, JSON enums, rule matching, whole-PC limit, helpers, IPC command names (no unsafe code) |
 | `crates/onl-engine` | lib `onl_engine` | Token buckets, fair share, per-process and shared app limiter, line follower, packet scheduler, rule engine with profiles/publisher filters/scopes, quotas with reset days and forecasts, alerts, Ask mode, process families, ETW DNS watcher, auto-pause watcher, flow tracking, DNS, socket owners, tunnels, WinDivert FFI and packet loop, driver lifecycle and signature expiry, ServiceHosts exit watching, NLM COM events |
 | `crates/onl-service` | lib + `onl-service.exe` | Windows service host and console mode, Event Log writer, state files, SQLite history with retention and scope split, named-pipe server with restart backoff, REST API (HTTP and HTTPS) with Host/Origin checks, API key and VirusTotal key storage, backup/restore, profiles, auto-pause, metered networks, plugins, GeoIP, VirusTotal |
-| `crates/onl-cli` | `onl.exe` | Full CLI (`status`, `snapshot`, `rules` (incl. `explain`, `missing`), `stats`, `pc-limit` (incl. `suggest`), `connections` (incl. `close`), `ask` (incl. `metered`), `alerts`, `groups`, `quotas`, `history`, `profile`, `auto-pause`, `metered`, `backup`/`restore`, `data`, `update`, `plugins`, `pause`/`resume`, `selftest`, `diagnose`, `api-key`, `virustotal-key`) and the MCP stdio bridge |
+| `crates/onl-cli` | `onl.exe` | Full CLI (`status`, `snapshot`, `rules` (incl. `explain`, `missing`), `stats`, `pc-limit` (incl. `suggest`), `connections` (incl. `close`), `ports`, `ask` (incl. `metered`), `alerts`, `groups`, `quotas`, `history`, `profile`, `auto-pause`, `metered`, `backup`/`restore`, `data`, `update`, `plugins`, `pause`/`resume`, `selftest`, `diagnose`, `api-key`, `virustotal-key`) and the MCP stdio bridge |
 | `crates/onl-mcp` | lib `onl_mcp` | MCP server: 26 tools, 5 resources, 4 prompts, legacy and 2026-07-28 protocol revisions, shared by `onl mcp` and `POST /mcp` |
-| `crates/onl-ui` | `onl-ui.exe` | eframe/egui desktop dashboard in English, Spanish and Simplified Chinese: real-time table, connection log tab, rules/alerts with profile toolbar, history charts, settings with in-app editors (profiles, auto-pause, metered networks, backup/restore, history retention, updates, power watch), zip diagnostics, first-run wizard, demo mode, notification-area icon |
+| `crates/onl-ui` | `onl-ui.exe` | eframe/egui desktop dashboard in English, Spanish and Simplified Chinese: real-time table, connection log tab with port lookup, rules/alerts with profile toolbar, history charts, settings with in-app editors (profiles, auto-pause, metered networks, backup/restore, history retention, updates, power watch), zip diagnostics, first-run wizard, demo mode, notification-area icon |
 
 ## Tests
 
-1110 tests pass with `cargo test --workspace`: rule matching and validation, token buckets / fair
+1121 tests pass with `cargo test --workspace`: rule matching and validation, token buckets / fair
 share / shared app limits / whole-PC limits, scope-split traffic accounting, follow-line
 adaptation, quota periods, reset days, forecasts and persistence, Ask mode with publisher
 verification, process families, TLS ClientHello parsing, flow tracking with clock-rollback-safe
@@ -262,10 +271,10 @@ progress and diagnostics are slightly simplified. The full checklist is in
 
 ## Credits and license
 
-OpenNetLimit-rs is based on [OpenNetLimit](https://github.com/SysAdminDoc/OpenNetLimit) by
+OpenNetLimit-RS is based on [OpenNetLimit](https://github.com/SysAdminDoc/OpenNetLimit) by
 SysAdminDoc, released under the MIT License (Copyright (c) 2026 OpenNetLimit Contributors). The
 original is the base for the behaviour, rule engine semantics, JSON and pipe formats and desktop
-layout; the OpenNetLimit-rs logo and application icon are original to this port. This port keeps
+layout; the OpenNetLimit-RS logo and application icon are original to this port. This port keeps
 the original copyright notice and adds its own in [`LICENSE`](LICENSE); both are covered by the
 MIT License.
 

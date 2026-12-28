@@ -94,14 +94,14 @@ foreach ($relative in $required) {
 
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 
-$iss = Join-Path $root 'installer\OpenNetLimit-rs.iss'
+$iss = Join-Path $root 'installer\OpenNetLimit-RS.iss'
 Write-Host "Compiling $iss with $iscc"
 & $iscc /Q "/DAppVersion=$Version" "/DSourceDir=$SourceDir" "/DOutputDir=$OutputDir" $iss
 if ($LASTEXITCODE -ne 0) {
     throw "Inno Setup failed to compile the installer (ISCC exit code $LASTEXITCODE)."
 }
 
-$setup = Join-Path $OutputDir "OpenNetLimit-rs-$Version-setup.exe"
+$setup = Join-Path $OutputDir "OpenNetLimit-RS-$Version-setup.exe"
 if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) {
     throw "Inno Setup finished but $setup was not produced."
 }

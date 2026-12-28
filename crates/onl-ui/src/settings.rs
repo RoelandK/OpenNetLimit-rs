@@ -188,7 +188,7 @@ pub fn append_crash_log(source: &str, detail: &str, now: chrono::DateTime<chrono
 /// One crash-log entry: when it happened, what caught it, the version and what went wrong.
 pub fn crash_entry(source: &str, detail: &str, now: chrono::DateTime<chrono::FixedOffset>, version: &str) -> String {
     format!(
-        "[{}] {} (OpenNetLimit {})\r\n{}\r\n\r\n",
+        "[{}] {} (OpenNetLimit-RS {})\r\n{}\r\n\r\n",
         now.format("%Y-%m-%d %H:%M:%S %:z"),
         source,
         version,
@@ -245,7 +245,7 @@ pub fn fetch_latest_tag() -> Result<Option<String>, String> {
     // Minimal HTTPS GET through PowerShell keeps the crate free of a TLS stack; the URL is fixed.
     // If PowerShell is unavailable the check simply fails and the UI keeps its cached answer.
     let script = format!(
-        "try {{ $ProgressPreference='SilentlyContinue'; $r = Invoke-RestMethod -Uri '{}' -Headers @{{'User-Agent'='OpenNetLimit'}} -TimeoutSec 15; [Console]::Out.Write($r.tag_name) }} catch {{ [Console]::Out.Write('') }}",
+        "try {{ $ProgressPreference='SilentlyContinue'; $r = Invoke-RestMethod -Uri '{}' -Headers @{{'User-Agent'='OpenNetLimit-RS'}} -TimeoutSec 15; [Console]::Out.Write($r.tag_name) }} catch {{ [Console]::Out.Write('') }}",
         onl_core::update_checker::LATEST_RELEASE_API
     );
     let output = std::process::Command::new("powershell")
@@ -308,7 +308,7 @@ mod tests {
     fn crash_log_entry_and_rotation() {
         let now = chrono::DateTime::parse_from_rfc3339("2026-12-25T08:30:05+01:00").unwrap();
         let entry = crash_entry("panic", "boom", now, "1.3.1");
-        assert!(entry.starts_with("[2026-12-25 08:30:05 +01:00] panic (OpenNetLimit 1.3.1)"));
+        assert!(entry.starts_with("[2026-12-25 08:30:05 +01:00] panic (OpenNetLimit-RS 1.3.1)"));
         assert!(entry.contains("boom"));
         assert!(entry.ends_with("\r\n\r\n"));
     }

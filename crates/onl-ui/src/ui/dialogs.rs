@@ -25,6 +25,7 @@ pub fn show(app: &mut OnlApp, ctx: &egui::Context) {
     crate::ui::power_watch_ui::show_dialogs(app, ctx);
     crate::ui::update_ui::show_dialogs(app, ctx);
     crate::ui::service_settings_ui::draw_restore_preview(app, ctx);
+    crate::ui::port_lookup_ui::show_dialogs(app, ctx);
     draw_unsaved_settings(app, ctx);
 }
 

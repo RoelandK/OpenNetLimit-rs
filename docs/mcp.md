@@ -1,6 +1,6 @@
-# OpenNetLimit MCP server
+# OpenNetLimit-RS MCP server
 
-OpenNetLimit exposes its controls to AI agents through a
+OpenNetLimit-RS exposes its controls to AI agents through a
 [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server. The same tools,
 resources and prompts are available in two ways:
 
@@ -9,7 +9,7 @@ resources and prompts are available in two ways:
 | **stdio** | Run `onl.exe mcp` (newline-delimited JSON-RPC on stdin/stdout) | Desktop agent hosts that launch a local subprocess (Claude Desktop, Cursor, VS Code, ...) |
 | **Streamable HTTP** | `POST http://127.0.0.1:47719/mcp` on the service's REST listener | Local agents that prefer a URL, and remote agents on a machine with the REST API exposed |
 
-Agents can use OpenNetLimit to inspect what is using bandwidth, add/change/remove per-app
+Agents can use OpenNetLimit-RS to inspect what is using bandwidth, add/change/remove per-app
 rules, manage quotas and alerts, read traffic history, answer Ask mode prompts, set the
 whole-PC limit, and pause/resume limiting for games.
 
@@ -35,12 +35,23 @@ The token is the same API key the REST API uses:
 onl api-key set --generate
 ```
 
-**Revoking the key.** There is one key. Run `onl api-key clear` in an Administrator terminal to
-delete it, or replace it with `onl api-key set --generate`; the change takes effect immediately
-and every non-loopback MCP/REST client is refused (`403 Forbidden` when no key exists, `401`
-when a stale key is sent). Loopback `/mcp` calls stay allowed without a token by design. To stop
-the REST/MCP listener answering on other interfaces, remove `OPENNETLIMIT_API_URLS` and
-`OPENNETLIMIT_ENABLE_REMOTE_API` (or point the URLs at `http://127.0.0.1:47719/` only) and
+**Named keys, last used and revoking one key.** Each key has a name and id, so different
+clients can hold their own key and be revoked separately:
+
+```powershell
+onl api-key create --name Laptop --generate   # add a named key; prints the new secret once
+onl api-key list                              # name, id, created and last-used time
+onl api-key revoke Laptop                     # by name or id; stops working immediately
+onl api-key set --generate                    # replaces all saved keys with one default key
+onl api-key clear                             # removes all saved keys
+```
+
+`list` shows when each key was last used (updated whenever a request authenticates with it).
+A revoked key is refused from the next request while other keys keep working; with no key
+configured every non-loopback MCP/REST client is refused (`403 Forbidden` when no key exists,
+`401` when a stale key is sent). Loopback `/mcp` calls stay allowed without a token by design.
+To stop the REST/MCP listener answering on other interfaces, remove `OPENNETLIMIT_API_URLS`
+and `OPENNETLIMIT_ENABLE_REMOTE_API` (or point the URLs at `http://127.0.0.1:47719/` only) and
 restart the service.
 
 Remote MCP only listens beyond loopback when the service is started with a remote listener
@@ -68,7 +79,7 @@ Point the host at the full path of `onl.exe` with the `mcp` argument:
 {
   "mcpServers": {
     "opennetlimit": {
-      "command": "C:\\Program Files\\OpenNetLimit\\onl.exe",
+      "command": "C:\\Program Files\\OpenNetLimit-RS\\onl.exe",
       "args": ["mcp"]
     }
   }

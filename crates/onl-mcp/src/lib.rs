@@ -1,4 +1,4 @@
-//! Model Context Protocol (MCP) server for OpenNetLimit.
+//! Model Context Protocol (MCP) server for OpenNetLimit-RS.
 //!
 //! One protocol engine serves both transports:
 //! - **stdio** (`onl mcp`): newline-delimited JSON-RPC 2.0 on stdin/stdout.
@@ -28,7 +28,7 @@ pub use tools::{call_tool, is_known_tool, tool_definitions, TOOL_NAMES};
 pub const MCP_GUIDE: &str = include_str!("../../../docs/mcp.md");
 
 pub const SERVER_NAME: &str = "opennetlimit";
-pub const SERVER_TITLE: &str = "OpenNetLimit";
+pub const SERVER_TITLE: &str = "OpenNetLimit-RS";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Latest handshake-based (legacy) protocol revision.
@@ -51,7 +51,7 @@ pub const SUPPORTED_VERSIONS: &[&str] = &[
     "2024-11-05",
 ];
 
-pub const INSTRUCTIONS: &str = "OpenNetLimit limits per-application bandwidth on this Windows PC. \
+pub const INSTRUCTIONS: &str = "OpenNetLimit-RS limits per-application bandwidth on this Windows PC. \
 Typical flow: call get_status to see whether the engine is running or paused; call \
 get_traffic_snapshot with activeOnly=true to find what is using bandwidth right now; then call \
 add_rule with processName plus downloadKBps and/or uploadKBps (units are KB/s, 1024 KB/s = \
@@ -749,7 +749,7 @@ pub fn resource_definitions() -> Value {
         {
             "uri": "opennetlimit://status",
             "name": "service-status",
-            "title": "OpenNetLimit service status",
+            "title": "OpenNetLimit-RS service status",
             "description": "Live service diagnostics: running/paused state, errors, active rules and packet counters.",
             "mimeType": "application/json"
         },
@@ -777,8 +777,8 @@ pub fn resource_definitions() -> Value {
         {
             "uri": "opennetlimit://docs/mcp",
             "name": "mcp-guide",
-            "title": "OpenNetLimit MCP guide",
-            "description": "How AI agents should use the OpenNetLimit tools, units and security model.",
+            "title": "OpenNetLimit-RS MCP guide",
+            "description": "How AI agents should use the OpenNetLimit-RS tools, units and security model.",
             "mimeType": "text/markdown"
         }
     ])
@@ -864,7 +864,7 @@ pub fn prompt_definitions() -> Value {
         {
             "name": "pause_for_gaming",
             "title": "Pause for gaming",
-            "description": "Pause OpenNetLimit (unloads the WinDivert driver) for a game session and resume afterwards.",
+            "description": "Pause OpenNetLimit-RS (unloads the WinDivert driver) for a game session and resume afterwards.",
             "arguments": []
         }
     ])
@@ -902,7 +902,7 @@ fn get_prompt(params: &Value) -> Result<Value, RpcError> {
             Ok(prompt_message(
                 "Find what is using bandwidth and propose rules",
                 &format!(
-                    "Use OpenNetLimit to find out what is using the network on this PC.{context}\n\
+                    "Use OpenNetLimit-RS to find out what is using the network on this PC.{context}\n\
                      1. Call get_traffic_snapshot with activeOnly=true and limit=15.\n\
                      2. Call get_status and list_rules to see whether limiting is active and which rules already exist.\n\
                      3. Explain in plain language which processes are using download and upload bandwidth (show MB/s or KB/s: divide bytes per second by 1048576 or 1024).\n\
@@ -925,23 +925,23 @@ fn get_prompt(params: &Value) -> Result<Value, RpcError> {
             Ok(prompt_message(
                 "Limit one app's bandwidth",
                 &format!(
-                    "Limit the app \"{app}\" with OpenNetLimit.\n\
+                    "Limit the app \"{app}\" with OpenNetLimit-RS.\n\
                      1. Call list_rules and get_traffic_snapshot with process=\"{app}\" to check for an existing rule and current usage.\n\
                      2. Unless a rule already covers it, add one with add_rule: processName=\"{app}\" and rates in KB/s ({rates}). Remember 1024 KB/s = 1 MB/s.\n\
-                     3. Show the user the rule that was added and its id, and tell them how to change or remove it later (update_rule / remove_rule). If add_rule fails for lack of rights, explain that OpenNetLimit needs an administrator or an API key."
+                     3. Show the user the rule that was added and its id, and tell them how to change or remove it later (update_rule / remove_rule). If add_rule fails for lack of rights, explain that OpenNetLimit-RS needs an administrator or an API key."
                 ),
             ))
         }
         "network_report" => Ok(prompt_message(
-            "OpenNetLimit network report",
-            "Create a short network report for this PC using OpenNetLimit.\n\
+            "OpenNetLimit-RS network report",
+            "Create a short network report for this PC using OpenNetLimit-RS.\n\
              1. Call get_status, get_pc_limit, get_stats_top with days=7 and limit=10, list_quotas and get_alert_events with limit=20.\n\
              2. Summarize: is the engine running or paused, the whole-PC limit, the top bandwidth users over the last week (in MB/GB), any quotas close to or over their cap, and recent alerts.\n\
              3. Finish with up to three concrete suggestions (for example limiting a heavy app, blocking one that should not be online, or adjusting the whole-PC limit) and ask before changing anything.",
         )),
         "pause_for_gaming" => Ok(prompt_message(
-            "Pause OpenNetLimit for gaming",
-            "The user wants to pause OpenNetLimit while playing a game.\n\
+            "Pause OpenNetLimit-RS for gaming",
+            "The user wants to pause OpenNetLimit-RS while playing a game.\n\
              1. Call get_status. If it is not running, tell the user there is nothing to pause.\n\
              2. Confirm with the user that pausing unloads the WinDivert driver and stops all bandwidth limits and monitoring until resumed. Ask whether the pause should survive a reboot (stayPaused).\n\
              3. After confirmation call pause_engine with stayPaused. If the reply has a non-empty driverLoadedReason, report that the driver is still loaded and quote the reason.\n\

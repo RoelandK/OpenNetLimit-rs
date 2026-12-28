@@ -36,16 +36,21 @@ pub const VIRUSTOTAL: SavedKey = SavedKey {
 
 impl SavedKey {
     pub fn usage(&self) -> String {
-        let generate = if self.can_generate { " [--generate]" } else { "" };
+        if self.can_generate {
+            return format!(
+                "Usage: onl {0} set [--generate] | onl {0} clear | onl {0} create [--name NAME] [--generate] | onl {0} list | onl {0} revoke NAME|ID",
+                self.command
+            );
+        }
         format!(
-            "Usage: onl {} set{generate} | onl {} clear",
+            "Usage: onl {} set | onl {} clear",
             self.command, self.command
         )
     }
 
     pub fn admin_hint(&self) -> String {
         format!(
-            "Setting or clearing the {} needs administrator rights. Run onl from an Administrator terminal.",
+            "Managing the {} needs administrator rights. Run onl from an Administrator terminal.",
             self.name
         )
     }
@@ -123,7 +128,7 @@ fn run_kind(
         Err(err) => {
             let _ = writeln!(
                 terminal.error,
-                "Error: couldn't reach the OpenNetLimit service on this PC. {}",
+                "Error: couldn't reach the OpenNetLimit-RS service on this PC. {}",
                 err.message()
             );
             return 1;
@@ -165,7 +170,210 @@ pub fn run(
     terminal: &mut Terminal<'_>,
     send_pipe: &SendPipe<'_>,
 ) -> i32 {
-    run_kind(&REST, args, terminal, send_pipe)
+    let verb = args
+        .first()
+        .map(|a| a.to_ascii_lowercase())
+        .unwrap_or_default();
+    match verb.as_str() {
+        "create" | "add" => run_create(args, terminal, send_pipe),
+        "list" | "ls" => run_list(args, terminal, send_pipe),
+        "revoke" | "remove" | "delete" => run_revoke(args, terminal, send_pipe),
+        _ => run_kind(&REST, args, terminal, send_pipe),
+    }
+}
+
+/// Sends a management pipe command and reports service errors the same way set/clear do.
+fn send_management(
+    command: &str,
+    terminal: &mut Terminal<'_>,
+    send_pipe: &SendPipe<'_>,
+) -> Result<String, i32> {
+    let reply = match send_pipe(command) {
+        Ok(reply) => reply,
+        Err(err) => {
+            let _ = writeln!(
+                terminal.error,
+                "Error: couldn't reach the OpenNetLimit-RS service on this PC. {}",
+                err.message()
+            );
+            return Err(1);
+        }
+    };
+    let (succeeded, body) = reply;
+    if !succeeded {
+        if crate::transport::is_admin_refusal(&body) {
+            let _ = writeln!(terminal.error, "{}", REST.admin_hint());
+        } else {
+            let message = field(&body, "error").unwrap_or_else(|| body.clone());
+            let _ = writeln!(terminal.error, "Error: {message}");
+        }
+        return Err(1);
+    }
+    Ok(body)
+}
+
+fn run_create(args: &[String], terminal: &mut Terminal<'_>, send_pipe: &SendPipe<'_>) -> i32 {
+    let mut generate = false;
+    let mut name: Option<String> = None;
+    let mut index = 1;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg.eq_ignore_ascii_case("--generate") {
+            generate = true;
+            index += 1;
+        } else if arg.eq_ignore_ascii_case("--name") {
+            if index + 1 >= args.len() {
+                let _ = writeln!(terminal.error, "Error: --name needs a value.");
+                let _ = writeln!(terminal.error, "{}", REST.usage());
+                return 1;
+            }
+            name = Some(args[index + 1].clone());
+            index += 2;
+        } else if let Some(value) = arg.strip_prefix("--name=") {
+            name = Some(value.to_string());
+            index += 1;
+        } else {
+            let _ = writeln!(
+                terminal.error,
+                "Error: a key isn't taken on the command line, where any program can read it. Pipe it in, or type it at the prompt."
+            );
+            let _ = writeln!(terminal.error, "{}", REST.usage());
+            return 1;
+        }
+    }
+    let mut generated = false;
+    let key = if generate {
+        generated = true;
+        new_key()
+    } else {
+        let Some(key) = read_key(&REST, terminal) else {
+            return 1;
+        };
+        key
+    };
+    let key_json = serde_json::to_string(&key).unwrap_or_else(|_| "\"\"".to_string());
+    let command = match &name {
+        Some(name) => format!(
+            "CREATE_API_KEY {{\"name\":{},\"key\":{}}}",
+            serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_string()),
+            key_json
+        ),
+        None => format!("CREATE_API_KEY {{\"key\":{key_json}}}"),
+    };
+    let body = match send_management(&command, terminal, send_pipe) {
+        Ok(body) => body,
+        Err(code) => return code,
+    };
+    let message = field(&body, "message").unwrap_or_else(|| "Done.".to_string());
+    if generated {
+        let _ = writeln!(terminal.out, "{key}");
+        let _ = writeln!(
+            terminal.error,
+            "That's the new key, shown this once. Give it to your scripts in OPENNETLIMIT_API_KEY."
+        );
+        let _ = writeln!(terminal.error, "{message}");
+    } else {
+        let _ = writeln!(terminal.out, "{message}");
+    }
+    0
+}
+
+fn run_list(args: &[String], terminal: &mut Terminal<'_>, send_pipe: &SendPipe<'_>) -> i32 {
+    if args.len() > 1 {
+        let _ = writeln!(terminal.error, "{}", REST.usage());
+        return 1;
+    }
+    let body = match send_management("API_KEYS", terminal, send_pipe) {
+        Ok(body) => body,
+        Err(code) => return code,
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) else {
+        let _ = writeln!(terminal.error, "Error: the service sent an invalid answer.");
+        return 1;
+    };
+    let keys = value.get("keys").and_then(|k| k.as_array()).cloned().unwrap_or_default();
+    let env_key = value
+        .get("environmentKey")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if keys.is_empty() {
+        if env_key {
+            let _ = writeln!(
+                terminal.out,
+                "No saved API keys. The service uses OPENNETLIMIT_API_KEY from its Environment value."
+            );
+        } else {
+            let _ = writeln!(terminal.out, "No saved API keys.");
+        }
+        return 0;
+    }
+    let rows: Vec<(String, String, String, String)> = keys
+        .iter()
+        .map(|key| {
+            let name = key.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let id = key.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let created = format_time(key.get("createdAt").and_then(|v| v.as_str()));
+            let last_used = match key.get("lastUsedAt").and_then(|v| v.as_str()) {
+                Some(time) if !time.trim().is_empty() => format_time(Some(time)),
+                _ => "never".to_string(),
+            };
+            (name, id, created, last_used)
+        })
+        .collect();
+    let name_w = rows.iter().map(|r| r.0.chars().count()).max().unwrap_or(4).max(4);
+    let id_w = rows.iter().map(|r| r.1.chars().count()).max().unwrap_or(2).max(2);
+    let created_w = rows.iter().map(|r| r.2.chars().count()).max().unwrap_or(7).max(7);
+    let _ = writeln!(
+        terminal.out,
+        "{:<name_w$}  {:<id_w$}  {:<created_w$}  LAST USED",
+        "NAME", "ID", "CREATED"
+    );
+    for (name, id, created, last_used) in rows {
+        let _ = writeln!(
+            terminal.out,
+            "{:<name_w$}  {:<id_w$}  {:<created_w$}  {last_used}",
+            name, id, created
+        );
+    }
+    if env_key {
+        let _ = writeln!(
+            terminal.error,
+            "OPENNETLIMIT_API_KEY is also set in the service's Environment value; saved keys take priority."
+        );
+    }
+    0
+}
+
+fn format_time(raw: Option<&str>) -> String {
+    let Some(raw) = raw else {
+        return "-".to_string();
+    };
+    match chrono::DateTime::parse_from_rfc3339(raw) {
+        Ok(time) => time
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string(),
+        Err(_) => raw.to_string(),
+    }
+}
+
+fn run_revoke(args: &[String], terminal: &mut Terminal<'_>, send_pipe: &SendPipe<'_>) -> i32 {
+    if args.len() != 2 || args[1].trim().is_empty() {
+        let _ = writeln!(terminal.error, "{}", REST.usage());
+        return 1;
+    }
+    let target = args[1].trim();
+    let command = format!(
+        "REVOKE_API_KEY {{\"idOrName\":{}}}",
+        serde_json::to_string(target).unwrap_or_else(|_| "\"\"".to_string())
+    );
+    let body = match send_management(&command, terminal, send_pipe) {
+        Ok(body) => body,
+        Err(code) => return code,
+    };
+    let message = field(&body, "message").unwrap_or_else(|| "Done.".to_string());
+    let _ = writeln!(terminal.out, "{message}");
+    0
 }
 
 pub fn run_virustotal(
@@ -322,7 +530,11 @@ mod tests {
                 read_hidden: &mut read_hidden,
             };
             let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-            let code = run_kind(kind, &args, &mut terminal, sender);
+            let code = if kind.can_generate && kind.pipe_name == REST.pipe_name {
+                run(&args, &mut terminal, sender)
+            } else {
+                run_kind(kind, &args, &mut terminal, sender)
+            };
             drop(terminal);
             self.hidden = hidden;
             self.prompts = prompts;
@@ -536,7 +748,7 @@ mod tests {
         assert_eq!(exit, 1);
         assert_eq!(
             terminal.err_text().trim(),
-            "Error: couldn't reach the OpenNetLimit service on this PC. The operation has timed out."
+            "Error: couldn't reach the OpenNetLimit-RS service on this PC. The operation has timed out."
         );
     }
 
@@ -555,6 +767,78 @@ mod tests {
         assert_eq!(a.len(), 64);
         assert!(a.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn create_generate_sends_a_named_key_and_prints_it_once() {
+        let mut terminal = FakeTerminal::redirected("");
+        let sent = RefCell::new(None);
+        let exit = terminal.run(&["create", "--name", "Laptop", "--generate"], &|command| {
+            *sent.borrow_mut() = Some(command.to_string());
+            Ok((true, r#"{"ok":true,"message":"Saved the API key \"Laptop\"."}"#.to_string()))
+        });
+        let printed = terminal.out_text();
+        assert_eq!(exit, 0);
+        assert_eq!(printed.len(), 64);
+        let sent = sent.borrow().clone().unwrap();
+        assert!(sent.starts_with("CREATE_API_KEY {"), "{sent}");
+        assert!(sent.contains("\"name\":\"Laptop\""), "{sent}");
+        assert!(sent.contains(&format!("\"key\":\"{printed}\"")), "{sent}");
+        assert!(terminal.err_text().contains("shown this once"));
+    }
+
+    #[test]
+    fn create_with_typed_key_and_no_name_uses_service_default() {
+        let mut terminal = FakeTerminal::redirected(&format!("{NEW_KEY}\n"));
+        let sent = RefCell::new(None);
+        let exit = terminal.run(&["create"], &|command| {
+            *sent.borrow_mut() = Some(command.to_string());
+            Ok((true, r#"{"ok":true,"message":"Saved."}"#.to_string()))
+        });
+        assert_eq!(exit, 0);
+        assert_eq!(
+            sent.borrow().as_deref(),
+            Some(format!("CREATE_API_KEY {{\"key\":\"{NEW_KEY}\"}}").as_str())
+        );
+        assert_eq!(terminal.out_text(), "Saved.");
+    }
+
+    #[test]
+    fn list_prints_names_ids_and_last_used() {
+        let mut terminal = FakeTerminal::redirected("");
+        let sent = RefCell::new(None);
+        let reply = r#"{"keys":[{"id":"11111111-1111-1111-1111-111111111111","name":"Laptop","createdAt":"2026-12-28T10:00:00Z","lastUsedAt":"2026-12-28T11:30:00Z"},{"id":"22222222-2222-2222-2222-222222222222","name":"Server","createdAt":"2026-12-28T10:05:00Z","lastUsedAt":null}],"environmentKey":false}"#;
+        let exit = terminal.run(&["list"], &|command| {
+            *sent.borrow_mut() = Some(command.to_string());
+            Ok((true, reply.to_string()))
+        });
+        assert_eq!(exit, 0);
+        assert_eq!(sent.borrow().as_deref(), Some("API_KEYS"));
+        let out = terminal.out_text();
+        assert!(out.contains("NAME") && out.contains("LAST USED"), "{out}");
+        assert!(out.contains("Laptop") && out.contains("11111111-1111-1111-1111-111111111111"), "{out}");
+        assert!(out.contains("Server") && out.contains("never"), "{out}");
+        assert!(!out.contains("2026-12-28T11:30:00Z"), "{out}");
+    }
+
+    #[test]
+    fn revoke_sends_the_name_or_id_and_prints_the_message() {
+        let mut terminal = FakeTerminal::redirected("");
+        let sent = RefCell::new(None);
+        let exit = terminal.run(&["revoke", "Laptop"], &|command| {
+            *sent.borrow_mut() = Some(command.to_string());
+            Ok((true, r#"{"ok":true,"message":"Revoked the API key \"Laptop\"."}"#.to_string()))
+        });
+        assert_eq!(exit, 0);
+        assert_eq!(
+            sent.borrow().as_deref(),
+            Some(r#"REVOKE_API_KEY {"idOrName":"Laptop"}"#)
+        );
+        assert_eq!(terminal.out_text(), "Revoked the API key \"Laptop\".");
+
+        let mut terminal = FakeTerminal::redirected("");
+        assert_eq!(terminal.run(&["revoke"], &|_| panic!("nothing should be sent")), 1);
+        assert!(terminal.err_text().contains("api-key revoke NAME|ID"));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-; OpenNetLimit-rs Inno Setup installer script.
+; OpenNetLimit-RS Inno Setup installer script.
 ; Compiled by scripts\build-installer.ps1, which scripts\build-release.ps1 and the release workflow
 ; call after staging the package folder. Installs per machine because the service needs
 ; administrator rights to load the WinDivert driver.
@@ -46,19 +46,19 @@
 ; Distinct from the upstream C# OpenNetLimit installer's AppId so the two products do not
 ; overwrite or uninstall each other.
 AppId={{1A5E5E9A-E944-4F60-957B-E45E5DD1EC97}
-AppName=OpenNetLimit-rs
+AppName=OpenNetLimit-RS
 AppVersion={#AppVersion}
-AppVerName=OpenNetLimit-rs v{#AppVersion}
+AppVerName=OpenNetLimit-RS v{#AppVersion}
 AppPublisher=RoelandK
 AppPublisherURL=https://github.com/RoelandK/OpenNetLimit-rs
 AppSupportURL=https://github.com/RoelandK/OpenNetLimit-rs/issues
 AppUpdatesURL=https://github.com/RoelandK/OpenNetLimit-rs/releases
-DefaultDirName={autopf}\OpenNetLimit-rs
-DefaultGroupName=OpenNetLimit-rs
+DefaultDirName={autopf}\OpenNetLimit-RS
+DefaultGroupName=OpenNetLimit-RS
 DisableDirPage=auto
 DisableProgramGroupPage=yes
 OutputDir={#OutputDir}
-OutputBaseFilename=OpenNetLimit-rs-{#AppVersion}-setup
+OutputBaseFilename=OpenNetLimit-RS-{#AppVersion}-setup
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
@@ -69,13 +69,13 @@ PrivilegesRequired=admin
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64os
 UninstallDisplayIcon={app}\OpenNetLimit.UI.exe
-UninstallDisplayName=OpenNetLimit-rs
+UninstallDisplayName=OpenNetLimit-RS
 CloseApplications=yes
 ChangesEnvironment=yes
 VersionInfoVersion={#AppVersion}
 VersionInfoCompany=RoelandK
-VersionInfoDescription=OpenNetLimit-rs installer
-VersionInfoProductName=OpenNetLimit-rs
+VersionInfoDescription=OpenNetLimit-RS installer
+VersionInfoProductName=OpenNetLimit-RS
 VersionInfoProductVersion={#AppVersion}
 
 [Languages]
@@ -84,7 +84,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [CustomMessages]
 english.TaskGroupAdditional=Additional options:
 english.TaskAddToPath=Add the onl CLI to the system PATH
-english.ServiceFailed=OpenNetLimit-rs was installed, but the OpenNetLimit service could not be registered.%n%nRun "%1" from an Administrator PowerShell window to finish the service setup, or run the installer again.
+english.ServiceFailed=OpenNetLimit-RS was installed, but the OpenNetLimit-RS service could not be registered.%n%nRun "%1" from an Administrator PowerShell window to finish the service setup, or run the installer again.
 
 [Messages]
 english.UninstalledAll=%1 was removed from this PC.%n%nYour rules, traffic history and settings are still in %%ProgramData%%\OpenNetLimit.
@@ -103,12 +103,12 @@ Name: "{app}"; Flags: uninsalwaysuninstall
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\OpenNetLimit-rs"; Filename: "{app}\OpenNetLimit.UI.exe"; WorkingDir: "{app}"
-Name: "{group}\{cm:UninstallProgram,OpenNetLimit-rs}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\OpenNetLimit-rs"; Filename: "{app}\OpenNetLimit.UI.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{group}\OpenNetLimit-RS"; Filename: "{app}\OpenNetLimit.UI.exe"; WorkingDir: "{app}"
+Name: "{group}\{cm:UninstallProgram,OpenNetLimit-RS}"; Filename: "{uninstallexe}"
+Name: "{autodesktop}\OpenNetLimit-RS"; Filename: "{app}\OpenNetLimit.UI.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\OpenNetLimit.UI.exe"; Description: "{cm:LaunchProgram,OpenNetLimit-rs}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\OpenNetLimit.UI.exe"; Description: "{cm:LaunchProgram,OpenNetLimit-RS}"; Flags: nowait postinstall skipifsilent
 
 [Code]
 const

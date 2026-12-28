@@ -233,7 +233,7 @@ impl<'a> SelfTest<'a> {
     fn test_async(&mut self, limit_bytes_per_second: i64, ct: &CancelToken) -> Result<i32, RunError> {
         let limit = limit_bytes_per_second as f64;
         let header = format!(
-            "OpenNetLimit self test: {} upload limit on {}",
+            "OpenNetLimit-RS self test: {} upload limit on {}",
             rate(limit),
             self.process_name
         );
@@ -485,12 +485,12 @@ impl<'a> SelfTestService for RestSelfTestService<'a> {
             Err(ex) => {
                 return Err(SelfTestError(if self.allow_pipe_fallback {
                     format!(
-                        "The OpenNetLimit service isn't answering on its REST API ({}) or its local pipe. Is it running?",
+                        "The OpenNetLimit-RS service isn't answering on its REST API ({}) or its local pipe. Is it running?",
                         ex.message
                     )
                 } else {
                     format!(
-                        "The OpenNetLimit service isn't answering ({}). Is it running?",
+                        "The OpenNetLimit-RS service isn't answering ({}). Is it running?",
                         ex.message
                     )
                 }))
@@ -708,7 +708,7 @@ mod tests {
         );
         assert!(service.active_limit.borrow().is_none());
         assert!(output.ends_with("PASS\n"), "{output}");
-        let expected = "OpenNetLimit self test: 256.0 KB/s upload limit on onl\n  unlimited         50.0 MB/s\n  limited          270.0 KB/s  ok\n  rule removed      50.0 MB/s  ok\nPASS\n";
+        let expected = "OpenNetLimit-RS self test: 256.0 KB/s upload limit on onl\n  unlimited         50.0 MB/s\n  limited          270.0 KB/s  ok\n  rule removed      50.0 MB/s  ok\nPASS\n";
         assert_eq!(output, expected);
     }
 

@@ -45,14 +45,14 @@ impl McpBackend for CliMcpBackend<'_> {
             self.send_pipe,
             self.http_timeout,
         )
-        .map_err(|error| format!("Can't reach the OpenNetLimit service: {}", error.message))?;
+        .map_err(|error| format!("Can't reach the OpenNetLimit-RS service: {}", error.message))?;
         if reply.succeeded {
             Ok(serde_json::from_str::<Value>(&reply.body).unwrap_or(Value::String(reply.body)))
         } else {
             let mut message = transport::error_of(&reply.body).unwrap_or_else(|| {
                 let text = reply.body.trim();
                 if text.is_empty() {
-                    "The OpenNetLimit service refused the request.".to_string()
+                    "The OpenNetLimit-RS service refused the request.".to_string()
                 } else {
                     text.to_string()
                 }
@@ -146,7 +146,7 @@ fn try_service_mcp(
         return ProxyResult::FallBack;
     }
     let message = format!(
-        "The OpenNetLimit MCP endpoint refused the request (HTTP {}): {}",
+        "The OpenNetLimit-RS MCP endpoint refused the request (HTTP {}): {}",
         response.status,
         describe_body(&response.body)
     );
@@ -454,7 +454,7 @@ mod tests {
         assert_eq!(lines[0]["result"]["protocolVersion"], "2025-11-25");
         assert_eq!(lines[1]["result"]["isError"], true);
         let text = lines[1]["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("Can't reach the OpenNetLimit service"), "{text}");
+        assert!(text.contains("Can't reach the OpenNetLimit-RS service"), "{text}");
     }
 
     #[test]

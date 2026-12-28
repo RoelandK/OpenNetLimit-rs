@@ -215,7 +215,7 @@ impl StateFileStore {
     fn untrusted_refusal(&self, path: &Path) -> Option<String> {
         if path.exists() && !self.may_load(path) {
             Some(format!(
-                "Another account of this PC made or could change {}, so it isn't used. Delete it, then restart the OpenNetLimit service.",
+                "Another account of this PC made or could change {}, so it isn't used. Delete it, then restart the OpenNetLimit-RS service.",
                 path.display()
             ))
         } else {
@@ -699,7 +699,7 @@ impl StateFileStore {
         let tracked = self.tracked.lock();
         if tracked.rules.load_failed {
             Some(format!(
-                "{} didn't load, so no rule names any app and Ask mode would hold every one. Fix the file and restart the OpenNetLimit service, or add a rule first.",
+                "{} didn't load, so no rule names any app and Ask mode would hold every one. Fix the file and restart the OpenNetLimit-RS service, or add a rule first.",
                 self.rules_path.display()
             ))
         } else {
@@ -1154,7 +1154,7 @@ impl StateFileStore {
         }
         if !kept {
             self.control_plane.refuse_changes(&format!(
-                "{} didn't load and no copy of it could be kept, so saving a change would lose what's in it. Fix or move the file, then restart the OpenNetLimit service.",
+                "{} didn't load and no copy of it could be kept, so saving a change would lose what's in it. Fix or move the file, then restart the OpenNetLimit-RS service.",
                 path.display()
             ));
         }

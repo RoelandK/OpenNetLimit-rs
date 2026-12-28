@@ -123,11 +123,11 @@ impl PipeError {
         match self {
             PipeError::ConnectTimeout => "The operation has timed out.".to_string(),
             PipeError::ReplyTimeout(timeout) => format!(
-                "The OpenNetLimit service didn't answer within {:.0} seconds.",
+                "The OpenNetLimit-RS service didn't answer within {:.0} seconds.",
                 timeout.as_secs_f64()
             ),
             PipeError::Closed => {
-                "The OpenNetLimit service closed the pipe without replying.".to_string()
+                "The OpenNetLimit-RS service closed the pipe without replying.".to_string()
             }
             PipeError::AccessDenied => "Access to the path is denied.".to_string(),
             PipeError::Io(message) => message.clone(),

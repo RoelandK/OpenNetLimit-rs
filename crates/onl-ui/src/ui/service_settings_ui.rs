@@ -325,7 +325,7 @@ pub fn metered_card(app: &mut OnlApp, ui: &mut Ui, p: &ui::Palette, lang: Lang) 
                 } else {
                     ui.label(
                         RichText::new(format!(
-                            "{} — {}",
+                            "{} - {}",
                             tr(lang, "Settings_MeteredCurrent", &[&names]),
                             state_text
                         ))

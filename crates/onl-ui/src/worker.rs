@@ -113,6 +113,7 @@ pub enum Job {
     Poll(PollRequest),
     History(HistoryRequest),
     ConnectionLog { id: u64 },
+    Ports,
     HistoryRetentionRead { id: u64 },
     SaveHistoryRetention { id: u64, change: HistoryRetentionChange },
     RulesRefresh,
@@ -157,6 +158,7 @@ pub enum Event {
     Poll(PollData),
     History(HistoryData),
     ConnectionLog { id: u64, entries: Option<Vec<crate::connection_log::ConnectionLogEntry>> },
+    Ports { rows: Option<Vec<crate::port_lookup::PortRow>>, error: Option<String> },
     HistoryRetentionRead { id: u64, reply: Option<String> },
     HistoryRetentionSaved { id: u64, reply: Option<String> },
     Rules(RulesData),
@@ -414,6 +416,7 @@ impl Worker {
             Job::Poll(request) => self.handle_poll(request),
             Job::History(request) => self.handle_history(request),
             Job::ConnectionLog { id } => self.handle_connection_log(id),
+            Job::Ports => self.handle_ports(),
             Job::HistoryRetentionRead { id } => self.handle_history_retention_read(id),
             Job::SaveHistoryRetention { id, change } => self.handle_history_retention_save(id, change),
             Job::RulesRefresh => self.refresh_rules(None),
@@ -1013,6 +1016,23 @@ impl Worker {
             .command("CONNECTION_LOG")
             .and_then(|reply| serde_json::from_str::<Vec<crate::connection_log::ConnectionLogEntry>>(&reply).ok());
         self.emit(Event::ConnectionLog { id, entries });
+    }
+
+    fn handle_ports(&mut self) {
+        let reply = self.command("PORTS");
+        let (rows, error) = match reply {
+            None => (None, Some(text(self.lang, "PortLookup_Unavailable").to_string())),
+            Some(raw) => match serde_json::from_str::<Vec<crate::port_lookup::PortRow>>(&raw) {
+                Ok(rows) => (Some(rows), None),
+                Err(_) => {
+                    let detail = actions::error_msg(Some(&raw))
+                        .map(|msg| msg.resolve(self.lang))
+                        .unwrap_or_else(|| text(self.lang, "PortLookup_Unavailable").to_string());
+                    (None, Some(detail))
+                }
+            },
+        };
+        self.emit(Event::Ports { rows, error });
     }
 
     fn handle_history_retention_read(&mut self, id: u64) {

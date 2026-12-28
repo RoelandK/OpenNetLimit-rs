@@ -1,7 +1,7 @@
-OpenNetLimit-rs - third-party notices
+OpenNetLimit-RS - third-party notices
 =====================================
 
-OpenNetLimit-rs is a Rust rewrite of OpenNetLimit. It uses and is derived from
+OpenNetLimit-RS is a Rust rewrite of OpenNetLimit. It uses and is derived from
 the following third-party work.
 
 
@@ -14,9 +14,9 @@ https://github.com/SysAdminDoc/OpenNetLimit
 
 Licensed under the MIT License.
 
-OpenNetLimit-rs is based on OpenNetLimit (upstream v1.3.1): the behaviour, rule engine
+OpenNetLimit-RS is based on OpenNetLimit (upstream v1.3.1): the behaviour, rule engine
 semantics, JSON and pipe wire formats and desktop layout come from that project, written in
-C# / .NET. The OpenNetLimit-rs logo and application icon are original to this port. The MIT
+C# / .NET. The OpenNetLimit-RS logo and application icon are original to this port. The MIT
 license text and copyright notice are reproduced in LICENSE at the root of
 this repository. This project is not affiliated with or endorsed by the
 original author.
@@ -34,7 +34,7 @@ Licensed under your choice of:
   - GNU General Public License v2.0 (GPL-2.0)
 
 WinDivert is a user-mode packet capture/injection library and kernel driver for
-Windows. OpenNetLimit-rs intercepts network packets with it to enforce
+Windows. OpenNetLimit-RS intercepts network packets with it to enforce
 per-process bandwidth limits. The release package (and dist\service\) ships
 WinDivert 2.2.2 x64 unmodified as WinDivert.dll and WinDivert64.sys; the driver
 is signed and must be loaded with administrator privileges. WinDivert is not
@@ -49,7 +49,7 @@ See: https://www.loldrivers.io/drivers/45a31a17-f78d-48ec-beba-74f6bfc5f96e/
 Rust crates
 -----------
 
-OpenNetLimit-rs is built from the crates listed in Cargo.lock. The main ones:
+OpenNetLimit-RS is built from the crates listed in Cargo.lock. The main ones:
 
   eframe, egui, egui_plot, image   MIT OR Apache-2.0   (emilk and contributors)
   rfd                              MIT                (PolyMeilex and contributors)

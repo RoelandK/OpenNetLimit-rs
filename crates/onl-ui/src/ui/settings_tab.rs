@@ -361,7 +361,7 @@ fn version_info_card(ui: &mut Ui, p: &ui::Palette, lang: Lang) {
                 };
                 row(
                     text(lang, "Settings_VersionVersion"),
-                    format!("OpenNetLimit-rs {version}"),
+                    format!("OpenNetLimit-RS {version}"),
                     true,
                 );
                 row(
@@ -720,7 +720,7 @@ fn service_card(
             ui.label(RichText::new(dot).color(color));
             ui.label(RichText::new(mode_text).strong().color(p.text));
             if let Some(detail) = &app.backend.detail {
-                ui.label(RichText::new(format!("— {detail}")).color(p.muted));
+                ui.label(RichText::new(format!("- {detail}")).color(p.muted));
             }
         });
         if app.backend.is_demo() {

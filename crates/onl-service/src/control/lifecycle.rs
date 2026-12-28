@@ -27,9 +27,9 @@ impl Default for EnginePauseState {
 
 impl EnginePauseState {
     pub const UNLOADING_REASON: &'static str = "The WinDivert driver is unloading.";
-    pub const LOADING_REASON: &'static str = "OpenNetLimit is loading the WinDivert driver to resume.";
+    pub const LOADING_REASON: &'static str = "OpenNetLimit-RS is loading the WinDivert driver to resume.";
     pub const STOPPED_AFTER_ERRORS: &'static str =
-        "The packet engine stopped after repeated errors. Restart the OpenNetLimit service.";
+        "The packet engine stopped after repeated errors. Restart the OpenNetLimit-RS service.";
 
     pub fn new() -> Self {
         Self {

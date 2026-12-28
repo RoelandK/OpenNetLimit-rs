@@ -29,3 +29,8 @@ pub fn default_plugins_dir() -> PathBuf {
 pub fn legacy_api_key_path() -> PathBuf {
     default_data_dir().join("apikey.protected")
 }
+
+/// DPAPI-protected named API keys file: `<data>\api-keys.protected`.
+pub fn api_keys_path() -> PathBuf {
+    default_data_dir().join("api-keys.protected")
+}

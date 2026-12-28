@@ -103,7 +103,7 @@ if ($writer) {
 
 # Every WinDivert program shares one driver, and Windows runs it from the files of whichever started
 # it. It's only stopped when its file is in a folder that's about to go. Another program's would
-# refuse every new start, OpenNetLimit's too, until that program closes.
+# refuse every new start, OpenNetLimit-RS's too, until that program closes.
 function Stop-DriverFrom([string[]] $Folders) {
     $driver = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\WinDivert' -ErrorAction SilentlyContinue
     if ($null -eq $driver -or [string]::IsNullOrEmpty($driver.ImagePath)) { return }
@@ -187,7 +187,7 @@ if ($null -eq $existing) {
     New-Service `
         -Name $serviceName `
         -BinaryPathName ('"{0}"' -f $serviceExecutable) `
-        -DisplayName 'OpenNetLimit' `
+        -DisplayName 'OpenNetLimit-RS' `
         -Description 'Per-application bandwidth control and traffic monitoring.' `
         -StartupType Automatic | Out-Null
 }
@@ -198,6 +198,7 @@ else {
         Invoke-CimMethod -MethodName Change -Arguments @{
             PathName  = '"{0}"' -f $serviceExecutable
             StartMode = 'Automatic'
+            DisplayName = 'OpenNetLimit-RS'
         }
     if ($change.ReturnValue -ne 0) {
         throw "Could not update the $serviceName service. Windows returned $($change.ReturnValue)."
@@ -222,4 +223,4 @@ if (Test-Path -LiteralPath $oldFolder) {
     try { Remove-Item -LiteralPath $oldFolder -Recurse -Force }
     catch { Write-Warning "Couldn't delete the earlier version in $oldFolder. Restart Windows, then delete it." }
 }
-Write-Host 'OpenNetLimit is installed and running.'
+Write-Host 'OpenNetLimit-RS is installed and running.'

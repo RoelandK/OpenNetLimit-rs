@@ -192,8 +192,8 @@ pub fn write_bundle_at(
 
     // 1. Environment: version, OS, service/driver details, and the flags that change behaviour.
     let mut env = String::new();
-    env.push_str(&format!("OpenNetLimit version: {VERSION}\n"));
-    env.push_str("Made by: OpenNetLimit UI\n");
+    env.push_str(&format!("OpenNetLimit-RS version: {VERSION}\n"));
+    env.push_str("Made by: OpenNetLimit-RS UI\n");
     env.push_str(&format!(
         "Generated UTC: {}\n",
         options.now.to_rfc3339_opts(SecondsFormat::AutoSi, true)

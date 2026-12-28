@@ -3,7 +3,7 @@
 //! `EngineWorker` + `PeriodicMaintenanceRunner` + `EngineLifecycleController` (I/O half).
 
 use crate::api::{
-    ApiKeyError, ApiKeySettings, RestApiOptions, RestApiRouter, RestApiServer, RestApiServerHandle,
+    ApiKeyError, ApiKeyList, ApiKeySettings, RestApiOptions, RestApiRouter, RestApiServer, RestApiServerHandle,
 };
 use crate::backend::{BackendError, ServiceBackend};
 use crate::control::{ControlPlaneState, EnginePauseState};
@@ -694,7 +694,7 @@ impl EngineHost {
 
     /// Initializes the engine (state, driver, maintenance) and starts the pipe and REST front ends.
     pub fn start(self: &Arc<Self>) {
-        logging::info("OpenNetLimit engine starting");
+        logging::info("OpenNetLimit-RS engine starting");
         self.initialize_engine();
         self.refresh_driver_signature();
         self.start_frontends();
@@ -943,7 +943,7 @@ impl EngineHost {
         self.network.dispose();
         self.service_hosts.set_fast_refresh(false);
         self.traffic_monitor.dispose();
-        logging::info("OpenNetLimit engine stopped");
+        logging::info("OpenNetLimit-RS engine stopped");
         let _ = self.data_dir();
     }
 
@@ -1824,6 +1824,72 @@ impl ServiceBackend for EngineHost {
         }
     }
 
+    fn api_key_list(&self) -> Result<ApiKeyList, BackendError> {
+        Ok(self.api_keys.list())
+    }
+
+    fn create_api_key(&self, name: Option<&str>, key: Option<&str>) -> Result<String, BackendError> {
+        match self.api_keys.create(name, key) {
+            Ok(message) => Ok(message),
+            Err(ApiKeyError::Invalid(message)) => Err(BackendError::invalid(message)),
+            Err(ApiKeyError::Storage(message)) => {
+                Err(BackendError::unavailable(format!("couldn't save the key: {message}")))
+            }
+        }
+    }
+
+    fn revoke_api_key(&self, id_or_name: &str) -> Result<String, BackendError> {
+        match self.api_keys.revoke(id_or_name) {
+            Ok(message) => Ok(message),
+            Err(ApiKeyError::Invalid(message)) => Err(BackendError::invalid(message)),
+            Err(ApiKeyError::Storage(message)) => {
+                Err(BackendError::unavailable(format!("couldn't remove the key: {message}")))
+            }
+        }
+    }
+
+    fn port_owners(&self, port: Option<u16>) -> Result<Vec<onl_core::models::PortOwner>, BackendError> {
+        let sockets = onl_engine::interception::os_socket_table::read()
+            .map_err(|error| BackendError::unavailable(error))?;
+        let mut owners: Vec<onl_core::models::PortOwner> = sockets
+            .into_iter()
+            .filter(|socket| port.is_none_or(|wanted| socket.local_port == wanted))
+            .map(|socket| {
+                let (name, path) = onl_engine::monitoring::process_image::identify(socket.process_id);
+                let process_name = if name.trim().is_empty() {
+                    if socket.process_id == 0 {
+                        "System Idle Process".to_string()
+                    } else {
+                        format!("PID-{}", socket.process_id)
+                    }
+                } else {
+                    name
+                };
+                onl_core::models::PortOwner {
+                    protocol: match socket.protocol {
+                        onl_core::models::TransportProtocol::Tcp => "Tcp".to_string(),
+                        onl_core::models::TransportProtocol::Udp => "Udp".to_string(),
+                        _ => "Other".to_string(),
+                    },
+                    local_address: socket.local_address.to_string(),
+                    local_port: socket.local_port,
+                    process_id: socket.process_id,
+                    process_name,
+                    process_path: path,
+                }
+            })
+            .collect();
+        owners.sort_by(|a, b| {
+            a.local_port
+                .cmp(&b.local_port)
+                .then_with(|| a.protocol.cmp(&b.protocol))
+                .then_with(|| a.local_address.cmp(&b.local_address))
+                .then_with(|| a.process_name.to_ascii_lowercase().cmp(&b.process_name.to_ascii_lowercase()))
+                .then_with(|| a.process_id.cmp(&b.process_id))
+        });
+        Ok(owners)
+    }
+
     fn changes_refused(&self) -> Option<String> {
         self.control_plane.changes_refused()
     }
@@ -1894,7 +1960,7 @@ impl ServiceBackend for EngineHost {
         }
         if let Some(path) = self.state_store.unread_file() {
             return Err(BackendError::unavailable(format!(
-                "{} didn't load, so a backup would leave out what's in it. Fix the file and restart the OpenNetLimit service first.",
+                "{} didn't load, so a backup would leave out what's in it. Fix the file and restart the OpenNetLimit-RS service first.",
                 path.display()
             )));
         }

@@ -129,7 +129,7 @@ impl WinDivertOpenException {
             1060 => "The WinDivert driver service couldn't be registered.",
             1275 => "Security software or Memory Integrity (HVCI) blocked the WinDivert driver.",
             1753 => "The Base Filtering Engine service is stopped or disabled.",
-            126 => "WinDivert.dll couldn't be loaded. It ships next to the service executable (or under runtimes\\win-x64\\native); reinstall OpenNetLimit if it is missing.",
+            126 => "WinDivert.dll couldn't be loaded. It ships next to the service executable (or under runtimes\\win-x64\\native); reinstall OpenNetLimit-RS if it is missing.",
             _ => "WinDivert couldn't start.",
         }
     }

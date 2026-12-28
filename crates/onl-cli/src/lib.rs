@@ -1,4 +1,4 @@
-//! `onl` — the OpenNetLimit command-line client (Rust port of `OpenNetLimit.CLI`).
+//! `onl` - the OpenNetLimit-RS command-line client (Rust port of `OpenNetLimit.CLI`).
 
 pub mod api_key;
 pub mod cli;

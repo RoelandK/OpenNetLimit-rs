@@ -29,7 +29,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration;
 
-pub const USAGE: &str = r#"OpenNetLimit CLI: scriptable bandwidth rule management
+pub const USAGE: &str = r#"OpenNetLimit-RS CLI: scriptable bandwidth rule management
 
 Usage: onl <command> [options]
 
@@ -177,9 +177,17 @@ Commands:
 
   api-key set                     Save the REST API key where only the service can
                                   read it. Pipe the key in, or type it at the
-                                  prompt. Needs an Administrator terminal
+                                  prompt. Replaces all saved keys. Needs an
+                                  Administrator terminal
   api-key set --generate          Make a random key, save it and print it once
-  api-key clear                   Remove the saved key
+  api-key create [--name NAME]    Add another named API key (--generate prints a new
+                                  random key once) so each client can have its own
+  api-key list                    Show saved API keys: names, ids, creation and
+                                  last-used times
+  ports [PORT]                    Show which process owns each TCP/UDP socket, or
+                                  only those using PORT (1-65535)
+  api-key revoke NAME|ID          Revoke one named API key; it stops working at once
+  api-key clear                   Remove all saved API keys
   virustotal-key set              Save your VirusTotal key the same way, for looking
                                   programs up by their hash
   virustotal-key clear            Remove the saved VirusTotal key
@@ -356,6 +364,7 @@ impl<'a> App<'a> {
             "groups" => self.handle_groups(&args[1..]),
             "quotas" => self.get_json("/api/v1/quotas"),
             "connections" => self.handle_connections(&args[1..]),
+            "ports" | "port" => self.show_ports(&args[1..]),
             "ask" => self.handle_ask(&args[1..]),
             "alerts" => self.get_json("/api/v1/alerts/events"),
             "health" => self.get_json("/health"),
@@ -384,7 +393,7 @@ impl<'a> App<'a> {
             Ok(code) => code,
             Err(CliError::Http(err)) => {
                 let _ = writeln!(self.console.stderr, "Error: {}", err.message);
-                let _ = writeln!(self.console.stderr, "Is the OpenNetLimit service running?");
+                let _ = writeln!(self.console.stderr, "Is the OpenNetLimit-RS service running?");
                 1
             }
             Err(CliError::SelfTest(message)) => {
@@ -794,6 +803,99 @@ impl<'a> App<'a> {
             return Ok(1);
         };
         self.get_json(&format!("/api/v1/connections/open?pid={process_id}"))
+    }
+
+    fn show_ports(&mut self, args: &[String]) -> CliResult {
+        let port = match args {
+            [] => None,
+            [raw] => match raw.trim().parse::<u16>() {
+                Ok(value) if value > 0 => Some(value),
+                _ => {
+                    let line = "Error: port must be a number from 1 to 65535";
+                    self.error(&line);
+                    return Ok(1);
+                }
+            },
+            _ => {
+                let line = "Usage: onl ports [PORT]";
+                self.error(&line);
+                return Ok(1);
+            }
+        };
+        let path = match port {
+            Some(value) => format!("/api/v1/ports?port={value}"),
+            None => "/api/v1/ports".to_string(),
+        };
+        let (succeeded, body) = self.send_with_pipe_fallback(HttpMethod::Get, &path, None)?;
+        if !succeeded {
+            self.print_formatted(&body);
+            return Ok(1);
+        }
+        let Ok(rows) = serde_json::from_str::<Vec<serde_json::Value>>(&body) else {
+            self.print_formatted(&body);
+            return Ok(0);
+        };
+        if rows.is_empty() {
+            let line = match port {
+                Some(value) => format!("No socket is using port {value}."),
+                None => "No sockets found.".to_string(),
+            };
+            let _ = writeln!(self.console.stdout, "{line}");
+            return Ok(0);
+        }
+        let mut table: Vec<(String, String, String, String, String)> = rows
+            .iter()
+            .map(|row| {
+                let text = |name: &str| {
+                    row.get(name)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string()
+                };
+                let protocol = text("protocol");
+                let address = text("localAddress");
+                let port = row
+                    .get("localPort")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v.to_string())
+                    .unwrap_or_default();
+                let local = if address.contains(':') {
+                    format!("[{address}]:{port}")
+                } else {
+                    format!("{address}:{port}")
+                };
+                let pid = row
+                    .get("processId")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v.to_string())
+                    .unwrap_or_default();
+                let process = text("processName");
+                (protocol, local, port, pid, process)
+            })
+            .collect();
+        table.sort_by(|a, b| {
+            a.2.parse::<u32>()
+                .unwrap_or(0)
+                .cmp(&b.2.parse::<u32>().unwrap_or(0))
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        let proto_w = table.iter().map(|r| r.0.len()).max().unwrap_or(8).max(8);
+        let local_w = table.iter().map(|r| r.1.len()).max().unwrap_or(13).max(13);
+        let pid_w = table.iter().map(|r| r.3.len()).max().unwrap_or(3).max(3);
+        let _ = writeln!(
+            self.console.stdout,
+            "{:<proto_w$}  {:<local_w$}  {:<pid_w$}  PROCESS",
+            "PROTOCOL", "LOCAL ADDRESS", "PID"
+        );
+        for (protocol, local, _port, pid, process) in table {
+            let _ = writeln!(
+                self.console.stdout,
+                "{:<proto_w$}  {:<local_w$}  {:<pid_w$}  {process}",
+                protocol, local, pid
+            );
+        }
+        Ok(0)
     }
 
     fn close_connections(&mut self, args: &[String]) -> CliResult {
@@ -1634,7 +1736,7 @@ pub fn service_problem(body: &str) -> Option<String> {
     })
 }
 
-pub const DRIVER_PLANNED_BLOCK_TEXT: &str = "Windows recorded that its driver policy would block the WinDivert driver OpenNetLimit uses. Limits keep working while it only records, and its countdown to blocking starts over each time it sees the driver load. Only a PC that gets through the whole countdown (30 days and 250 hours of use) without the driver, or one that already blocks, can refuse it. What to do: https://github.com/SysAdminDoc/OpenNetLimit/blob/main/docs/enterprise-driver-deployment.md#windows-plans-to-block-the-driver";
+pub const DRIVER_PLANNED_BLOCK_TEXT: &str = "Windows recorded that its driver policy would block the WinDivert driver OpenNetLimit-RS uses. Limits keep working while it only records, and its countdown to blocking starts over each time it sees the driver load. Only a PC that gets through the whole countdown (30 days and 250 hours of use) without the driver, or one that already blocks, can refuse it. What to do: https://github.com/SysAdminDoc/OpenNetLimit/blob/main/docs/enterprise-driver-deployment.md#windows-plans-to-block-the-driver";
 
 /// Says in words what `driverBlockWarnedAt` in the status means, while the engine runs, on stderr.
 pub fn note_planned_driver_block(status_json: &str, error: &mut dyn Write) {
@@ -2069,7 +2171,7 @@ mod tests {
         ] {
             let r = run(&args, MockBackend::ok("{}"));
             assert_eq!(r.code, expected, "{args:?}");
-            assert!(r.out.starts_with("OpenNetLimit CLI: scriptable bandwidth rule management\n"), "{args:?}");
+            assert!(r.out.starts_with("OpenNetLimit-RS CLI: scriptable bandwidth rule management\n"), "{args:?}");
             assert!(r.out.contains("Usage: onl <command> [options]"));
             assert!(r.out.ends_with("Turns update off, in the app too\n"), "{args:?}");
             assert_eq!(r.err, "");
@@ -2161,7 +2263,7 @@ mod tests {
         assert_eq!(r.out, "");
         assert_eq!(
             r.err,
-            "Error: No connection could be made because the target machine actively refused it. (127.0.0.1:47719)\nIs the OpenNetLimit service running?\n"
+            "Error: No connection could be made because the target machine actively refused it. (127.0.0.1:47719)\nIs the OpenNetLimit-RS service running?\n"
         );
     }
 
@@ -2845,7 +2947,7 @@ mod tests {
     fn api_key_unreachable_reports_error_and_exit_one() {
         let r = run_with(&["api-key", "clear"], MockBackend::ok("{}"), None, DEFAULT_BASE_URL, "");
         assert_eq!(r.code, 1);
-        assert!(r.err.starts_with("Error: couldn't reach the OpenNetLimit service on this PC."));
+        assert!(r.err.starts_with("Error: couldn't reach the OpenNetLimit-RS service on this PC."));
     }
 
     #[test]
@@ -2863,7 +2965,7 @@ mod tests {
         let backend = MockBackend::http_down("No connection could be made");
         let r = run_with(&["selftest", "--limit", "300"], backend, Some("k"), DEFAULT_BASE_URL, "");
         assert_eq!(r.code, 1);
-        assert!(r.err.starts_with("Error: The OpenNetLimit service isn't answering (No connection could be made). Is it running?"), "{}", r.err);
+        assert!(r.err.starts_with("Error: The OpenNetLimit-RS service isn't answering (No connection could be made). Is it running?"), "{}", r.err);
         // Drop the result file written by the failing test so it doesn't linger for diagnose.
         let _ = std::fs::remove_file(diagnose::last_self_test_path());
     }
@@ -3632,7 +3734,7 @@ mod tests {
         assert!(environment.contains("WinDivert driver policy mode: blocking"), "{environment}");
         let blocks = get("driver-block-events.txt").unwrap();
         assert!(blocks.contains("event 3077  WinDivert64.sys blocked"), "{blocks}");
-        assert!(blocks.contains("file: OpenNetLimit's"), "{blocks}");
+        assert!(blocks.contains("file: OpenNetLimit-RS's"), "{blocks}");
         let rules = get("rules.json").unwrap();
         assert!(!rules.contains("Dana"), "{rules}");
         assert!(rules.contains("<user>"), "{rules}");

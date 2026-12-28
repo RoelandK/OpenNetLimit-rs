@@ -37,7 +37,7 @@ pub struct TrayMenuState {
 impl Default for TrayMenuState {
     fn default() -> Self {
         Self {
-            tooltip: "OpenNetLimit".to_string(),
+            tooltip: "OpenNetLimit-RS".to_string(),
             show_label: "Show".to_string(),
             pause_label: "Pause for games".to_string(),
             resume_label: "Resume".to_string(),
@@ -910,7 +910,7 @@ mod tests {
     #[test]
     fn tooltip_carries_speeds_in_the_chosen_unit() {
         let tip = tooltip_with_speeds(Lang::En, true, false, true, 2, Some(("20.0 Mbps", "1.0 Mbps")));
-        assert_eq!(tip, "OpenNetLimit (2 limits active)\n↓ 20.0 Mbps  ↑ 1.0 Mbps");
+        assert_eq!(tip, "OpenNetLimit-RS (2 limits active)\n↓ 20.0 Mbps  ↑ 1.0 Mbps");
         // Paused or disconnected doesn't show stale speeds.
         assert!(!tooltip_with_speeds(Lang::En, true, true, false, 2, Some(("1", "2"))).contains('↓'));
         assert!(!tooltip_with_speeds(Lang::En, false, false, true, 0, Some(("1", "2"))).contains('↓'));

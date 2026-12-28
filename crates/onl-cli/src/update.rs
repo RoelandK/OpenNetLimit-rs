@@ -178,15 +178,7 @@ fn fetch_release() -> Result<Release, String> {
 }
 
 fn setup_name(version: &Version) -> String {
-    let arch = if cfg!(target_arch = "aarch64") {
-        "win-arm64"
-    } else {
-        "win-x64"
-    };
-    format!(
-        "OpenNetLimit-v{}-setup-{arch}.exe",
-        version3(version)
-    )
+    format!("OpenNetLimit-RS-{}-setup.exe", version3(version))
 }
 
 fn sha256_of_digest(digest: Option<&str>) -> Option<String> {
@@ -256,7 +248,7 @@ impl UpdateBackend for RealUpdateBackend {
             )));
         }
         let folder = std::env::temp_dir().join(format!(
-            "OpenNetLimit-update\\{}",
+            "OpenNetLimit-RS-update\\{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&folder);
@@ -392,7 +384,7 @@ mod tests {
         assert_eq!(code, 0, "{err}");
         assert_eq!(
             out,
-            "Downloading OpenNetLimit-v1.4.0-setup-win-x64.exe from GitHub...\n\
+            "Downloading OpenNetLimit-RS-1.4.0-setup.exe from GitHub...\n\
 Its SHA-256 is the one GitHub has: abcdef\n\
 Setup is open. Follow it to finish the update.\n"
         );
@@ -420,7 +412,7 @@ Setup is open. Follow it to finish the update.\n"
         );
         let (code, out, err) = run(&["install"], &backend);
         assert_eq!(code, 1);
-        assert!(out.starts_with("Downloading OpenNetLimit-v1.4.0-setup-win-x64.exe"));
+        assert!(out.starts_with("Downloading OpenNetLimit-RS-1.4.0-setup.exe"));
         assert_eq!(
             err,
             "Error: The download's SHA-256 isn't the one GitHub has for it. It was deleted. Nothing was installed.\n"

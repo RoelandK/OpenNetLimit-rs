@@ -15,7 +15,7 @@ if (-not $isAdministrator) {
 
 # Every WinDivert program shares one driver, and Windows runs it from the files of whichever started
 # it. It's only stopped when its file is in a folder that's about to go. Another program's would
-# refuse every new start, OpenNetLimit's too, until that program closes.
+# refuse every new start, OpenNetLimit-RS's too, until that program closes.
 function Stop-DriverFrom([string[]] $Folders) {
     $driver = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\WinDivert' -ErrorAction SilentlyContinue
     if ($null -eq $driver -or [string]::IsNullOrEmpty($driver.ImagePath)) { return }
@@ -29,7 +29,7 @@ function Stop-DriverFrom([string[]] $Folders) {
 
 $existing = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
 if ($null -eq $existing) {
-    Write-Host 'OpenNetLimit is not installed.'
+    Write-Host 'OpenNetLimit-RS is not installed.'
     exit 0
 }
 
@@ -72,7 +72,7 @@ if (Test-Path -LiteralPath $eventLogKey) {
     Remove-Item -LiteralPath $eventLogKey -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Write-Host 'OpenNetLimit was removed.'
+Write-Host 'OpenNetLimit-RS was removed.'
 $dataFolder = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) $serviceName
 if (Test-Path -LiteralPath $dataFolder) {
     Write-Host "Your rules and traffic history are still in $dataFolder. To delete them too, run .\onl.exe data remove."

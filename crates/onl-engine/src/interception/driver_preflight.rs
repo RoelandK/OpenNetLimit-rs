@@ -32,7 +32,7 @@ pub type InstallLockFn = Arc<dyn Fn() -> Option<Box<dyn Any + Send>> + Send + Sy
 pub fn after_failed_retry(diagnosis: &MissingFileDiagnosis, native_error_code: i32) -> String {
     if native_error_code == ERROR_SERVICE_MARKED_FOR_DELETE {
         format!(
-            "{} Windows hasn't finished removing it because a program still has it open, often the Services window. Close that program or restart Windows, then restart OpenNetLimit.",
+            "{} Windows hasn't finished removing it because a program still has it open, often the Services window. Close that program or restart Windows, then restart OpenNetLimit-RS.",
             diagnosis.reason
         )
     } else {
@@ -165,7 +165,7 @@ impl DriverPreflight {
             return MissingFileDiagnosis {
                 retry_open: false,
                 reason: format!(
-                    "WinDivert64.sys is missing from {driver_folder}. Antivirus software often quarantines it. Restore it from quarantine and allow it, or reinstall OpenNetLimit."
+                    "WinDivert64.sys is missing from {driver_folder}. Antivirus software often quarantines it. Restore it from quarantine and allow it, or reinstall OpenNetLimit-RS."
                 ),
             };
         }
@@ -175,7 +175,7 @@ impl DriverPreflight {
             return MissingFileDiagnosis {
                 retry_open: false,
                 reason: format!(
-                    "WinDivert64.sys is in {driver_folder} and no other program's WinDivert driver registration was found, so Windows is missing another file the driver needs. Reinstall OpenNetLimit, and check whether antivirus blocked part of it."
+                    "WinDivert64.sys is in {driver_folder} and no other program's WinDivert driver registration was found, so Windows is missing another file the driver needs. Reinstall OpenNetLimit-RS, and check whether antivirus blocked part of it."
                 ),
             };
         };
@@ -184,7 +184,7 @@ impl DriverPreflight {
             return MissingFileDiagnosis {
                 retry_open: false,
                 reason: format!(
-                    "The shared WinDivert driver service points at {image_path}, a path OpenNetLimit can't check, and Windows couldn't find a file it needs. If no other program is using WinDivert, run `sc.exe delete WinDivert` from an administrator prompt, then restart OpenNetLimit."
+                    "The shared WinDivert driver service points at {image_path}, a path OpenNetLimit-RS can't check, and Windows couldn't find a file it needs. If no other program is using WinDivert, run `sc.exe delete WinDivert` from an administrator prompt, then restart OpenNetLimit-RS."
                 ),
             };
         };
@@ -208,7 +208,7 @@ impl DriverPreflight {
             return MissingFileDiagnosis {
                 retry_open: true,
                 reason: format!(
-                    "The shared WinDivert driver service pointed at {registered}, which no longer exists, and another program changed it while OpenNetLimit was checking. It was left alone."
+                    "The shared WinDivert driver service pointed at {registered}, which no longer exists, and another program changed it while OpenNetLimit-RS was checking. It was left alone."
                 ),
             };
         }
@@ -226,13 +226,13 @@ impl DriverPreflight {
             Err(error) if error.code == ERROR_SERVICE_MARKED_FOR_DELETE => MissingFileDiagnosis {
                 retry_open: false,
                 reason: format!(
-                    "The shared WinDivert driver service points at {registered}, which no longer exists. Windows is already removing it, but a program still has it open, often the Services window. Close that program or restart Windows, then restart OpenNetLimit."
+                    "The shared WinDivert driver service points at {registered}, which no longer exists. Windows is already removing it, but a program still has it open, often the Services window. Close that program or restart Windows, then restart OpenNetLimit-RS."
                 ),
             },
             Err(error) => MissingFileDiagnosis {
                 retry_open: false,
                 reason: format!(
-                    "The shared WinDivert driver service points at {registered}, which no longer exists, and removing it failed ({}). Run `sc.exe delete WinDivert` from an administrator prompt, then restart OpenNetLimit.",
+                    "The shared WinDivert driver service points at {registered}, which no longer exists, and removing it failed ({}). Run `sc.exe delete WinDivert` from an administrator prompt, then restart OpenNetLimit-RS.",
                     error.formatted()
                 ),
             },
@@ -243,7 +243,7 @@ impl DriverPreflight {
         MissingFileDiagnosis {
             retry_open: false,
             reason: format!(
-                "The shared WinDivert driver service points at {registered}, which no longer exists. Another program registered it. Restart Windows, or run `sc.exe delete WinDivert` from an administrator prompt, then restart OpenNetLimit."
+                "The shared WinDivert driver service points at {registered}, which no longer exists. Another program registered it. Restart Windows, or run `sc.exe delete WinDivert` from an administrator prompt, then restart OpenNetLimit-RS."
             ),
         }
     }

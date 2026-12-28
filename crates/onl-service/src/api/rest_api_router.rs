@@ -88,19 +88,8 @@ impl RestApiRouter {
     }
 
     fn has_valid_api_key(&self, supplied: Option<&str>) -> bool {
-        // Read once: onl api-key can change or clear it between two reads.
-        let key = self.options.api_key();
-        let Some(key) = key.filter(|k| !k.trim().is_empty()) else {
-            return false;
-        };
-        let Some(supplied) = supplied else {
-            return false;
-        };
-        let supplied = supplied.trim();
-        if supplied.is_empty() {
-            return false;
-        }
-        constant_time_eq(key.as_bytes(), supplied.as_bytes())
+        // Checks every saved named key and records when the matched one was last used.
+        self.options.authenticate(supplied)
     }
 
     /// Handles one REST request, delegating all stateful work to the backend.
@@ -218,6 +207,7 @@ impl RestApiRouter {
                 return RestApiResponse::json(200, &self.backend.connection_log());
             }
             ("GET", "/api/v1/connections/open") => return self.get_open_connections(&query),
+            ("GET", "/api/v1/ports") => return self.get_ports(&query),
             ("POST", "/api/v1/connections/close") => return self.close_connection(&request.body),
             ("GET", "/api/v1/history") => {
                 return RestApiResponse::json(200, &self.backend.history_retention());
@@ -513,6 +503,23 @@ impl RestApiRouter {
             }
         }
         RestApiResponse::json(200, &self.backend.open_connections(process_id))
+    }
+
+    fn get_ports(&self, query: &HashMap<String, String>) -> RestApiResponse {
+        let mut port = None;
+        if let Some(raw) = query.get("port") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                match trimmed.parse::<u16>() {
+                    Ok(value) if value > 0 => port = Some(value),
+                    _ => return RestApiResponse::error(400, "port must be a number from 1 to 65535"),
+                }
+            }
+        }
+        match self.backend.port_owners(port) {
+            Ok(owners) => RestApiResponse::json(200, &owners),
+            Err(e) => error_response(e),
+        }
     }
 
     fn set_ask_mode(&self, body: &str) -> RestApiResponse {

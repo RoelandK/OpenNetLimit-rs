@@ -3,7 +3,7 @@
 //! implements it on top of `RuleEngine`, `TrafficMonitor`, `ControlPlaneState`, storage and
 //! the lookup services. [`InMemoryBackend`] is the simple test/demo implementation.
 
-use crate::api::{ApiKeyError, ApiKeySettings};
+use crate::api::{ApiKeyError, ApiKeyList, ApiKeySettings};
 use crate::security::{VirusTotalKeyError, VirusTotalKeySettings};
 use crate::control::SaveProblems;
 use crate::plugins::PluginManager;
@@ -371,6 +371,19 @@ pub trait ServiceBackend: Send + Sync {
     fn clear_api_key(&self) -> Result<String, BackendError> {
         Err(BackendError::unavailable("API key settings unavailable"))
     }
+    fn api_key_list(&self) -> Result<ApiKeyList, BackendError> {
+        Err(BackendError::unavailable("API key settings unavailable"))
+    }
+    fn create_api_key(&self, _name: Option<&str>, _key: Option<&str>) -> Result<String, BackendError> {
+        Err(BackendError::unavailable("API key settings unavailable"))
+    }
+    fn revoke_api_key(&self, _id_or_name: &str) -> Result<String, BackendError> {
+        Err(BackendError::unavailable("API key settings unavailable"))
+    }
+    /// Local TCP/UDP sockets and their owning processes, optionally only on one port.
+    fn port_owners(&self, _port: Option<u16>) -> Result<Vec<onl_core::models::PortOwner>, BackendError> {
+        Err(BackendError::unavailable("engine control unavailable"))
+    }
 
     /// Why changes to rules, alerts and the whole-PC limit are refused, or `None`.
     fn changes_refused(&self) -> Option<String> {
@@ -619,6 +632,32 @@ pub trait ServiceBackend: Send + Sync {
                 }
                 let message = self.clear_api_key()?;
                 to_json(&serde_json::json!({ "ok": true, "message": message }))
+            }
+            "API_KEYS" => {
+                if !self.has_api_key_settings() {
+                    return Err(BackendError::unavailable("API key settings unavailable"));
+                }
+                to_json(&self.api_key_list()?)
+            }
+            "CREATE_API_KEY" => {
+                if !self.has_api_key_settings() {
+                    return Err(BackendError::unavailable("API key settings unavailable"));
+                }
+                let request = parse_create_api_key_request(payload).map_err(BackendError::invalid)?;
+                let message = self.create_api_key(request.name.as_deref(), request.key.as_deref())?;
+                to_json(&serde_json::json!({ "ok": true, "message": message }))
+            }
+            "REVOKE_API_KEY" => {
+                if !self.has_api_key_settings() {
+                    return Err(BackendError::unavailable("API key settings unavailable"));
+                }
+                let target = parse_revoke_api_key_request(payload).map_err(BackendError::invalid)?;
+                let message = self.revoke_api_key(&target)?;
+                to_json(&serde_json::json!({ "ok": true, "message": message }))
+            }
+            "PORTS" => {
+                let port = parse_optional_port(payload).map_err(BackendError::invalid)?;
+                to_json(&self.port_owners(port)?)
             }
             "PC_LIMIT" => to_json(&self.pc_limit()),
             "SET_PC_LIMIT" => {
@@ -940,6 +979,83 @@ pub(crate) fn parse_api_key_request(payload: &str) -> Result<Option<String>, Str
             Some(_) => Err(INVALID.to_string()),
         },
         _ => Err(INVALID.to_string()),
+    }
+}
+
+/// Parsed `CREATE_API_KEY` payload: `{"name": "...", "key": "..."}` (both optional at parse time).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CreateApiKeyRequest {
+    pub name: Option<String>,
+    pub key: Option<String>,
+}
+
+pub(crate) fn parse_create_api_key_request(payload: &str) -> Result<CreateApiKeyRequest, String> {
+    let value: serde_json::Value = serde_json::from_str(payload).map_err(|e| serde_json_error(&e))?;
+    let map = match value {
+        serde_json::Value::Null => return Ok(CreateApiKeyRequest::default()),
+        serde_json::Value::Object(map) => map,
+        _ => return Err("invalid JSON: expected a JSON object".to_string()),
+    };
+    let string_field = |name: &str| -> Result<Option<String>, String> {
+        match map
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value)
+        {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::String(value)) => Ok(Some(value.clone())),
+            Some(_) => Err(format!("invalid JSON: {name} must be a string")),
+        }
+    };
+    Ok(CreateApiKeyRequest {
+        name: string_field("name")?,
+        key: string_field("key")?,
+    })
+}
+
+pub(crate) fn parse_revoke_api_key_request(payload: &str) -> Result<String, String> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return Err("say which API key to revoke: its name or id".to_string());
+    }
+    if trimmed.starts_with('{') {
+        let value: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| serde_json_error(&e))?;
+        let map = match value {
+            serde_json::Value::Object(map) => map,
+            _ => return Err("invalid JSON: expected a JSON object".to_string()),
+        };
+        for field in ["idOrName", "id", "name"] {
+            if let Some(found) = map
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(field))
+                .map(|(_, value)| value)
+            {
+                match found {
+                    serde_json::Value::String(text) => return Ok(text.trim().to_string()),
+                    _ => return Err(format!("invalid JSON: {field} must be a string")),
+                }
+            }
+        }
+        return Err("say which API key to revoke: its name or id".to_string());
+    }
+    if trimmed.starts_with('"') {
+        if let Ok(serde_json::Value::String(text)) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            return Ok(text.trim().to_string());
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Parses the optional port of `PORTS` (empty or `0` means every port).
+pub(crate) fn parse_optional_port(payload: &str) -> Result<Option<u16>, String> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.parse::<u16>() {
+        Ok(0) => Ok(None),
+        Ok(port) => Ok(Some(port)),
+        Err(_) => Err("port must be a number from 1 to 65535".to_string()),
     }
 }
 
@@ -1872,6 +1988,50 @@ impl ServiceBackend for InMemoryBackend {
                 Err(BackendError::unavailable(format!("couldn't remove the key: {message}")))
             }
         }
+    }
+
+    fn api_key_list(&self) -> Result<ApiKeyList, BackendError> {
+        let settings = self
+            .api_keys
+            .read()
+            .clone()
+            .ok_or_else(|| BackendError::unavailable("API key settings unavailable"))?;
+        Ok(settings.list())
+    }
+
+    fn create_api_key(&self, name: Option<&str>, key: Option<&str>) -> Result<String, BackendError> {
+        let settings = self
+            .api_keys
+            .read()
+            .clone()
+            .ok_or_else(|| BackendError::unavailable("API key settings unavailable"))?;
+        match settings.create(name, key) {
+            Ok(message) => Ok(message),
+            Err(ApiKeyError::Invalid(message)) => Err(BackendError::invalid(message)),
+            Err(ApiKeyError::Storage(message)) => {
+                Err(BackendError::unavailable(format!("couldn't save the key: {message}")))
+            }
+        }
+    }
+
+    fn revoke_api_key(&self, id_or_name: &str) -> Result<String, BackendError> {
+        let settings = self
+            .api_keys
+            .read()
+            .clone()
+            .ok_or_else(|| BackendError::unavailable("API key settings unavailable"))?;
+        match settings.revoke(id_or_name) {
+            Ok(message) => Ok(message),
+            Err(ApiKeyError::Invalid(message)) => Err(BackendError::invalid(message)),
+            Err(ApiKeyError::Storage(message)) => {
+                Err(BackendError::unavailable(format!("couldn't remove the key: {message}")))
+            }
+        }
+    }
+
+    fn port_owners(&self, port: Option<u16>) -> Result<Vec<onl_core::models::PortOwner>, BackendError> {
+        let _ = port;
+        Ok(Vec::new())
     }
 
     fn changes_refused(&self) -> Option<String> {
