@@ -127,7 +127,7 @@ Requirements: Windows 10/11 x64, stable Rust and a C compiler for the bundled SQ
 MinGW-w64 gcc; the original port was developed with `x86_64-pc-windows-gnu` and MinGW in `PATH`).
 
 ```powershell
-cargo test --workspace          # 1109 tests
+cargo test --workspace          # 1110 tests
 cargo build --release --workspace
 ./scripts/build-release.ps1     # assembles .\dist and downloads WinDivert 2.2.2 x64
 ./scripts/build-installer.ps1   # optional: compiles OpenNetLimit-rs-<version>-setup.exe (Inno Setup 6.3+)
@@ -163,7 +163,7 @@ It walks the tabs, saves `realtime.png`, `rules.png`, `history.png`, `settings.p
 
 ## Tests
 
-1109 tests pass with `cargo test --workspace`: rule matching and validation, token buckets / fair
+1110 tests pass with `cargo test --workspace`: rule matching and validation, token buckets / fair
 share / shared app limits / whole-PC limits, scope-split traffic accounting, follow-line
 adaptation, quota periods, reset days, forecasts and persistence, Ask mode with publisher
 verification, process families, TLS ClientHello parsing, flow tracking with clock-rollback-safe

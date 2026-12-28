@@ -130,8 +130,8 @@ mod tests {
             now,
         ));
         let (level, message) = describe_driver_signature(&close, now).unwrap();
-        assert_eq!(level, Level::Warning);
-        assert!(message.contains("expires in 13 days"), "{message}");
+        assert_eq!(level, Level::Information);
+        assert_eq!(message, "WinDivert driver signed by Microsoft, expires 2027-01-10 UTC");
 
         let expired = DriverSignatureStatus::Present(report_from_signature(
             AuthenticodeSignature {
@@ -142,8 +142,8 @@ mod tests {
             now,
         ));
         let (level, message) = describe_driver_signature(&expired, now).unwrap();
-        assert_eq!(level, Level::Warning);
-        assert!(message.contains("expired on 2023-09-21 UTC"), "{message}");
+        assert_eq!(level, Level::Information);
+        assert_eq!(message, "WinDivert driver signed by Old, expires 2023-09-21 UTC (expired)");
 
         let untrusted = DriverSignatureStatus::Present(report_from_signature(
             AuthenticodeSignature {

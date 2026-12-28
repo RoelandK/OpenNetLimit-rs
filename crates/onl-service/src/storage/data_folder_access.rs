@@ -97,6 +97,8 @@ pub struct AceEntry {
     pub allow: bool,
     pub mask: u32,
     pub sid: String,
+    /// ACE inheritance flags: 0x01 object inherit, 0x02 container inherit.
+    pub flags: u8,
 }
 
 /// Whether an ACE's SID is one the service trusts: SYSTEM, Administrators, TrustedInstaller, or
@@ -476,7 +478,7 @@ fn read_aces(path: &Path) -> Option<Vec<AceEntry>> {
                 };
                 let _ = unsafe { GetLengthSid(sid_ptr) };
                 if let Some(sid) = sid_to_string(sid_ptr) {
-                    aces.push(AceEntry { allow, mask, sid });
+                    aces.push(AceEntry { allow, mask, sid, flags: header.ace_flags });
                 }
             }
         }
@@ -535,11 +537,14 @@ pub fn locked_sddl(account: &str, for_plugins_folder: bool, unfinished: bool) ->
     if !account.is_empty() && !accounts.iter().any(|a| a.eq_ignore_ascii_case(account)) {
         accounts.push(account.to_string());
     }
+    // OICI: hand the same rights down to folders and files made or moved inside, so locking the
+    // folder doesn't strip the inherited rights of the files already there (and new ones inherit
+    // them). Without them every existing file's inherited DACL becomes empty and unreadable.
     for sid in accounts {
-        sddl.push_str(&format!("(A;;FA;;;{sid})"));
+        sddl.push_str(&format!("(A;OICI;FA;;;{sid})"));
     }
     if !for_plugins_folder {
-        sddl.push_str(&format!("(A;;FRFX;;;{USERS_SID})"));
+        sddl.push_str(&format!("(A;OICI;FRFX;;;{USERS_SID})"));
     }
     if unfinished {
         sddl.push_str(&format!("(A;;0x80;;;{UNFINISHED_SID})"));
@@ -779,8 +784,15 @@ impl DataFolderAccess {
         }
         match read_aces(folder) {
             Some(aces) => {
+                let inherits = aces.iter().any(|ace| {
+                    ace.allow
+                        && ace.sid.eq_ignore_ascii_case(LOCAL_SYSTEM_SID)
+                        && (ace.mask & 0x1F01FF) == 0x1F01FF
+                        && (ace.flags & 0x03) == 0x03
+                });
                 !aces_allow_others_to_change(&aces, &self.account)
                     && !aces.iter().any(|ace| ace.sid.eq_ignore_ascii_case(UNFINISHED_SID))
+                    && inherits
             }
             None => false,
         }
@@ -1001,21 +1013,29 @@ impl DataFolderAccess {
             return;
         };
         let wide = to_wide(&file.as_os_str().to_string_lossy());
+        let owner_sid = string_to_sid(&self.new_owner);
         let mut dacl: *mut c_void = std::ptr::null_mut();
         let mut present = 0i32;
         let mut defaulted = 0i32;
         unsafe {
             GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted);
-            SetNamedSecurityInfoW(
+            let info = DACL_SECURITY_INFORMATION
+                | if owner_sid.is_some() { OWNER_SECURITY_INFORMATION } else { 0 };
+            let result = SetNamedSecurityInfoW(
                 wide.as_ptr(),
                 SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                std::ptr::null_mut(),
+                info,
+                owner_sid.unwrap_or(std::ptr::null_mut()),
                 std::ptr::null_mut(),
                 dacl,
                 std::ptr::null_mut(),
             );
-            let _ = set_kernel_object_security(file, DACL_SECURITY_INFORMATION, descriptor);
+            if result != 0 {
+                let _ = set_kernel_object_security(file, DACL_SECURITY_INFORMATION, descriptor);
+            }
+            if let Some(sid) = owner_sid {
+                LocalFree(sid);
+            }
             LocalFree(descriptor);
         }
     }
@@ -1047,6 +1067,7 @@ mod tests {
             allow,
             mask,
             sid: sid.to_string(),
+            flags: 0,
         }
     }
 
@@ -1083,10 +1104,10 @@ mod tests {
     fn locked_sddl_grants_system_admin_and_service_account() {
         let sddl = locked_sddl(ACCOUNT, false, false);
         assert!(sddl.starts_with("D:P"), "{sddl}");
-        assert!(sddl.contains("(A;;FA;;;S-1-5-18)"), "{sddl}");
-        assert!(sddl.contains("(A;;FA;;;S-1-5-32-544)"), "{sddl}");
-        assert!(sddl.contains(&format!("(A;;FA;;;{ACCOUNT})")), "{sddl}");
-        assert!(sddl.contains("(A;;FRFX;;;S-1-5-32-545)"), "{sddl}");
+        assert!(sddl.contains("(A;OICI;FA;;;S-1-5-18)"), "{sddl}");
+        assert!(sddl.contains("(A;OICI;FA;;;S-1-5-32-544)"), "{sddl}");
+        assert!(sddl.contains(&format!("(A;OICI;FA;;;{ACCOUNT})")), "{sddl}");
+        assert!(sddl.contains("(A;OICI;FRFX;;;S-1-5-32-545)"), "{sddl}");
         assert!(!sddl.contains(UNFINISHED_SID), "{sddl}");
 
         let plugins = locked_sddl(ACCOUNT, true, false);
@@ -1105,6 +1126,29 @@ mod tests {
         // Whatever the elevation of the test runner, the state answers and a file the current
         // account just wrote is loadable.
         assert!(state.may_load(&file));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn locking_a_folder_keeps_inherited_files_readable() {
+        let dir = std::env::temp_dir().join(format!("onl-access-inherit-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("rules.json");
+        std::fs::write(&file, r#"{"version":1,"rules":[]}"#).unwrap();
+        let account = current_account_sid().expect("current account SID");
+        let state = DataFolderAccess::new(&dir, account, ADMINISTRATORS_SID, None).run().unwrap();
+        // Files that were in the folder (with inherited rights) must stay readable after the lock.
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            r#"{"version":1,"rules":[]}"#
+        );
+        assert!(state.may_load(&file));
+        // A second run recognizes the folder (and its inheritance flags) as already locked.
+        let again = DataFolderAccess::new(&dir, current_account_sid().unwrap(), ADMINISTRATORS_SID, None)
+            .run()
+            .unwrap();
+        assert!(again.warnings.is_empty(), "{:?}", again.warnings);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), r#"{"version":1,"rules":[]}"#);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

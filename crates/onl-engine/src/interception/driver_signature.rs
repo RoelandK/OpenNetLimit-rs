@@ -140,6 +140,9 @@ pub fn report_from_signature(
         .filter(|name| !name.is_empty())
         .map(|name| format!(" (signed by {name})"))
         .unwrap_or_default();
+    // A signature Windows trusts (WinVerifyTrust, including a timestamp countersignature) stays
+    // valid after its signing certificate's own end date; only an untrusted one is a warning.
+    // The expiry date is still reported for information.
     let (state, warning) = if !signature.trusted {
         (
             DriverSignatureState::Untrusted,
@@ -149,26 +152,9 @@ pub fn report_from_signature(
             ),
         )
     } else if signature.expires_at_utc <= now_utc {
-        (
-            DriverSignatureState::Expired,
-            Some(format!(
-                "The WinDivert driver signature certificate expired on {expiry_date} UTC{signer_phrase}. Update OpenNetLimit to get a driver with a newer signature."
-            )),
-        )
+        (DriverSignatureState::Expired, None)
     } else if days_left <= SIGNATURE_WARNING_DAYS {
-        let when = if days_left <= 0 {
-            format!("expires today ({expiry_date} UTC)")
-        } else if days_left == 1 {
-            format!("expires in 1 day, on {expiry_date} UTC")
-        } else {
-            format!("expires in {days_left} days, on {expiry_date} UTC")
-        };
-        (
-            DriverSignatureState::ExpiringSoon,
-            Some(format!(
-                "The WinDivert driver signature certificate {when}{signer_phrase}. Update OpenNetLimit to get a driver with a newer signature."
-            )),
-        )
+        (DriverSignatureState::ExpiringSoon, None)
     } else {
         (DriverSignatureState::Ok, None)
     };
@@ -661,7 +647,7 @@ mod tests {
     }
 
     #[test]
-    fn expiry_warning_appears_at_threshold_before_and_after_expiry() {
+    fn trusted_expired_or_near_expiry_signature_reports_without_a_warning() {
         let now = utc(2026, 12, 28, 12, 0, 0);
         let far = report_from_signature(
             AuthenticodeSignature {
@@ -685,10 +671,8 @@ mod tests {
         );
         assert_eq!(at_threshold.state, DriverSignatureState::ExpiringSoon);
         assert_eq!(at_threshold.days_left, SIGNATURE_WARNING_DAYS);
-        let warning = at_threshold.warning.expect("warning");
-        assert!(warning.contains("expires in 30 days"), "{warning}");
-        assert!(warning.contains("2027-01-27 UTC"), "{warning}");
-        assert!(warning.contains("signed by Microsoft"), "{warning}");
+        // The timestamped signature stays valid after the certificate's end date, so no warning.
+        assert!(at_threshold.warning.is_none());
 
         let tomorrow = report_from_signature(
             AuthenticodeSignature {
@@ -699,10 +683,7 @@ mod tests {
             now,
         );
         assert_eq!(tomorrow.state, DriverSignatureState::ExpiringSoon);
-        assert!(tomorrow
-            .warning
-            .as_deref()
-            .is_some_and(|text| text.contains("expires in 1 day, on 2026-12-29 UTC")));
+        assert!(tomorrow.warning.is_none());
 
         let today = report_from_signature(
             AuthenticodeSignature {
@@ -713,10 +694,7 @@ mod tests {
             now,
         );
         assert_eq!(today.state, DriverSignatureState::ExpiringSoon);
-        assert!(today
-            .warning
-            .as_deref()
-            .is_some_and(|text| text.contains("expires today (2026-12-28 UTC)")));
+        assert!(today.warning.is_none());
 
         let expired = report_from_signature(
             AuthenticodeSignature {
@@ -728,9 +706,7 @@ mod tests {
         );
         assert_eq!(expired.state, DriverSignatureState::Expired);
         assert!(expired.days_left < 0);
-        let warning = expired.warning.expect("warning");
-        assert!(warning.contains("expired on 2023-09-21 UTC"), "{warning}");
-        assert!(warning.contains("signed by Old Signer"), "{warning}");
+        assert!(expired.warning.is_none());
         assert_eq!(
             format_driver_signature(
                 expired.signer.as_deref(),
