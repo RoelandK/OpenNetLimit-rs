@@ -65,8 +65,10 @@ on first run.
   events (when running as Administrator) feed domain rules and connection host names.
 - **Ask mode publisher verification**: Authenticode signer lookup offers publisher-wide rules and
   suggested wildcard paths for versioned/signed updaters; signed-publisher rules are enforced.
-- **Connection log and over-limit notices**: a fifth UI tab lists recent connection events with
-  filter/copy/refresh, and the app notifies when a limit stays exceeded for 10 seconds.
+- **Connection log and host history**: the Connection log tab's Events view lists persisted
+  connection decisions (7 days) with search, filters, copy and refresh, and its Hosts view groups
+  open-flow traffic by host/domain with each app's share. The app also notifies when a limit stays
+  exceeded for 10 seconds.
 - **Quotas and alerts**: daily, weekly or monthly data caps with a reset day, Throttle / Block /
   Warn only, active-hours counting and a forecast of whether the cap will last; speed-threshold
   alerts with cooldowns.
@@ -135,7 +137,7 @@ Compared with the original OpenNetLimit 1.1.0 (the upstream 1.3.1 additions port
 
 Unique to this Rust port (not in any C# OpenNetLimit version):
 
-- **MCP server for AI agents** - `onl mcp` over stdio and `POST /mcp` on the service: 26 tools,
+- **MCP server for AI agents** - `onl mcp` over stdio and `POST /mcp` on the service: 28 tools,
   5 resources, 4 prompts, legacy and 2026-07-28 MCP revisions, loopback without a token and
   named API keys with last-used times and per-key revocation for other clients. The readable
   guide is the
@@ -145,6 +147,9 @@ Unique to this Rust port (not in any C# OpenNetLimit version):
   `scripts/install-skill.ps1`) teaches OpenCode, Claude Code and Codex how to use it.
 - **Pin list overview freeze** - freeze the whole app table's order on top of per-app pinning;
   remembered per user in `process-list-pin.txt`.
+- **Connection and host history** - persisted connection decisions (7 days) and host traffic totals
+  with per-app breakdown; searchable in the Connection log tab and available through the CLI, REST
+  API and MCP tools.
 - **Port lookup** - *Port lookup* on the Connection log tab shows which process owns each local TCP
   or UDP socket, with search by port, process, PID or address. The CLI has `onl ports [PORT]` and
   the REST API has `GET /api/v1/ports?port=443`; `PORTS [PORT]` works over the local pipe too.
@@ -176,8 +181,9 @@ Administrator terminal, list saved keys with `onl api-key list` (names, ids, cre
 times) and revoke one with `onl api-key revoke laptop` (or its id). `onl api-key set` replaces all
 saved keys with one `default` key, and `onl api-key clear` removes them all.
 
-The 26 tools cover status, live snapshots, rules, quotas, alert rules and events, the whole-PC
-limit, statistics, connections, Ask mode and pause/resume, plus resources and prompts. The
+The 28 tools cover status, live snapshots, rules, quotas, alert rules and events, the whole-PC
+limit, statistics, connections, connection and host history, Ask mode and pause/resume, plus
+resources and prompts. The
 server speaks the handshake-based MCP revisions (2024-11-05 through 2025-11-25) and the
 stateless 2026-07-28 revision. Setup, curl examples and protocol details are in
 [`docs/mcp.md`](docs/mcp.md).
@@ -194,7 +200,7 @@ Requirements: Windows 10/11 x64, stable Rust and a C compiler for the bundled SQ
 MinGW-w64 gcc; the original port was developed with `x86_64-pc-windows-gnu` and MinGW in `PATH`).
 
 ```powershell
-cargo test --workspace          # 1128 tests
+cargo test --workspace          # 1138 tests
 cargo build --release --workspace
 ./scripts/build-release.ps1     # assembles .\dist and downloads WinDivert 2.2.2 x64
 ./scripts/build-installer.ps1   # optional: compiles OpenNetLimit-RS-<version>-setup.exe (Inno Setup 6.3+)
@@ -223,14 +229,14 @@ It walks the tabs, saves `realtime.png`, `rules.png`, `history.png`, `settings.p
 |---|---|---|
 | `crates/onl-core` | lib `onl_core` | Models, JSON enums, rule matching, whole-PC limit, helpers, IPC command names (no unsafe code) |
 | `crates/onl-engine` | lib `onl_engine` | Token buckets, fair share, per-process and shared app limiter, line follower, packet scheduler, rule engine with profiles/publisher filters/scopes, quotas with reset days and forecasts, alerts, Ask mode, process families, ETW DNS watcher, auto-pause watcher, flow tracking, DNS, socket owners, tunnels, WinDivert FFI and packet loop, driver lifecycle and signature expiry, ServiceHosts exit watching, NLM COM events |
-| `crates/onl-service` | lib + `onl-service.exe` | Windows service host and console mode, Event Log writer, state files, SQLite history with retention and scope split, named-pipe server with restart backoff, REST API (HTTP and HTTPS) with Host/Origin checks, API key and VirusTotal key storage, backup/restore, profiles, auto-pause, metered networks, plugins, GeoIP, VirusTotal |
-| `crates/onl-cli` | `onl.exe` | Full CLI (`status`, `snapshot`, `rules` (incl. `explain`, `missing`), `stats`, `pc-limit` (incl. `suggest`), `connections` (incl. `close`), `ports`, `ask` (incl. `metered`), `alerts`, `groups`, `quotas`, `history`, `profile`, `auto-pause`, `metered`, `backup`/`restore`, `data`, `update`, `plugins`, `pause`/`resume`, `selftest`, `diagnose`, `api-key`, `virustotal-key`) and the MCP stdio bridge |
-| `crates/onl-mcp` | lib `onl_mcp` | MCP server: 26 tools, 5 resources, 4 prompts, legacy and 2026-07-28 protocol revisions, shared by `onl mcp` and `POST /mcp` |
-| `crates/onl-ui` | `onl-ui.exe` | eframe/egui desktop dashboard in English, Spanish and Simplified Chinese: real-time table, connection log tab with port lookup, rules/alerts with profile toolbar, history charts, settings with in-app editors (profiles, auto-pause, metered networks, backup/restore, history retention, updates, power watch), zip diagnostics, first-run wizard, demo mode, notification-area icon |
+| `crates/onl-service` | lib + `onl-service.exe` | Windows service host and console mode, Event Log writer, state files, SQLite history with retention and scope split, persisted connection events and host flow history, named-pipe server with restart backoff, REST API (HTTP and HTTPS) with Host/Origin checks, API key and VirusTotal key storage, backup/restore, profiles, auto-pause, metered networks, plugins, GeoIP, VirusTotal |
+| `crates/onl-cli` | `onl.exe` | Full CLI (`status`, `snapshot`, `rules` (incl. `explain`, `missing`), `stats`, `pc-limit` (incl. `suggest`), `connections` (incl. `history`, `close`), `hosts`, `ports`, `ask` (incl. `metered`), `alerts`, `groups`, `quotas`, `history`, `profile`, `auto-pause`, `metered`, `backup`/`restore`, `data`, `update`, `plugins`, `pause`/`resume`, `selftest`, `diagnose`, `api-key`, `virustotal-key`) and the MCP stdio bridge |
+| `crates/onl-mcp` | lib `onl_mcp` | MCP server: 28 tools, 5 resources, 4 prompts, legacy and 2026-07-28 protocol revisions, shared by `onl mcp` and `POST /mcp` |
+| `crates/onl-ui` | `onl-ui.exe` | eframe/egui desktop dashboard in English, Spanish and Simplified Chinese: real-time table, connection log tab with Events/Hosts history and port lookup, rules/alerts with profile toolbar, history charts, settings with in-app editors (profiles, auto-pause, metered networks, backup/restore, history retention, updates, power watch), zip diagnostics, first-run wizard, demo mode, notification-area icon |
 
 ## Tests
 
-1128 tests pass with `cargo test --workspace`: rule matching and validation, token buckets / fair
+1138 tests pass with `cargo test --workspace`: rule matching and validation, token buckets / fair
 share / shared app limits / whole-PC limits, scope-split traffic accounting, follow-line
 adaptation, quota periods, reset days, forecasts and persistence, Ask mode with publisher
 verification, process families, TLS ClientHello parsing, flow tracking with clock-rollback-safe

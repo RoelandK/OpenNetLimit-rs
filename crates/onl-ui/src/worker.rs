@@ -112,7 +112,8 @@ pub enum Job {
     SetDemo(bool),
     Poll(PollRequest),
     History(HistoryRequest),
-    ConnectionLog { id: u64 },
+    ConnectionLog { id: u64, days: i32 },
+    HostHistory { id: u64, days: i32 },
     Ports,
     HistoryRetentionRead { id: u64 },
     SaveHistoryRetention { id: u64, change: HistoryRetentionChange },
@@ -158,6 +159,11 @@ pub enum Event {
     Poll(PollData),
     History(HistoryData),
     ConnectionLog { id: u64, entries: Option<Vec<crate::connection_log::ConnectionLogEntry>> },
+    HostHistory {
+        id: u64,
+        rows: Option<Vec<onl_core::models::HostUsageEntry>>,
+        error: Option<String>,
+    },
     Ports { rows: Option<Vec<crate::port_lookup::PortRow>>, error: Option<String> },
     HistoryRetentionRead { id: u64, reply: Option<String> },
     HistoryRetentionSaved { id: u64, reply: Option<String> },
@@ -415,7 +421,8 @@ impl Worker {
             }
             Job::Poll(request) => self.handle_poll(request),
             Job::History(request) => self.handle_history(request),
-            Job::ConnectionLog { id } => self.handle_connection_log(id),
+            Job::ConnectionLog { id, days } => self.handle_connection_log(id, days),
+            Job::HostHistory { id, days } => self.handle_host_history(id, days),
             Job::Ports => self.handle_ports(),
             Job::HistoryRetentionRead { id } => self.handle_history_retention_read(id),
             Job::SaveHistoryRetention { id, change } => self.handle_history_retention_save(id, change),
@@ -1011,11 +1018,41 @@ impl Worker {
 
     // ----- diagnostics and update check --------------------------------------------------
 
-    fn handle_connection_log(&mut self, id: u64) {
-        let entries = self
-            .command("CONNECTION_LOG")
-            .and_then(|reply| serde_json::from_str::<Vec<crate::connection_log::ConnectionLogEntry>>(&reply).ok());
+    fn handle_connection_log(&mut self, id: u64, days: i32) {
+        let payload = serde_json::json!({ "days": days }).to_string();
+        let history = self
+            .command(&format!("CONNECTION_HISTORY {payload}"))
+            .and_then(|reply| {
+                let mut entries =
+                    serde_json::from_str::<Vec<crate::connection_log::ConnectionLogEntry>>(&reply).ok()?;
+                // The service returns history newest first; the tab loads oldest first and flips it.
+                entries.reverse();
+                Some(entries)
+            });
+        // Services without persisted history still answer the in-memory CONNECTION_LOG.
+        let entries = history.or_else(|| {
+            self.command("CONNECTION_LOG")
+                .and_then(|reply| serde_json::from_str::<Vec<crate::connection_log::ConnectionLogEntry>>(&reply).ok())
+        });
         self.emit(Event::ConnectionLog { id, entries });
+    }
+
+    fn handle_host_history(&mut self, id: u64, days: i32) {
+        let payload = serde_json::json!({ "days": days }).to_string();
+        let reply = self.command(&format!("HOSTS {payload}"));
+        let (rows, error) = match reply {
+            None => (None, Some(text(self.lang, "Hosts_Unavailable").to_string())),
+            Some(raw) => match serde_json::from_str::<Vec<onl_core::models::HostUsageEntry>>(&raw) {
+                Ok(rows) => (Some(rows), None),
+                Err(_) => {
+                    let detail = actions::error_msg(Some(&raw))
+                        .map(|msg| msg.resolve(self.lang))
+                        .unwrap_or_else(|| text(self.lang, "Hosts_Unavailable").to_string());
+                    (None, Some(detail))
+                }
+            },
+        };
+        self.emit(Event::HostHistory { id, rows, error });
     }
 
     fn handle_ports(&mut self) {

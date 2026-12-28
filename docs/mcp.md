@@ -165,7 +165,9 @@ Replies from the service use **bytes per second** fields (`currentDownloadBytesP
 | `get_stats_hourly` | read | Hourly totals for all apps or `processName` (`hours`, default 24) |
 | `get_stats_daily` | read | Daily totals for all apps or `processName` (`days`, default 30) |
 | `get_connections` | read | Open connections with owning process, remote endpoint, bytes and live rates (optional `processId`) |
-| `get_connection_log` | read | Recent connection decisions |
+| `get_connection_log` | read | Recent connection decisions (this service run) |
+| `get_connection_history` | read | Persisted connection decisions, newest first (`days`, default 7; `limit`, default 500; optional `process`, `host`, `action`) |
+| `get_hosts` | read | Hosts by bytes moved with each app's share (`days`, default 30; `limit`, default 50) |
 | `get_ask_status` | read | Ask mode state and programs waiting for an answer |
 | `set_ask_mode` | write | Turn Ask mode on (`enabled: true`) or off |
 | `answer_ask` | write | Answer a pending prompt by `id`: `allow`, `allowOnce`, `block` or `limit` (+ `downloadKBps`/`uploadKBps`) |

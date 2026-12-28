@@ -15,8 +15,9 @@ use onl_core::ipc::{
 use onl_core::normalize_process_name;
 use onl_core::models::{
     AskAnswer, AskChoice, AskStatus, AutoPauseConfig, BandwidthAlertEvent, BandwidthAlertRule,
-    BandwidthRule, GeoIpInfo, GeoIpStatus, HistoryRetention, HistoryRetentionChange,
-    HistoryRetentionStatus, MeteredNetworks, NetworkState, OpenConnection, PcLimitSuggestion,
+    BandwidthRule, ConnectionHistoryEvent, ConnectionHistoryQuery, GeoIpInfo, GeoIpStatus,
+    HistoryRetention, HistoryRetentionChange, HistoryRetentionStatus, HostHistoryQuery,
+    HostUsageEntry, MeteredNetworks, NetworkState, OpenConnection, PcLimitSuggestion,
     PluginManifest, ProcessTrafficInfo, ProcessVerificationInfo, ProcessVerificationStatus,
     ProfileChoice, ProfileChooser, ProfilesSnapshot, ProfilesState, ProfileTriggers, RestoreResult, TrafficSnapshot,
     WholePcLimit, WholePcLimitChange,
@@ -194,6 +195,17 @@ pub trait ServiceBackend: Send + Sync {
     }
     fn connection_log(&self) -> Vec<ConnectionLogEntry> {
         Vec::new()
+    }
+    /// Persisted connection decisions, newest first, filtered by the query.
+    fn connection_history(
+        &self,
+        _query: ConnectionHistoryQuery,
+    ) -> Result<Vec<ConnectionHistoryEvent>, BackendError> {
+        Ok(Vec::new())
+    }
+    /// Hosts by bytes moved during the query's days.
+    fn host_history(&self, _query: HostHistoryQuery) -> Result<Vec<HostUsageEntry>, BackendError> {
+        Ok(Vec::new())
     }
     fn open_connections(&self, _process_id: Option<u32>) -> Vec<OpenConnection> {
         Vec::new()
@@ -412,6 +424,14 @@ pub trait ServiceBackend: Send + Sync {
             "PROCESSES" => to_json(&self.processes()),
             "STATUS" => to_json(&self.diagnostics()),
             "CONNECTION_LOG" => to_json(&self.connection_log()),
+            "CONNECTION_HISTORY" => {
+                let query = parse_connection_history_query(payload).map_err(BackendError::invalid)?;
+                to_json(&self.connection_history(query)?)
+            }
+            "HOSTS" => {
+                let query = parse_host_history_query(payload).map_err(BackendError::invalid)?;
+                to_json(&self.host_history(query)?)
+            }
             "EXPORT_RULES" => {
                 let exported = self.export_rules()?;
                 let value: serde_json::Value = serde_json::from_str(&exported)
@@ -1057,6 +1077,40 @@ pub(crate) fn parse_optional_port(payload: &str) -> Result<Option<u16>, String> 
         Ok(port) => Ok(Some(port)),
         Err(_) => Err("port must be a number from 1 to 65535".to_string()),
     }
+}
+
+/// Parses a `CONNECTION_HISTORY` payload: empty for defaults, a number of days, or a JSON query.
+pub(crate) fn parse_connection_history_query(payload: &str) -> Result<ConnectionHistoryQuery, String> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return Ok(ConnectionHistoryQuery::default().normalized());
+    }
+    if trimmed.starts_with('{') {
+        let query: ConnectionHistoryQuery = serde_json::from_str(trimmed)
+            .map_err(|e| format!("connection history query isn't valid: {e}"))?;
+        return Ok(query.normalized());
+    }
+    if let Ok(days) = trimmed.parse::<i32>() {
+        return Ok(ConnectionHistoryQuery { days, ..Default::default() }.normalized());
+    }
+    Err("connection history query must be JSON or a number of days".to_string())
+}
+
+/// Parses a `HOSTS` payload: empty for defaults, a number of days, or a JSON query.
+pub(crate) fn parse_host_history_query(payload: &str) -> Result<HostHistoryQuery, String> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return Ok(HostHistoryQuery::default().normalized());
+    }
+    if trimmed.starts_with('{') {
+        let query: HostHistoryQuery = serde_json::from_str(trimmed)
+            .map_err(|e| format!("host history query isn't valid: {e}"))?;
+        return Ok(query.normalized());
+    }
+    if let Ok(days) = trimmed.parse::<i32>() {
+        return Ok(HostHistoryQuery { days, ..Default::default() }.normalized());
+    }
+    Err("host history query must be JSON or a number of days".to_string())
 }
 
 /// Parses `{"enabled": bool}` with field names in any case (as `AskModeRequest` uses AnyCase).

@@ -13,8 +13,8 @@ use crate::util::{
 };
 use onl_core::ipc::{CONNECTION_NOT_OPEN, RULE_NOT_FOUND};
 use onl_core::models::{
-    AutoPauseConfig, BandwidthAlertRule, BandwidthRule, HistoryRetentionChange, MeteredNetworks,
-    OpenConnection, WholePcLimit, WholePcLimitChange,
+    AutoPauseConfig, BandwidthAlertRule, BandwidthRule, ConnectionHistoryQuery, HistoryRetentionChange,
+    HostHistoryQuery, MeteredNetworks, OpenConnection, WholePcLimit, WholePcLimitChange,
 };
 use onl_core::normalize_process_name;
 use std::collections::HashMap;
@@ -206,8 +206,10 @@ impl RestApiRouter {
             ("GET", "/api/v1/connections") => {
                 return RestApiResponse::json(200, &self.backend.connection_log());
             }
+            ("GET", "/api/v1/connections/history") => return self.get_connection_history(&query),
             ("GET", "/api/v1/connections/open") => return self.get_open_connections(&query),
             ("GET", "/api/v1/ports") => return self.get_ports(&query),
+            ("GET", "/api/v1/hosts") => return self.get_hosts(&query),
             ("POST", "/api/v1/connections/close") => return self.close_connection(&request.body),
             ("GET", "/api/v1/history") => {
                 return RestApiResponse::json(200, &self.backend.history_retention());
@@ -490,6 +492,36 @@ impl RestApiRouter {
     fn restore(&self, body: &str, preview: bool) -> RestApiResponse {
         match self.backend.restore(body, preview) {
             Ok(result) => RestApiResponse::json(200, &result),
+            Err(e) => error_response(e),
+        }
+    }
+
+    fn get_connection_history(&self, query: &HashMap<String, String>) -> RestApiResponse {
+        let days = query_int(query, "days", 7, 1, 3650);
+        let limit = query_int(query, "limit", 500, 1, 5_000) as usize;
+        let history_query = ConnectionHistoryQuery {
+            days,
+            limit,
+            process: query
+                .get("process")
+                .or_else(|| query.get("processName"))
+                .cloned(),
+            host: query.get("host").cloned(),
+            action: query.get("action").cloned(),
+        }
+        .normalized();
+        match self.backend.connection_history(history_query) {
+            Ok(events) => RestApiResponse::json(200, &events),
+            Err(e) => error_response(e),
+        }
+    }
+
+    fn get_hosts(&self, query: &HashMap<String, String>) -> RestApiResponse {
+        let days = query_int(query, "days", 30, 1, 3650);
+        let limit = query_int(query, "limit", 50, 1, 1_000) as usize;
+        let host_query = HostHistoryQuery { days, limit }.normalized();
+        match self.backend.host_history(host_query) {
+            Ok(hosts) => RestApiResponse::json(200, &hosts),
             Err(e) => error_response(e),
         }
     }

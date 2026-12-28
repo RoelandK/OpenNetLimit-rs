@@ -3,13 +3,31 @@
 //! The schema, table names, column names and the case-insensitive `APP_NAME` collation match
 //! the original service, so an existing `traffic.db` stays readable by both.
 
-use chrono::{DateTime, Duration, NaiveDateTime, TimeZone, Utc};
-use onl_core::models::{PcLimitSuggestion, TrafficScope, TrafficUsageDelta};
+use chrono::{DateTime, Duration, NaiveDateTime, SecondsFormat, TimeZone, Utc};
+use onl_core::models::{
+    ConnectionEventRecord, ConnectionFlowRecord, ConnectionHistoryEvent, ConnectionHistoryQuery,
+    HostAppUsage, HostUsageEntry, PcLimitSuggestion, TrafficScope, TrafficUsageDelta,
+};
 use parking_lot::Mutex;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::types::Value as SqlValue;
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
+
+/// Connection decision events are kept for a week; flow rows follow the hourly history retention.
+pub const CONNECTION_EVENT_RETENTION_DAYS: i32 = 7;
+
+fn rfc3339_utc(value: DateTime<Utc>) -> String {
+    value.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn parse_rfc3339_utc(text: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(text)
+        .map(|value| value.with_timezone(&Utc))
+        .unwrap_or_else(|_| DateTime::<Utc>::from_timestamp(0, 0).unwrap_or_else(Utc::now))
+}
 
 /// The split of a total into internet and local traffic. All four are None when none of it is
 /// split, because an older version counted it. When some of it is, they cover that part, and the
@@ -179,8 +197,40 @@ impl TrafficStatsDb {
                 highest_received INTEGER NOT NULL DEFAULT 0,
                 highest_sent INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS connection_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                process_id INTEGER NOT NULL DEFAULT 0,
+                process_name TEXT NOT NULL DEFAULT '',
+                action TEXT NOT NULL DEFAULT '',
+                protocol TEXT NOT NULL DEFAULT '',
+                local_endpoint TEXT NOT NULL DEFAULT '',
+                remote_endpoint TEXT NOT NULL DEFAULT '',
+                remote_host TEXT,
+                rule_name TEXT
+            );
+            CREATE TABLE IF NOT EXISTS connection_flows (
+                protocol TEXT NOT NULL,
+                local_address TEXT NOT NULL,
+                local_port INTEGER NOT NULL,
+                remote_address TEXT NOT NULL,
+                remote_port INTEGER NOT NULL,
+                established_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                process_id INTEGER NOT NULL DEFAULT 0,
+                process_name TEXT NOT NULL DEFAULT '',
+                process_path TEXT,
+                host TEXT,
+                bytes_received INTEGER NOT NULL DEFAULT 0,
+                bytes_sent INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (protocol, local_address, local_port, remote_address, remote_port, established_at)
+            );
             CREATE INDEX IF NOT EXISTS idx_hourly_hour ON traffic_hourly(hour_utc);
             CREATE INDEX IF NOT EXISTS idx_daily_date ON traffic_daily(date_utc);
+            CREATE INDEX IF NOT EXISTS idx_conn_events_ts ON connection_events(timestamp);
+            CREATE INDEX IF NOT EXISTS idx_flows_last_seen ON connection_flows(last_seen_at);
+            CREATE INDEX IF NOT EXISTS idx_flows_host ON connection_flows(host);
+            CREATE INDEX IF NOT EXISTS idx_flows_process ON connection_flows(process_name);
             "#,
         )?;
         Self::add_missing_columns(connection)?;
@@ -324,6 +374,223 @@ impl TrafficStatsDb {
         }
         transaction.commit()?;
         Ok(())
+    }
+
+    /// Writes a batch of connection-decision events and returns how many were inserted.
+    pub fn record_connection_events(&self, events: &[ConnectionEventRecord]) -> TrafficStatsResult<usize> {
+        if events.is_empty() {
+            return Ok(0);
+        }
+        let mut guard = self.connection.lock();
+        let Some(conn) = guard.as_mut() else {
+            return Ok(0);
+        };
+        let transaction = conn.transaction()?;
+        let mut written = 0usize;
+        {
+            let mut stmt = transaction.prepare(
+                r#"
+                INSERT INTO connection_events
+                    (timestamp, process_id, process_name, action, protocol,
+                     local_endpoint, remote_endpoint, remote_host, rule_name)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                "#,
+            )?;
+            for event in events {
+                stmt.execute(params![
+                    rfc3339_utc(event.timestamp),
+                    event.process_id,
+                    event.process_name,
+                    event.action,
+                    event.protocol,
+                    event.local_endpoint,
+                    event.remote_endpoint,
+                    event.remote_domain,
+                    event.rule_name
+                ])?;
+                written += 1;
+            }
+        }
+        transaction.commit()?;
+        Ok(written)
+    }
+
+    /// Inserts or updates the snapshot of each open flow, keyed by its 5-tuple and start time.
+    pub fn upsert_connection_flows(&self, flows: &[ConnectionFlowRecord]) -> TrafficStatsResult<usize> {
+        if flows.is_empty() {
+            return Ok(0);
+        }
+        let mut guard = self.connection.lock();
+        let Some(conn) = guard.as_mut() else {
+            return Ok(0);
+        };
+        let transaction = conn.transaction()?;
+        let mut written = 0usize;
+        {
+            let mut stmt = transaction.prepare(
+                r#"
+                INSERT INTO connection_flows
+                    (protocol, local_address, local_port, remote_address, remote_port,
+                     established_at, last_seen_at, process_id, process_name, process_path,
+                     host, bytes_received, bytes_sent)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                ON CONFLICT(protocol, local_address, local_port, remote_address, remote_port, established_at)
+                DO UPDATE SET
+                    last_seen_at = excluded.last_seen_at,
+                    process_id = excluded.process_id,
+                    process_name = excluded.process_name,
+                    process_path = excluded.process_path,
+                    host = COALESCE(excluded.host, connection_flows.host),
+                    bytes_received = MAX(connection_flows.bytes_received, excluded.bytes_received),
+                    bytes_sent = MAX(connection_flows.bytes_sent, excluded.bytes_sent)
+                "#,
+            )?;
+            for flow in flows {
+                stmt.execute(params![
+                    flow.protocol,
+                    flow.local_address,
+                    flow.local_port as i64,
+                    flow.remote_address,
+                    flow.remote_port as i64,
+                    rfc3339_utc(flow.established_at),
+                    rfc3339_utc(flow.last_seen_at),
+                    flow.process_id,
+                    flow.process_name,
+                    flow.process_path,
+                    flow.host,
+                    flow.bytes_received,
+                    flow.bytes_sent
+                ])?;
+                written += 1;
+            }
+        }
+        transaction.commit()?;
+        Ok(written)
+    }
+
+    /// Persisted connection decisions, newest first.
+    pub fn get_connection_history(
+        &self,
+        query: &ConnectionHistoryQuery,
+    ) -> TrafficStatsResult<Vec<ConnectionHistoryEvent>> {
+        let query = query.clone().normalized();
+        let cutoff = rfc3339_utc((self.clock)() - Duration::days(query.days as i64));
+        let mut sql = String::from(
+            "SELECT id, timestamp, process_id, process_name, action, protocol, \
+             local_endpoint, remote_endpoint, remote_host, rule_name \
+             FROM connection_events WHERE timestamp >= ?",
+        );
+        let mut values: Vec<SqlValue> = vec![SqlValue::Text(cutoff)];
+        if let Some(process) = query.process {
+            sql.push_str(" AND lower(process_name) = lower(?)");
+            values.push(SqlValue::Text(process));
+        }
+        if let Some(host) = query.host {
+            let pattern = format!("%{}%", host.to_lowercase());
+            sql.push_str(
+                " AND (lower(COALESCE(remote_host, '')) LIKE ? OR lower(remote_endpoint) LIKE ?)",
+            );
+            values.push(SqlValue::Text(pattern.clone()));
+            values.push(SqlValue::Text(pattern));
+        }
+        if let Some(action) = query.action {
+            sql.push_str(" AND lower(action) = lower(?)");
+            values.push(SqlValue::Text(action));
+        }
+        sql.push_str(" ORDER BY timestamp DESC, id DESC LIMIT ?");
+        values.push(SqlValue::Integer(query.limit as i64));
+        self.read(Vec::new(), |conn| {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(values.iter()), |row| {
+                let timestamp: String = row.get(1)?;
+                Ok(ConnectionHistoryEvent {
+                    sequence: row.get(0)?,
+                    timestamp: parse_rfc3339_utc(&timestamp),
+                    process_id: row.get(2)?,
+                    process_name: row.get(3)?,
+                    action: row.get(4)?,
+                    protocol: row.get(5)?,
+                    local_endpoint: row.get(6)?,
+                    remote_endpoint: row.get(7)?,
+                    remote_domain: row.get(8)?,
+                    rule_name: row.get(9)?,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// Hosts by bytes moved during the last `days`, with each app's share underneath.
+    pub fn get_host_history(&self, days: i32, limit: usize) -> TrafficStatsResult<Vec<HostUsageEntry>> {
+        let days = days.clamp(1, 3650);
+        let limit = limit.clamp(1, 1_000) as i64;
+        let cutoff = rfc3339_utc((self.clock)() - Duration::days(days as i64));
+        self.read(Vec::new(), |conn| {
+            let mut hosts: Vec<HostUsageEntry> = {
+                let mut stmt = conn.prepare(
+                    r#"
+                    SELECT COALESCE(NULLIF(host, ''), remote_address) AS h,
+                           SUM(bytes_received), SUM(bytes_sent), COUNT(*),
+                           MIN(established_at), MAX(last_seen_at)
+                    FROM connection_flows
+                    WHERE last_seen_at >= ?1
+                    GROUP BY h
+                    ORDER BY SUM(bytes_received + bytes_sent) DESC, h ASC
+                    LIMIT ?2
+                    "#,
+                )?;
+                let rows = stmt.query_map(params![cutoff, limit], |row| {
+                    let first: String = row.get(4)?;
+                    let last: String = row.get(5)?;
+                    Ok(HostUsageEntry {
+                        host: row.get(0)?,
+                        bytes_received: row.get(1)?,
+                        bytes_sent: row.get(2)?,
+                        connections: row.get(3)?,
+                        first_seen: parse_rfc3339_utc(&first),
+                        last_seen: parse_rfc3339_utc(&last),
+                        apps: Vec::new(),
+                    })
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let mut apps_by_host: HashMap<String, Vec<HostAppUsage>> = HashMap::new();
+            {
+                let mut stmt = conn.prepare(
+                    r#"
+                    SELECT COALESCE(NULLIF(host, ''), remote_address), process_name,
+                           SUM(bytes_received), SUM(bytes_sent), COUNT(*), MAX(last_seen_at)
+                    FROM connection_flows
+                    WHERE last_seen_at >= ?1
+                    GROUP BY 1, 2
+                    ORDER BY 1 ASC, SUM(bytes_received + bytes_sent) DESC, process_name ASC
+                    "#,
+                )?;
+                let rows = stmt.query_map(params![cutoff], |row| {
+                    let last: String = row.get(5)?;
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        HostAppUsage {
+                            process_name: row.get(1)?,
+                            bytes_received: row.get(2)?,
+                            bytes_sent: row.get(3)?,
+                            connections: row.get(4)?,
+                            last_seen: parse_rfc3339_utc(&last),
+                        },
+                    ))
+                })?;
+                for row in rows {
+                    let (host, app) = row?;
+                    apps_by_host.entry(host).or_default().push(app);
+                }
+            }
+            for entry in &mut hosts {
+                if let Some(apps) = apps_by_host.remove(&entry.host) {
+                    entry.apps = apps;
+                }
+            }
+            Ok(hosts)
+        })
     }
 
     fn execute_stat_query(stmt: &mut rusqlite::Statement<'_>, params: impl rusqlite::Params) -> rusqlite::Result<Vec<TrafficStatEntry>> {
@@ -559,12 +826,21 @@ impl TrafficStatsDb {
             return Ok(());
         };
         let transaction = conn.transaction()?;
+        let event_cutoff = rfc3339_utc(now - Duration::days(CONNECTION_EVENT_RETENTION_DAYS as i64));
+        transaction.execute(
+            "DELETE FROM connection_events WHERE timestamp < ?1",
+            params![event_cutoff],
+        )?;
         if hourly_days > 0 {
             let cutoff = now - Duration::days(hourly_days as i64);
             let hour_cutoff = cutoff.format("%Y-%m-%dT%H").to_string();
             transaction.execute(
                 "DELETE FROM traffic_hourly WHERE hour_utc < ?1",
                 params![hour_cutoff],
+            )?;
+            transaction.execute(
+                "DELETE FROM connection_flows WHERE last_seen_at < ?1",
+                params![rfc3339_utc(cutoff)],
             )?;
         }
         if daily_days > 0 {

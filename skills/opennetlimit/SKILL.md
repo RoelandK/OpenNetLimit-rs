@@ -29,7 +29,10 @@ argument `mcp`, or URL `http://127.0.0.1:47719/mcp`); host snippets per client a
 3. Before editing or deleting a rule, read `list_rules`; ids are UUIDs and `update_rule`
    replaces the **whole** rule, so send the existing rule back with only the fields changed.
 4. For history call `get_stats_top` (`days`, default 7), `get_stats_hourly` (`processName`,
-   `hours`, default 24) or `get_stats_daily` (`processName`, `days`, default 30).
+   `hours`, default 24), `get_stats_daily` (`processName`, `days`, default 30),
+   `get_connection_history` (persisted connection decisions; `days`, `limit`, `process`,
+   `host`, `action`) or `get_hosts` (hosts by bytes moved with each app's share; `days`,
+   `limit`). Use `get_connections` for open flows and `get_connection_log` for the current run.
 5. Confirm with the user before blocking apps, removing rules, changing the whole-PC limit,
    pausing the engine, or answering Ask mode prompts (`answer_ask`).
 

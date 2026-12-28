@@ -154,11 +154,16 @@ Commands:
   groups <name>                   Show rules in a group
 
   quotas                          Quota states
-  connections                     Recent connection log
+  connections                     Recent connection log (this service run)
+  connections history             Persisted connection decisions, newest first
+    [--days N] [--limit N]          Defaults: 7 days, 500 events
+    [--process <name>] [--host <text>] [--action <text>]
   connections open [--pid <id>]   Open connections, of one process or all
   connections close --pid <id> [--local-port <port>]
                                   Close a process's TCP connections, or only
                                   the ones on one local port
+  hosts [--days N] [--limit N]    Hosts by bytes moved and their apps, from the
+                                  persisted flow history (default 30 days, 50)
 
   ask                             Ask mode: on or off, and what's waiting
   ask on | ask off                Hold programs no rule names off the network
@@ -366,6 +371,7 @@ impl<'a> App<'a> {
             "groups" => self.handle_groups(&args[1..]),
             "quotas" => self.get_json("/api/v1/quotas"),
             "connections" => self.handle_connections(&args[1..]),
+            "hosts" | "host" => self.show_hosts(&args[1..]),
             "ports" | "port" => self.show_ports(&args[1..]),
             "ask" => self.handle_ask(&args[1..]),
             "alerts" => self.get_json("/api/v1/alerts/events"),
@@ -778,6 +784,43 @@ impl<'a> App<'a> {
         if args.is_empty() || args[0].eq_ignore_ascii_case("log") {
             return self.get_json("/api/v1/connections");
         }
+        if args[0].eq_ignore_ascii_case("history") {
+            let options = match commands::parse_options(
+                &args[1..],
+                &["--days", "--limit", "--process", "--host", "--action"],
+                &[],
+                &[],
+                0,
+            ) {
+                Ok(options) => options,
+                Err(message) => {
+                    self.error(&message);
+                    return Ok(1);
+                }
+            };
+            let mut params: Vec<(&str, String)> = Vec::new();
+            for (option, key) in [("--days", "days"), ("--limit", "limit")] {
+                if let Some(value) = options.value(option) {
+                    match value.trim().parse::<u32>() {
+                        Ok(number) if number > 0 => params.push((key, number.to_string())),
+                        _ => {
+                            let line = format!(
+                                "Error: {option} value '{value}' is not a whole number above 0"
+                            );
+                            self.error(&line);
+                            return Ok(1);
+                        }
+                    }
+                }
+            }
+            for (option, key) in [("--process", "process"), ("--host", "host"), ("--action", "action")] {
+                if let Some(value) = options.value(option).filter(|v| !v.trim().is_empty()) {
+                    params.push((key, transport::escape_data_string(value.trim())));
+                }
+            }
+            let path = with_query("/api/v1/connections/history", &params);
+            return self.get_json(&path);
+        }
         if args[0].eq_ignore_ascii_case("close") {
             return self.close_connections(&args[1..]);
         }
@@ -805,6 +848,33 @@ impl<'a> App<'a> {
             return Ok(1);
         };
         self.get_json(&format!("/api/v1/connections/open?pid={process_id}"))
+    }
+
+    fn show_hosts(&mut self, args: &[String]) -> CliResult {
+        let options = match commands::parse_options(&args[..], &["--days", "--limit"], &[], &[], 0) {
+            Ok(options) => options,
+            Err(message) => {
+                self.error(&message);
+                return Ok(1);
+            }
+        };
+        let mut params: Vec<(&str, String)> = Vec::new();
+        for (option, key) in [("--days", "days"), ("--limit", "limit")] {
+            if let Some(value) = options.value(option) {
+                match value.trim().parse::<u32>() {
+                    Ok(number) if number > 0 => params.push((key, number.to_string())),
+                    _ => {
+                        let line = format!(
+                            "Error: {option} value '{value}' is not a whole number above 0"
+                        );
+                        self.error(&line);
+                        return Ok(1);
+                    }
+                }
+            }
+        }
+        let path = with_query("/api/v1/hosts", &params);
+        self.get_json(&path)
     }
 
     fn show_ports(&mut self, args: &[String]) -> CliResult {
@@ -1918,6 +1988,17 @@ pub fn resume_outcome(status_json: &str, error: &mut dyn Write) -> i32 {
     );
     let _ = writeln!(error, "{}", line.trim_end());
     1
+}
+
+fn with_query(base: &str, params: &[(&str, String)]) -> String {
+    if params.is_empty() {
+        return base.to_string();
+    }
+    let query: Vec<String> = params
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
+    format!("{base}?{}", query.join("&"))
 }
 
 /// Runs the CLI against the real Windows service (REST over WinHTTP + local named pipe).
@@ -3759,6 +3840,45 @@ mod tests {
         let r = run(&["update", "install", "extra"], MockBackend::ok("{}"));
         assert_eq!(r.code, 1);
         assert_eq!(r.err, "Usage: onl update [install]\n");
+    }
+
+    #[test]
+    fn connections_history_and_hosts_build_their_queries() {
+        let r = run(
+            &[
+                "connections", "history", "--days", "3", "--limit", "10", "--process", "my app",
+                "--host", "example.com", "--action", "Blocked",
+            ],
+            MockBackend::ok("[]"),
+        );
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert_eq!(
+            r.backend.http_calls.borrow()[0].1,
+            "http://127.0.0.1:47719/api/v1/connections/history?days=3&limit=10&process=my%20app&host=example.com&action=Blocked"
+        );
+        let r = run(&["connections", "history"], MockBackend::ok("[]"));
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert_eq!(
+            r.backend.http_calls.borrow()[0].1,
+            "http://127.0.0.1:47719/api/v1/connections/history"
+        );
+        let r = run(&["hosts", "--days", "14", "--limit", "5"], MockBackend::ok("[]"));
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert_eq!(
+            r.backend.http_calls.borrow()[0].1,
+            "http://127.0.0.1:47719/api/v1/hosts?days=14&limit=5"
+        );
+        for args in [
+            vec!["hosts", "--days", "0"],
+            vec!["hosts", "--limit", "x"],
+            vec!["connections", "history", "--limit", "0"],
+            vec!["connections", "history", "--days", "x"],
+        ] {
+            let r = run(&args, MockBackend::ok("[]"));
+            assert_eq!(r.code, 1, "{args:?}");
+            assert!(r.err.contains("whole number above 0"), "{args:?}: {}", r.err);
+            assert_eq!(r.backend.http_count(), 0, "{args:?}");
+        }
     }
 
     #[test]

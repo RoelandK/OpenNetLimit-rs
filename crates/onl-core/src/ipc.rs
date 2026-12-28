@@ -34,6 +34,8 @@ pub const READ_COMMANDS: &[&str] = &[
     "BACKUP",
     "API_KEYS",
     "PORTS",
+    "CONNECTION_HISTORY",
+    "HOSTS",
 ];
 
 pub const WRITE_COMMANDS: &[&str] = &[

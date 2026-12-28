@@ -1,9 +1,12 @@
 use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
+use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_ENTRIES: usize = 10_000;
+
+pub type ConnectionEntryHandler = Arc<dyn Fn(&ConnectionLogEntry) + Send + Sync>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,6 +25,8 @@ pub struct ConnectionLogEntry {
     #[serde(default)]
     pub remote_endpoint: String,
     #[serde(default)]
+    pub remote_domain: Option<String>,
+    #[serde(default)]
     pub rule_name: Option<String>,
 }
 
@@ -35,6 +40,7 @@ impl Default for ConnectionLogEntry {
             protocol: String::new(),
             local_endpoint: String::new(),
             remote_endpoint: String::new(),
+            remote_domain: None,
             rule_name: None,
         }
     }
@@ -47,6 +53,7 @@ fn utc_now_default() -> DateTime<Utc> {
 /// Recent connection decisions (allow/block/limit) shown in the UI and served over the API.
 pub struct ConnectionLogger {
     entries: Mutex<VecDeque<ConnectionLogEntry>>,
+    handlers: Mutex<Vec<ConnectionEntryHandler>>,
 }
 
 impl Default for ConnectionLogger {
@@ -59,14 +66,27 @@ impl ConnectionLogger {
     pub fn new() -> Self {
         Self {
             entries: Mutex::new(VecDeque::new()),
+            handlers: Mutex::new(Vec::new()),
         }
     }
 
+    /// Registers a listener called for every new entry after the in-memory list is updated.
+    /// The listener runs on the logging thread and should hand the entry off quickly.
+    pub fn on_entry(&self, handler: ConnectionEntryHandler) {
+        self.handlers.lock().push(handler);
+    }
+
     pub fn log(&self, entry: ConnectionLogEntry) {
-        let mut entries = self.entries.lock();
-        entries.push_back(entry);
-        while entries.len() > MAX_ENTRIES {
-            entries.pop_front();
+        {
+            let mut entries = self.entries.lock();
+            entries.push_back(entry.clone());
+            while entries.len() > MAX_ENTRIES {
+                entries.pop_front();
+            }
+        }
+        let handlers = self.handlers.lock().clone();
+        for handler in handlers {
+            handler(&entry);
         }
     }
 
@@ -112,5 +132,25 @@ mod tests {
         assert_eq!(logger.count(), MAX_ENTRIES);
         let recent = logger.get_recent(1);
         assert_eq!(recent[0].process_id, (MAX_ENTRIES + 4) as u32);
+    }
+
+    #[test]
+    fn listeners_see_each_entry_and_receive_its_domain() {
+        let logger = ConnectionLogger::new();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        logger.on_entry(Arc::new(move |entry| {
+            sink.lock().push((entry.process_name.clone(), entry.remote_domain.clone()));
+        }));
+        logger.log(ConnectionLogEntry {
+            process_name: "steam".into(),
+            remote_domain: Some("example.com".into()),
+            ..Default::default()
+        });
+        logger.log(ConnectionLogEntry { process_name: "zoom".into(), ..Default::default() });
+        let seen = seen.lock();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0], ("steam".to_string(), Some("example.com".to_string())));
+        assert_eq!(seen[1], ("zoom".to_string(), None));
     }
 }

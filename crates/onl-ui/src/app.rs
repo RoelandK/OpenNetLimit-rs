@@ -362,6 +362,11 @@ pub struct OnlApp {
     pub connection_log_req_id: u64,
     pub connection_log_pending: bool,
     pub connection_log_selected: HashSet<usize>,
+    pub connection_log_days: i32,
+    pub connection_log_view: crate::connection_log::ConnectionLogView,
+    pub host_history: crate::host_history::HostHistoryState,
+    pub host_history_req_id: u64,
+    pub host_history_pending: bool,
     /// The "Which process is using a port?" lookup dialog.
     pub port_lookup: crate::port_lookup::PortLookupState,
 
@@ -566,6 +571,11 @@ impl OnlApp {
             connection_log_req_id: 0,
             connection_log_pending: false,
             connection_log_selected: HashSet::new(),
+            connection_log_days: 7,
+            connection_log_view: crate::connection_log::ConnectionLogView::Events,
+            host_history: crate::host_history::HostHistoryState::default(),
+            host_history_req_id: 0,
+            host_history_pending: false,
             port_lookup: crate::port_lookup::PortLookupState::default(),
             diagnostics_message: None,
             diagnostics_detail: None,
@@ -815,7 +825,27 @@ impl OnlApp {
         }
         self.connection_log_pending = true;
         self.connection_log_req_id = self.connection_log_req_id.wrapping_add(1);
-        self.send(Job::ConnectionLog { id: self.connection_log_req_id });
+        let days = self.connection_log_days;
+        self.send(Job::ConnectionLog { id: self.connection_log_req_id, days });
+    }
+
+    pub fn request_host_history(&mut self) {
+        if self.host_history_pending {
+            return;
+        }
+        self.host_history_pending = true;
+        self.host_history.loading = true;
+        self.host_history_req_id = self.host_history_req_id.wrapping_add(1);
+        let days = self.connection_log_days;
+        self.send(Job::HostHistory { id: self.host_history_req_id, days });
+    }
+
+    pub fn request_connection_tab(&mut self) {
+        if self.connection_log_view == crate::connection_log::ConnectionLogView::Hosts {
+            self.request_host_history();
+        } else {
+            self.request_connection_log();
+        }
     }
 
     /// Empties the connection log list only; the service keeps its own log.
@@ -1050,7 +1080,7 @@ impl OnlApp {
                 self.request_service_management();
                 self.request_profiles();
             }
-            Tab::ConnectionLog => self.request_connection_log(),
+            Tab::ConnectionLog => self.request_connection_tab(),
             _ => {}
         }
     }
@@ -1183,6 +1213,9 @@ impl OnlApp {
                     self.connection_log_pending = false;
                     self.connection_log_req_id = self.connection_log_req_id.wrapping_add(1);
                     self.connection_log_selected.clear();
+                    self.host_history.reset();
+                    self.host_history_pending = false;
+                    self.host_history_req_id = self.host_history_req_id.wrapping_add(1);
                 } else {
                     // Switching between the real service and the demo backend (or changing which
                     // kind of demo mode is active) makes every list stale: drop it and reload.
@@ -1216,6 +1249,21 @@ impl OnlApp {
                         .iter()
                         .filter_map(|row| self.connection_log.entries.iter().position(|r| r == row))
                         .collect();
+                }
+            }
+            Event::HostHistory { id, rows, error } => {
+                if id != self.host_history_req_id {
+                    return;
+                }
+                self.host_history_pending = false;
+                self.host_history.loading = false;
+                match rows {
+                    Some(rows) => {
+                        self.host_history.rows = rows;
+                        self.host_history.loaded = true;
+                        self.host_history.error = None;
+                    }
+                    None => self.host_history.error = error,
                 }
             }
             Event::Ports { rows, error } => {
@@ -1454,6 +1502,9 @@ impl OnlApp {
         self.connection_log_pending = false;
         self.connection_log_req_id = self.connection_log_req_id.wrapping_add(1);
         self.connection_log_selected.clear();
+        self.host_history.reset();
+        self.host_history_pending = false;
+        self.host_history_req_id = self.host_history_req_id.wrapping_add(1);
         self.history_retention = None;
         self.history_retention_draft = None;
         self.history_retention_pending = false;
@@ -1471,7 +1522,7 @@ impl OnlApp {
         if self.tab == Tab::History {
             self.request_history();
         } else if self.tab == Tab::ConnectionLog {
-            self.request_connection_log();
+            self.request_connection_tab();
         } else if self.tab == Tab::Settings {
             self.history_retention_draft = self.history_retention_current();
             self.request_history_retention();
@@ -1732,7 +1783,7 @@ impl eframe::App for OnlApp {
             self.last_poll = now;
             self.send_poll();
             if self.tab == Tab::ConnectionLog {
-                self.request_connection_log();
+                self.request_connection_tab();
             }
         }
         if self.updates_enabled && now.duration_since(self.last_update_check) >= Duration::from_secs(6 * 3600) {

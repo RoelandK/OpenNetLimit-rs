@@ -24,18 +24,21 @@ use crate::sys_admin;
 use onl_core::ipc::DiagnosticInfo;
 use onl_core::models::{
     AskAnswer, AskChoice, AskStatus, AutoPauseConfig, BandwidthAlertEvent, BandwidthAlertRule,
-    BandwidthRule, GeoIpInfo, HistoryRetention, HistoryRetentionChange, HistoryRetentionStatus,
-    MeteredNetworks, NetworkState, OpenConnection, PcLimitSuggestion, ProcessTrafficInfo,
-    ProcessVerificationInfo, ProfileChoice, ProfileChooser, ProfileTriggers, ProfilesSnapshot,
-    ProfilesState, RestoreResult, TrafficSnapshot, WholePcLimit, WholePcLimitChange,
+    BandwidthRule, ConnectionEventRecord, ConnectionFlowRecord, ConnectionHistoryEvent,
+    ConnectionHistoryQuery, GeoIpInfo, HistoryRetention, HistoryRetentionChange,
+    HistoryRetentionStatus, HostHistoryQuery, HostUsageEntry, MeteredNetworks, NetworkState,
+    OpenConnection, PcLimitSuggestion, ProcessTrafficInfo, ProcessVerificationInfo,
+    ProfileChoice, ProfileChooser, ProfileTriggers, ProfilesSnapshot, ProfilesState,
+    RestoreResult, TrafficSnapshot, WholePcLimit, WholePcLimitChange,
 };
 use onl_engine::interception::cancel_token::CancelToken;
 use onl_engine::interception::driver_signature::DriverSignatureStatus;
 use onl_engine::interception::windivert_interceptor::{StartError, WinDivertInterceptor};
 use onl_engine::interception::FlowTracker;
 use onl_engine::monitoring::{
-    process_token, AuthenticodeSignerCache, AutoPauseDecision, AutoPauseWatcher, ConnectionLogEntry, EtwDnsWatcher,
-    NetworkWatcher, ServiceHosts, ServiceHostsSource, TrafficMonitor, TrafficUsageSource,
+    process_token, AuthenticodeSignerCache, AutoPauseDecision, AutoPauseWatcher, ConnectionLogEntry,
+    DnsResolver, EtwDnsWatcher, NetworkWatcher, ServiceHosts, ServiceHostsSource, TrafficMonitor,
+    TrafficUsageSource,
 };
 use onl_engine::rate_limiting::{LineFollower, ProcessRateLimiter};
 use onl_engine::rules::{
@@ -55,6 +58,10 @@ const ADMIN_REQUIRED_MESSAGE: &str =
     "The service isn't running as administrator, so it didn't load your rules and can't save changes to them.";
 const STATS_INTERVAL: Duration = Duration::from_secs(10);
 const CONNECTION_RATE_INTERVAL: Duration = Duration::from_secs(1);
+const CONNECTION_EVENT_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
+const FLOW_HISTORY_INTERVAL: Duration = Duration::from_secs(10);
+const REVERSE_DNS_PRUNE_INTERVAL: Duration = Duration::from_secs(300);
+const MAX_PENDING_CONNECTION_EVENTS: usize = 5_000;
 const ALERT_INTERVAL: Duration = Duration::from_secs(5);
 const FLOW_PURGE_INTERVAL: Duration = Duration::from_secs(300);
 const QUOTA_RESET_CHECK_INTERVAL: Duration = Duration::from_secs(60);
@@ -84,6 +91,11 @@ pub struct EngineHost {
     control_plane: Arc<ControlPlaneState>,
     state_store: Arc<StateFileStore>,
     stats: Mutex<Option<Arc<TrafficStatsDb>>>,
+    /// Connection decisions waiting for the maintenance loop to write them to SQLite.
+    pending_connection_events: Arc<Mutex<Vec<ConnectionEventRecord>>>,
+    /// Reverse-DNS names for flows whose remote address had no observed domain.
+    reverse_dns: Arc<DnsResolver>,
+    reverse_dns_queue: Mutex<Option<std::sync::mpsc::SyncSender<IpAddr>>>,
     plugin_manager: Arc<PluginManager>,
     verifier: Arc<VirusTotalVerifier>,
     virus_total_options: VirusTotalOptions,
@@ -230,6 +242,28 @@ impl EngineHost {
             Some(ask_gate.clone()),
             Some(country_lookup),
         );
+        let pending_connection_events: Arc<Mutex<Vec<ConnectionEventRecord>>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let pending = pending_connection_events.clone();
+            interceptor.connection_log().on_entry(Arc::new(move |entry| {
+                let record = ConnectionEventRecord {
+                    timestamp: entry.timestamp,
+                    process_id: entry.process_id,
+                    process_name: entry.process_name.clone(),
+                    action: entry.action.clone(),
+                    protocol: entry.protocol.clone(),
+                    local_endpoint: entry.local_endpoint.clone(),
+                    remote_endpoint: entry.remote_endpoint.clone(),
+                    remote_domain: entry.remote_domain.clone(),
+                    rule_name: entry.rule_name.clone(),
+                };
+                let mut queue = pending.lock();
+                if queue.len() >= MAX_PENDING_CONNECTION_EVENTS {
+                    queue.remove(0);
+                }
+                queue.push(record);
+            }));
+        }
         let etw_dns = EtwDnsWatcher::new(interceptor.shared_dns_cache());
         let line_follower = LineFollower::new(rate_limiter.clone(), traffic_monitor.clone(), {
             let interceptor = interceptor.clone();
@@ -263,6 +297,9 @@ impl EngineHost {
             control_plane,
             state_store,
             stats: Mutex::new(None),
+            pending_connection_events,
+            reverse_dns: Arc::new(DnsResolver::new()),
+            reverse_dns_queue: Mutex::new(None),
             plugin_manager,
             verifier,
             virus_total_options,
@@ -849,6 +886,26 @@ impl EngineHost {
         if guard.is_some() {
             return;
         }
+        {
+            // One background worker resolves reverse-DNS names so the maintenance loop and packet
+            // path never wait on DNS. The cache itself lives in `reverse_dns`.
+            let mut queue = self.reverse_dns_queue.lock();
+            if queue.is_none() {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<IpAddr>(256);
+                let resolver = self.reverse_dns.clone();
+                if std::thread::Builder::new()
+                    .name("OpenNetLimit.ReverseDns".to_string())
+                    .spawn(move || {
+                        for address in rx {
+                            let _ = resolver.resolve_blocking(address);
+                        }
+                    })
+                    .is_ok()
+                {
+                    *queue = Some(tx);
+                }
+            }
+        }
         let stats = match TrafficStatsDb::new(self.state_store.stats_db_path()) {
             Ok(db) => {
                 let db = Arc::new(db);
@@ -901,10 +958,74 @@ impl EngineHost {
         }
     }
 
+    /// Writes the queued connection decisions to SQLite. Called from the maintenance loop and at
+    /// shutdown, never from the packet or flow thread.
+    fn flush_connection_events(&self, stats: Option<&TrafficStatsDb>) {
+        let events: Vec<ConnectionEventRecord> = {
+            let mut pending = self.pending_connection_events.lock();
+            if pending.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *pending)
+        };
+        let Some(db) = stats else { return };
+        if let Err(error) = db.record_connection_events(&events) {
+            logging::warn(format!("Recording the connection history failed: {error}"));
+        }
+    }
+
+    /// Snapshots the open flows into the history database. Host labels use an observed DNS/SNI
+    /// name first, then a cached reverse-DNS name, else the IP itself.
+    fn record_flow_history(&self, stats: Option<&TrafficStatsDb>) {
+        let Some(db) = stats else { return };
+        let now = chrono::Utc::now();
+        let dns_cache = self.interceptor.dns_cache();
+        let connections = self.flows.get_active_connections();
+        if connections.is_empty() {
+            return;
+        }
+        let mut flows = Vec::with_capacity(connections.len());
+        for connection in connections {
+            let address = connection.flow_key.remote_address;
+            let observed = self
+                .flows
+                .names_of(&connection.flow_key, dns_cache, address)
+                .and_then(|names| names.into_iter().next())
+                .or_else(|| dns_cache.lookup_domain(address));
+            let mut host = observed.or_else(|| self.reverse_dns.resolve(address));
+            if host.is_none() && !address.is_loopback() && !self.reverse_dns.is_cached(address) {
+                if let Some(queue) = self.reverse_dns_queue.lock().as_ref() {
+                    let _ = queue.try_send(address);
+                }
+            }
+            let host = host.take().unwrap_or_else(|| address.to_string());
+            flows.push(ConnectionFlowRecord {
+                protocol: connection.flow_key.protocol.as_protocol_str().to_string(),
+                local_address: connection.flow_key.local_address.to_string(),
+                local_port: connection.flow_key.local_port,
+                remote_address: address.to_string(),
+                remote_port: connection.flow_key.remote_port,
+                established_at: connection.established_at,
+                last_seen_at: now,
+                process_id: connection.process_id,
+                process_name: connection.process_name,
+                process_path: connection.process_path,
+                host: Some(host),
+                bytes_received: connection.bytes_received,
+                bytes_sent: connection.bytes_sent,
+            });
+        }
+        if let Err(error) = db.upsert_connection_flows(&flows) {
+            logging::warn(format!("Recording connection flow history failed: {error}"));
+        }
+    }
+
     fn flush_and_dispose_stats(&self) {
         self.record_stats();
         let stats = self.stats.lock().take();
         if let Some(db) = stats {
+            self.flush_connection_events(Some(&db));
+            self.record_flow_history(Some(&db));
             db.dispose();
         }
     }
@@ -1240,6 +1361,9 @@ fn maintenance_loop(weak: Weak<EngineHost>, stats: Option<Arc<TrafficStatsDb>>) 
     let mut last_reset_check = Instant::now();
     let mut last_alert = Instant::now();
     let mut last_connection_rates = Instant::now();
+    let mut last_connection_events = Instant::now();
+    let mut last_flow_history = Instant::now();
+    let mut last_reverse_dns_prune = Instant::now();
     let mut last_stats = Instant::now();
     let mut last_purge = Instant::now();
     let mut last_service_refresh = Instant::now();
@@ -1286,6 +1410,18 @@ fn maintenance_loop(weak: Weak<EngineHost>, stats: Option<Arc<TrafficStatsDb>>) 
         if now.duration_since(last_connection_rates) >= CONNECTION_RATE_INTERVAL {
             last_connection_rates = now;
             host.flows.sample_connection_rates();
+        }
+        if now.duration_since(last_connection_events) >= CONNECTION_EVENT_FLUSH_INTERVAL {
+            last_connection_events = now;
+            host.flush_connection_events(stats.as_deref());
+        }
+        if now.duration_since(last_flow_history) >= FLOW_HISTORY_INTERVAL {
+            last_flow_history = now;
+            host.record_flow_history(stats.as_deref());
+        }
+        if now.duration_since(last_reverse_dns_prune) >= REVERSE_DNS_PRUNE_INTERVAL {
+            last_reverse_dns_prune = now;
+            host.reverse_dns.prune_expired();
         }
         if now.duration_since(last_program_watch) >= PROGRAM_WATCH_INTERVAL {
             last_program_watch = now;
@@ -1481,6 +1617,32 @@ impl ServiceBackend for EngineHost {
 
     fn connection_log(&self) -> Vec<ConnectionLogEntry> {
         self.interceptor.get_recent_connection_log(100)
+    }
+
+    fn connection_history(
+        &self,
+        query: ConnectionHistoryQuery,
+    ) -> Result<Vec<ConnectionHistoryEvent>, BackendError> {
+        let stats = self
+            .stats
+            .lock()
+            .clone()
+            .ok_or_else(|| BackendError::unavailable("history unavailable"))?;
+        stats
+            .get_connection_history(&query)
+            .map_err(|e| BackendError::internal(e.to_string()))
+    }
+
+    fn host_history(&self, query: HostHistoryQuery) -> Result<Vec<HostUsageEntry>, BackendError> {
+        let query = query.normalized();
+        let stats = self
+            .stats
+            .lock()
+            .clone()
+            .ok_or_else(|| BackendError::unavailable("history unavailable"))?;
+        stats
+            .get_host_history(query.days, query.limit)
+            .map_err(|e| BackendError::internal(e.to_string()))
     }
 
     fn open_connections(&self, process_id: Option<u32>) -> Vec<OpenConnection> {

@@ -9,6 +9,24 @@ use serde::{Deserialize, Serialize};
 pub const MAX_DISPLAY_ENTRIES: usize = 200;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ConnectionLogView {
+    #[default]
+    Events,
+    Hosts,
+}
+
+impl ConnectionLogView {
+    pub const ALL: [ConnectionLogView; 2] = [ConnectionLogView::Events, ConnectionLogView::Hosts];
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            ConnectionLogView::Events => "ConnLog_ViewEvents",
+            ConnectionLogView::Hosts => "ConnLog_ViewHosts",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ConnectionLogActionFilter {
     #[default]
     All,

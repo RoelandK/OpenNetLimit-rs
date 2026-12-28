@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>OpenNetLimit-RS - MCP server guide</title>
-  <meta name="description" content="OpenNetLimit-RS MCP server guide: connect AI agents over stdio or Streamable HTTP, authentication, the 26 tools, resources, prompts, protocol revisions and curl examples.">
+  <meta name="description" content="OpenNetLimit-RS MCP server guide: connect AI agents over stdio or Streamable HTTP, authentication, the 28 tools, resources, prompts, protocol revisions and curl examples.">
   <link rel="icon" href="assets/favicon.ico">
   <link rel="stylesheet" href="site.css">
 </head>
@@ -174,7 +174,9 @@ Restart-Service OpenNetLimit</code></pre>
             <tr><td><code>get_stats_hourly</code></td><td>read</td><td>Hourly totals for all apps or <code>processName</code> (<code>hours</code>, default 24)</td></tr>
             <tr><td><code>get_stats_daily</code></td><td>read</td><td>Daily totals for all apps or <code>processName</code> (<code>days</code>, default 30)</td></tr>
             <tr><td><code>get_connections</code></td><td>read</td><td>Open connections with owning process, remote endpoint, bytes and live rates (optional <code>processId</code>)</td></tr>
-            <tr><td><code>get_connection_log</code></td><td>read</td><td>Recent connection decisions</td></tr>
+            <tr><td><code>get_connection_log</code></td><td>read</td><td>Recent connection decisions (this service run)</td></tr>
+            <tr><td><code>get_connection_history</code></td><td>read</td><td>Persisted connection decisions, newest first (<code>days</code>, default 7; <code>limit</code>, default 500; optional <code>process</code>, <code>host</code>, <code>action</code>)</td></tr>
+            <tr><td><code>get_hosts</code></td><td>read</td><td>Hosts by bytes moved with each app&apos;s share (<code>days</code>, default 30; <code>limit</code>, default 50)</td></tr>
             <tr><td><code>get_ask_status</code></td><td>read</td><td>Ask mode state and programs waiting for an answer</td></tr>
             <tr><td><code>set_ask_mode</code></td><td>write</td><td>Turn Ask mode on (<code>enabled: true</code>) or off</td></tr>
             <tr><td><code>answer_ask</code></td><td>write</td><td>Answer a pending prompt by <code>id</code>: <code>allow</code>, <code>allowOnce</code>, <code>block</code> or <code>limit</code> (+ <code>downloadKBps</code>/<code>uploadKBps</code>)</td></tr>

@@ -990,6 +990,56 @@ impl DemoService {
                 let entries = crate::connection_log::demo_entries(Utc::now());
                 serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into())
             }
+            "CONNECTION_HISTORY" => {
+                let mut entries = crate::connection_log::demo_entries(Utc::now());
+                entries.reverse();
+                serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into())
+            }
+            "HOSTS" => {
+                let now = Utc::now();
+                let entries = vec![
+                    HostUsageEntry {
+                        host: "cdn.steamstatic.com".into(),
+                        bytes_received: 184_320_000,
+                        bytes_sent: 3_120_000,
+                        connections: 6,
+                        first_seen: now - chrono::Duration::minutes(42),
+                        last_seen: now,
+                        apps: vec![HostAppUsage {
+                            process_name: "steam".into(),
+                            bytes_received: 184_320_000,
+                            bytes_sent: 3_120_000,
+                            connections: 6,
+                            last_seen: now,
+                        }],
+                    },
+                    HostUsageEntry {
+                        host: "example.com".into(),
+                        bytes_received: 2_450_000,
+                        bytes_sent: 96_000,
+                        connections: 3,
+                        first_seen: now - chrono::Duration::minutes(12),
+                        last_seen: now - chrono::Duration::minutes(1),
+                        apps: vec![
+                            HostAppUsage {
+                                process_name: "firefox".into(),
+                                bytes_received: 2_400_000,
+                                bytes_sent: 90_000,
+                                connections: 2,
+                                last_seen: now - chrono::Duration::minutes(1),
+                            },
+                            HostAppUsage {
+                                process_name: "curl".into(),
+                                bytes_received: 50_000,
+                                bytes_sent: 6_000,
+                                connections: 1,
+                                last_seen: now - chrono::Duration::minutes(9),
+                            },
+                        ],
+                    },
+                ];
+                serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into())
+            }
             "PORTS" => serde_json::json!([
                 {"protocol":"Tcp","localAddress":"0.0.0.0","localPort":27036,"processId":10288,"processName":"steam","processPath":r"C:\Program Files (x86)\Steam\steam.exe"},
                 {"protocol":"Tcp","localAddress":"127.0.0.1","localPort":9222,"processId":6220,"processName":"chrome","processPath":r"C:\Program Files\Google\Chrome\Application\chrome.exe"},
@@ -1531,6 +1581,14 @@ mod tests {
         assert_eq!(log.len(), 3);
         assert_eq!(log[0].process_name, "steam");
         assert_eq!(log[2].process_name, "telemetry-agent");
+        let history: Vec<crate::connection_log::ConnectionLogEntry> =
+            serde_json::from_str(&demo.execute(r#"CONNECTION_HISTORY {"days":7}"#)).unwrap();
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].process_name, "telemetry-agent");
+        let hosts: Vec<HostUsageEntry> =
+            serde_json::from_str(&demo.execute(r#"HOSTS {"days":30}"#)).unwrap();
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(hosts[1].apps.len(), 2);
         let status: DiagnosticInfo = serde_json::from_str(&demo.execute("STATUS")).unwrap();
         assert_eq!(status.limit_overruns.len(), 2);
         assert!(status.limit_overruns.iter().any(|o| o.process_name == "OneDrive" && o.adapter.as_deref() == Some("Wi-Fi")));

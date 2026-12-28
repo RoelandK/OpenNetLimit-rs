@@ -406,6 +406,35 @@ pub fn try_map_to_pipe_command(
             if eq_path(path, "/api/v1/connections") {
                 return Some("CONNECTION_LOG".into());
             }
+            if eq_path(path, "/api/v1/connections/history") {
+                let mut body = serde_json::Map::new();
+                if let Some(days) = query.get("days").and_then(|v| v.parse::<i32>().ok()) {
+                    body.insert("days".into(), serde_json::Value::from(days));
+                }
+                if let Some(limit) = query.get("limit").and_then(|v| v.parse::<usize>().ok()) {
+                    body.insert("limit".into(), serde_json::Value::from(limit));
+                }
+                if let Some(process) = query.get("process").or_else(|| query.get("processname")) {
+                    body.insert("process".into(), serde_json::Value::from(process.clone()));
+                }
+                if let Some(host) = query.get("host") {
+                    body.insert("host".into(), serde_json::Value::from(host.clone()));
+                }
+                if let Some(action) = query.get("action") {
+                    body.insert("action".into(), serde_json::Value::from(action.clone()));
+                }
+                return Some(format!("CONNECTION_HISTORY {}", serde_json::Value::Object(body)));
+            }
+            if eq_path(path, "/api/v1/hosts") {
+                let mut body = serde_json::Map::new();
+                if let Some(days) = query.get("days").and_then(|v| v.parse::<i32>().ok()) {
+                    body.insert("days".into(), serde_json::Value::from(days));
+                }
+                if let Some(limit) = query.get("limit").and_then(|v| v.parse::<usize>().ok()) {
+                    body.insert("limit".into(), serde_json::Value::from(limit));
+                }
+                return Some(format!("HOSTS {}", serde_json::Value::Object(body)));
+            }
             if eq_path(path, "/api/v1/ports") {
                 return Some(
                     match query.get("port") {
@@ -1073,6 +1102,19 @@ mod tests {
         assert_eq!(map(HttpMethod::Get, "/api/v1/alerts/events", None).as_deref(), Some("ALERT_EVENTS"));
         assert_eq!(map(HttpMethod::Get, "/api/v1/groups", None).as_deref(), Some("GROUPS"));
         assert_eq!(map(HttpMethod::Get, "/api/v1/connections", None).as_deref(), Some("CONNECTION_LOG"));
+        assert_eq!(
+            map(HttpMethod::Get, "/api/v1/connections/history", None).as_deref(),
+            Some("CONNECTION_HISTORY {}")
+        );
+        assert_eq!(
+            map(HttpMethod::Get, "/api/v1/connections/history?days=3&process=steam", None).as_deref(),
+            Some(r#"CONNECTION_HISTORY {"days":3,"process":"steam"}"#)
+        );
+        assert_eq!(map(HttpMethod::Get, "/api/v1/hosts", None).as_deref(), Some("HOSTS {}"));
+        assert_eq!(
+            map(HttpMethod::Get, "/api/v1/hosts?days=30&limit=10", None).as_deref(),
+            Some(r#"HOSTS {"days":30,"limit":10}"#)
+        );
         assert_eq!(map(HttpMethod::Get, "/api/v1/ports", None).as_deref(), Some("PORTS"));
         assert_eq!(map(HttpMethod::Get, "/api/v1/ports?port=443", None).as_deref(), Some("PORTS 443"));
         assert_eq!(map(HttpMethod::Get, "/api/v1/ports?port=", None).as_deref(), Some("PORTS"));

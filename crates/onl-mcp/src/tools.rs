@@ -28,6 +28,8 @@ pub const TOOL_NAMES: &[&str] = &[
     "get_stats_daily",
     "get_connections",
     "get_connection_log",
+    "get_connection_history",
+    "get_hosts",
     "get_ask_status",
     "set_ask_mode",
     "answer_ask",
@@ -302,6 +304,31 @@ pub fn tool_definitions() -> Value {
     t["name"] = json!("get_connection_log");
     push(t);
 
+    let mut t = readonly(
+        "Connection history",
+        "Get the persisted connection decision history (allowed, blocked and waiting connections), newest first, with optional filters.",
+        json!({
+            "days": {"type": "integer", "minimum": 1, "maximum": 3650, "description": "Look-back window in days (default 7)."},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 5000, "description": "Most events to return (default 500)."},
+            "process": {"type": "string", "description": "Only events for this app name."},
+            "host": {"type": "string", "description": "Only events whose remote domain or endpoint contains this text."},
+            "action": {"type": "string", "description": "Only events with this action, e.g. Blocked, Waiting or Established."}
+        }),
+    );
+    t["name"] = json!("get_connection_history");
+    push(t);
+
+    let mut t = readonly(
+        "Host history",
+        "Get hosts by bytes moved from the persisted connection flow history, with each app's traffic underneath.",
+        json!({
+            "days": {"type": "integer", "minimum": 1, "maximum": 3650, "description": "Look-back window in days (default 30)."},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "Most hosts to return (default 50)."}
+        }),
+    );
+    t["name"] = json!("get_hosts");
+    push(t);
+
     let mut t = readonly("Ask mode status", "Get whether Ask mode is on and which unknown programs are waiting for an Allow/Block/Limit answer.", json!({}));
     t["name"] = json!("get_ask_status");
     push(t);
@@ -557,6 +584,31 @@ pub fn call_tool(backend: &dyn McpBackend, name: &str, args: &Value) -> Result<V
             None => call(backend, "GET", "/api/v1/connections/open", None),
         },
         "get_connection_log" => call(backend, "GET", "/api/v1/connections", None),
+        "get_connection_history" => {
+            let days = arg_i64(args, "days").unwrap_or(7).clamp(1, 3650);
+            let limit = arg_i64(args, "limit").unwrap_or(500).clamp(1, 5000);
+            let mut path = format!("/api/v1/connections/history?days={days}&limit={limit}");
+            if let Some(process) = arg_str(args, "process") {
+                path.push_str(&format!("&process={}", url_encode(process)));
+            }
+            if let Some(host) = arg_str(args, "host") {
+                path.push_str(&format!("&host={}", url_encode(host)));
+            }
+            if let Some(action) = arg_str(args, "action") {
+                path.push_str(&format!("&action={}", url_encode(action)));
+            }
+            call(backend, "GET", &path, None)
+        }
+        "get_hosts" => {
+            let days = arg_i64(args, "days").unwrap_or(30).clamp(1, 3650);
+            let limit = arg_i64(args, "limit").unwrap_or(50).clamp(1, 1000);
+            call(
+                backend,
+                "GET",
+                &format!("/api/v1/hosts?days={days}&limit={limit}"),
+                None,
+            )
+        }
         "get_ask_status" => call(backend, "GET", "/api/v1/ask", None),
         "set_ask_mode" => {
             let enabled = arg_bool(args, "enabled").ok_or_else(|| "Missing required argument: enabled (true or false)".to_string())?;

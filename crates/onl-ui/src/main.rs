@@ -16,6 +16,7 @@ mod engine_pause;
 mod format;
 mod history;
 mod history_retention;
+mod host_history;
 mod i18n;
 mod localization;
 mod overrun;

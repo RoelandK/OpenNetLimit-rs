@@ -935,6 +935,7 @@ impl Inner {
                 protocol: protocol_name(flow_key.protocol).to_string(),
                 local_endpoint: format!("{}:{}", flow_key.local_address, addr.flow_local_port()),
                 remote_endpoint: format!("{}:{}", flow_key.remote_address, addr.flow_remote_port()),
+                remote_domain: self.dns_cache.lookup_domain(flow_key.remote_address),
                 rule_name: None,
             });
         } else if addr.event() == WINDIVERT_EVENT_FLOW_DELETED {
@@ -1260,6 +1261,7 @@ impl Inner {
                                 protocol: protocol_str.to_string(),
                                 local_endpoint: format!("{}:{}", endpoints.local_address, endpoints.local_port),
                                 remote_endpoint: format!("{}:{}", endpoints.remote_address, endpoints.remote_port),
+                                remote_domain: resolved_domain.clone(),
                                 rule_name: Some("Ask mode".to_string()),
                             });
                         }
@@ -1296,6 +1298,7 @@ impl Inner {
                 protocol: protocol_str.to_string(),
                 local_endpoint: format!("{}:{}", endpoints.local_address, endpoints.local_port),
                 remote_endpoint: format!("{}:{}", endpoints.remote_address, endpoints.remote_port),
+                remote_domain: resolved_domain.clone(),
                 rule_name: Some(if blocked_by_rule {
                     matching_rule.as_ref().map(|r| r.name.clone()).unwrap_or_default()
                 } else {

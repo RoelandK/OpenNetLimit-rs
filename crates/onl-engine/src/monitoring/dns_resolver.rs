@@ -48,6 +48,11 @@ impl DnsResolver {
         }
     }
 
+    /// Whether a lookup for this address is already cached (success or failure) and still fresh.
+    pub fn is_cached(&self, address: IpAddr) -> bool {
+        self.lookup_cached(&address).is_some()
+    }
+
     /// Performs a blocking reverse lookup through Windows' `getnameinfo` and caches the result
     /// (including a failure as None). Never blocks indefinitely; see `resolve`.
     pub fn resolve_blocking(&self, address: IpAddr) -> Option<String> {
@@ -212,6 +217,15 @@ mod tests {
         let failure: IpAddr = "192.0.2.1".parse().unwrap();
         let _ = resolver.resolve_blocking(failure);
         assert!(resolver.cache_size() >= 2);
+    }
+
+    #[test]
+    fn is_cached_reports_fresh_successes_and_failures() {
+        let resolver = DnsResolver::new();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        assert!(!resolver.is_cached(loopback));
+        let _ = resolver.resolve_blocking(loopback);
+        assert!(resolver.is_cached(loopback));
     }
 
     #[test]
