@@ -43,7 +43,9 @@ Tests: **1110 passing** (`cargo test --workspace`).
 - Pause / Resume quick button in the bottom status bar.
 - Version info section at the end of Settings: build details and links back to the project page,
   source, releases, issues, MCP guide, notices, license and the original project.
-- Original OpenNetLimit-rs logo and app icon (gear, circuit and flow-arrow emblem with "RS").
+- Original OpenNetLimit-rs logo and app icon: a gear, circuit and flow-arrow emblem with "ONL"
+  (OpenNetLimit) and "RS" (Rust rebuild); blue arrows are download and green arrows are upload,
+  matching the app's download/upload colours.
 
 ## Compatibility notes
 

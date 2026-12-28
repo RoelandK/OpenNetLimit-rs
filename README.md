@@ -1,4 +1,6 @@
-<p align="center"><img src="docs/assets/logo.png" width="128" alt="OpenNetLimit-rs logo"></p>
+<p align="center"><img src="docs/assets/logo.png" width="128" alt="OpenNetLimit-rs logo: green arrows for upload and blue arrows for download around the ONL and RS marks inside a gear"></p>
+
+<p align="center"><sub>The OpenNetLimit-rs logo: green arrows are upload, blue arrows are download, circling the <strong>ONL</strong> (OpenNetLimit) and <strong>RS</strong> (Rust rebuild) marks inside the gear.</sub></p>
 
 # OpenNetLimit-rs
 
