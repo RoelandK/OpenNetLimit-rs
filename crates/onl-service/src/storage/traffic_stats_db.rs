@@ -6,7 +6,8 @@
 use chrono::{DateTime, Duration, NaiveDateTime, SecondsFormat, TimeZone, Utc};
 use onl_core::models::{
     ConnectionEventRecord, ConnectionFlowRecord, ConnectionHistoryEvent, ConnectionHistoryQuery,
-    HostAppUsage, HostUsageEntry, PcLimitSuggestion, TrafficScope, TrafficUsageDelta,
+    HostAppUsage, HostUsageEntry, LatencyBucket, PcLimitSuggestion, SpeedTestResult, TrafficScope,
+    TrafficUsageDelta,
 };
 use parking_lot::Mutex;
 use rusqlite::types::Value as SqlValue;
@@ -18,6 +19,8 @@ use std::path::Path;
 
 /// Connection decision events are kept for a week; flow rows follow the hourly history retention.
 pub const CONNECTION_EVENT_RETENTION_DAYS: i32 = 7;
+/// Completed speed test results are kept for 90 days.
+pub const SPEED_TEST_RETENTION_DAYS: i32 = 90;
 
 fn rfc3339_utc(value: DateTime<Utc>) -> String {
     value.to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -225,12 +228,34 @@ impl TrafficStatsDb {
                 bytes_sent INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (protocol, local_address, local_port, remote_address, remote_port, established_at)
             );
+            CREATE TABLE IF NOT EXISTS latency_minutes (
+                minute_utc TEXT NOT NULL PRIMARY KEY,
+                samples INTEGER NOT NULL DEFAULT 0,
+                lost INTEGER NOT NULL DEFAULT 0,
+                min_ms INTEGER,
+                max_ms INTEGER,
+                sum_ms INTEGER NOT NULL DEFAULT 0,
+                jitter_sum REAL NOT NULL DEFAULT 0,
+                jitter_count INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS speed_tests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                started_at TEXT NOT NULL,
+                finished_at TEXT NOT NULL,
+                download_bps INTEGER NOT NULL DEFAULT 0,
+                upload_bps INTEGER NOT NULL DEFAULT 0,
+                ping_ms INTEGER,
+                jitter_ms INTEGER,
+                server TEXT NOT NULL DEFAULT '',
+                error TEXT
+            );
             CREATE INDEX IF NOT EXISTS idx_hourly_hour ON traffic_hourly(hour_utc);
             CREATE INDEX IF NOT EXISTS idx_daily_date ON traffic_daily(date_utc);
             CREATE INDEX IF NOT EXISTS idx_conn_events_ts ON connection_events(timestamp);
             CREATE INDEX IF NOT EXISTS idx_flows_last_seen ON connection_flows(last_seen_at);
             CREATE INDEX IF NOT EXISTS idx_flows_host ON connection_flows(host);
             CREATE INDEX IF NOT EXISTS idx_flows_process ON connection_flows(process_name);
+            CREATE INDEX IF NOT EXISTS idx_speed_tests_finished ON speed_tests(finished_at);
             "#,
         )?;
         Self::add_missing_columns(connection)?;
@@ -593,6 +618,143 @@ impl TrafficStatsDb {
         })
     }
 
+    /// Adds one latency sample to its minute bucket. `rtt_ms` is None when the ping was lost;
+    /// `jitter_ms` is the difference from the previous successful sample, when there was one.
+    pub fn record_latency_sample(
+        &self,
+        at: DateTime<Utc>,
+        rtt_ms: Option<i64>,
+        jitter_ms: Option<i64>,
+    ) -> TrafficStatsResult<()> {
+        let minute = at.format("%Y-%m-%dT%H:%M").to_string();
+        let lost = if rtt_ms.is_none() { 1 } else { 0 };
+        let sum = rtt_ms.unwrap_or(0);
+        let jitter_sum = jitter_ms.unwrap_or(0) as f64;
+        let jitter_count = if rtt_ms.is_some() && jitter_ms.is_some() { 1 } else { 0 };
+        let mut guard = self.connection.lock();
+        let Some(conn) = guard.as_mut() else {
+            return Ok(());
+        };
+        conn.execute(
+            r#"
+            INSERT INTO latency_minutes
+                (minute_utc, samples, lost, min_ms, max_ms, sum_ms, jitter_sum, jitter_count)
+            VALUES (?1, 1, ?2, ?3, ?3, ?4, ?5, ?6)
+            ON CONFLICT(minute_utc) DO UPDATE SET
+                samples = samples + 1,
+                lost = lost + excluded.lost,
+                min_ms = CASE
+                    WHEN excluded.min_ms IS NULL THEN min_ms
+                    WHEN min_ms IS NULL THEN excluded.min_ms
+                    ELSE MIN(min_ms, excluded.min_ms)
+                END,
+                max_ms = CASE
+                    WHEN excluded.max_ms IS NULL THEN max_ms
+                    WHEN max_ms IS NULL THEN excluded.max_ms
+                    ELSE MAX(max_ms, excluded.max_ms)
+                END,
+                sum_ms = sum_ms + excluded.sum_ms,
+                jitter_sum = jitter_sum + excluded.jitter_sum,
+                jitter_count = jitter_count + excluded.jitter_count
+            "#,
+            params![minute, lost, rtt_ms, sum, jitter_sum, jitter_count],
+        )?;
+        Ok(())
+    }
+
+    /// Latency minute buckets from the last `hours`, oldest first.
+    pub fn get_latency_buckets(&self, hours: i32) -> TrafficStatsResult<Vec<LatencyBucket>> {
+        let hours = hours.clamp(1, 24 * 365);
+        let cutoff = ((self.clock)() - Duration::hours(hours as i64))
+            .format("%Y-%m-%dT%H:%M")
+            .to_string();
+        self.read(Vec::new(), |conn| {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT minute_utc, samples, lost, min_ms, max_ms, sum_ms,
+                       jitter_sum, jitter_count
+                FROM latency_minutes
+                WHERE minute_utc >= ?1
+                ORDER BY minute_utc ASC
+                "#,
+            )?;
+            let rows = stmt.query_map(params![cutoff], |row| {
+                let samples: i64 = row.get(1)?;
+                let lost: i64 = row.get(2)?;
+                let success = (samples - lost).max(0);
+                let sum_ms: i64 = row.get(5)?;
+                let jitter_sum: f64 = row.get(6)?;
+                let jitter_count: i64 = row.get(7)?;
+                Ok(LatencyBucket {
+                    minute_utc: row.get(0)?,
+                    samples,
+                    lost,
+                    min_ms: row.get(3)?,
+                    avg_ms: (success > 0).then(|| sum_ms as f64 / success as f64),
+                    max_ms: row.get(4)?,
+                    jitter_ms: (jitter_count > 0).then(|| jitter_sum / jitter_count as f64),
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// Adds a completed or failed speed test to the history.
+    pub fn record_speed_test(&self, result: &SpeedTestResult) -> TrafficStatsResult<()> {
+        let mut guard = self.connection.lock();
+        let Some(conn) = guard.as_mut() else {
+            return Ok(());
+        };
+        conn.execute(
+            r#"
+            INSERT INTO speed_tests
+                (started_at, finished_at, download_bps, upload_bps, ping_ms, jitter_ms, server, error)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "#,
+            params![
+                rfc3339_utc(result.started_at),
+                rfc3339_utc(result.finished_at),
+                result.download_bytes_per_second,
+                result.upload_bytes_per_second,
+                result.ping_ms,
+                result.jitter_ms,
+                result.server,
+                result.error
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Recent speed tests, newest first.
+    pub fn get_speed_tests(&self, limit: usize) -> TrafficStatsResult<Vec<SpeedTestResult>> {
+        let limit = limit.clamp(1, 500) as i64;
+        self.read(Vec::new(), |conn| {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT started_at, finished_at, download_bps, upload_bps, ping_ms, jitter_ms, server, error
+                FROM speed_tests
+                ORDER BY finished_at DESC, id DESC
+                LIMIT ?1
+                "#,
+            )?;
+            let rows = stmt.query_map(params![limit], |row| {
+                let started: String = row.get(0)?;
+                let finished: String = row.get(1)?;
+                Ok(SpeedTestResult {
+                    started_at: parse_rfc3339_utc(&started),
+                    finished_at: parse_rfc3339_utc(&finished),
+                    download_bytes_per_second: row.get(2)?,
+                    upload_bytes_per_second: row.get(3)?,
+                    ping_ms: row.get(4)?,
+                    jitter_ms: row.get(5)?,
+                    server: row.get(6)?,
+                    error: row.get(7)?,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
     fn execute_stat_query(stmt: &mut rusqlite::Statement<'_>, params: impl rusqlite::Params) -> rusqlite::Result<Vec<TrafficStatEntry>> {
         let rows = stmt.query_map(params, |row| {
             Ok(TrafficStatEntry {
@@ -842,7 +1004,16 @@ impl TrafficStatsDb {
                 "DELETE FROM connection_flows WHERE last_seen_at < ?1",
                 params![rfc3339_utc(cutoff)],
             )?;
+            transaction.execute(
+                "DELETE FROM latency_minutes WHERE minute_utc < ?1",
+                params![cutoff.format("%Y-%m-%dT%H:%M").to_string()],
+            )?;
         }
+        let speed_cutoff = rfc3339_utc(now - Duration::days(SPEED_TEST_RETENTION_DAYS as i64));
+        transaction.execute(
+            "DELETE FROM speed_tests WHERE finished_at < ?1",
+            params![speed_cutoff],
+        )?;
         if daily_days > 0 {
             let cutoff = now - Duration::days(daily_days as i64);
             let date_cutoff = cutoff.format("%Y-%m-%d").to_string();

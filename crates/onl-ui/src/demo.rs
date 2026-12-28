@@ -995,6 +995,22 @@ impl DemoService {
                 entries.reverse();
                 serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into())
             }
+            "QUALITY" => serde_json::to_string(&QualityStatus::default()).unwrap_or_else(|_| "{}".into()),
+            "SET_QUALITY" => {
+                let change: QualitySettingsChange = serde_json::from_str(payload).unwrap_or_default();
+                let settings = change.apply_to(QualitySettings::default()).unwrap_or_default();
+                serde_json::to_string(&QualityStatus {
+                    effective_ping_target: Some(match settings.ping_target.as_deref() {
+                        Some(target) => target.to_string(),
+                        None => "8.8.8.8 or 9.9.9.9".to_string(),
+                    }),
+                    settings,
+                    ..Default::default()
+                })
+                .unwrap_or_else(|_| "{}".into())
+            }
+            "RUN_SPEED_TEST" => r#"{"started":false}"#.to_string(),
+            "LATENCY_HISTORY" => "[]".to_string(),
             "HOSTS" => {
                 let now = Utc::now();
                 let entries = vec![

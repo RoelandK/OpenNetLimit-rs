@@ -367,6 +367,23 @@ pub struct OnlApp {
     pub host_history: crate::host_history::HostHistoryState,
     pub host_history_req_id: u64,
     pub host_history_pending: bool,
+    /// Connection quality settings, live latency and speed test results.
+    pub quality: Option<QualityStatus>,
+    pub quality_loading: bool,
+    pub quality_saving: bool,
+    pub quality_error: Option<String>,
+    pub quality_saved_at: Option<Instant>,
+    pub quality_latency_on: bool,
+    pub quality_target_text: String,
+    pub quality_schedule: SpeedTestSchedule,
+    pub quality_base_url_text: String,
+    pub quality_target_error: Option<String>,
+    pub quality_base_url_error: Option<String>,
+    pub latency_buckets: Vec<LatencyBucket>,
+    pub latency_pending: bool,
+    pub latency_req_id: u64,
+    pub latency_loaded_span: Option<history::HistorySpan>,
+    pub latency_error: Option<String>,
     /// The "Which process is using a port?" lookup dialog.
     pub port_lookup: crate::port_lookup::PortLookupState,
 
@@ -576,6 +593,22 @@ impl OnlApp {
             host_history: crate::host_history::HostHistoryState::default(),
             host_history_req_id: 0,
             host_history_pending: false,
+            quality: None,
+            quality_loading: false,
+            quality_saving: false,
+            quality_error: None,
+            quality_saved_at: None,
+            quality_latency_on: false,
+            quality_target_text: String::new(),
+            quality_schedule: SpeedTestSchedule::Off,
+            quality_base_url_text: String::new(),
+            quality_target_error: None,
+            quality_base_url_error: None,
+            latency_buckets: Vec::new(),
+            latency_pending: false,
+            latency_req_id: 0,
+            latency_loaded_span: None,
+            latency_error: None,
             port_lookup: crate::port_lookup::PortLookupState::default(),
             diagnostics_message: None,
             diagnostics_detail: None,
@@ -840,6 +873,63 @@ impl OnlApp {
         self.send(Job::HostHistory { id: self.host_history_req_id, days });
     }
 
+    pub fn request_quality(&mut self) {
+        if self.quality_loading {
+            return;
+        }
+        self.quality_loading = true;
+        self.send(Job::QualityRead);
+    }
+
+    fn apply_quality_status(&mut self, status: QualityStatus) {
+        self.quality_latency_on = status.settings.latency_monitoring;
+        self.quality_target_text = status.settings.ping_target.clone().unwrap_or_default();
+        self.quality_schedule = status.settings.speed_test_schedule;
+        self.quality_base_url_text = status.settings.speed_test_base_url.clone().unwrap_or_default();
+        self.quality_target_error = None;
+        self.quality_base_url_error = None;
+        self.quality = Some(status);
+    }
+
+    pub fn save_quality_draft(&mut self) {
+        if self.quality_saving {
+            return;
+        }
+        let target = onl_core::models::normalize_ping_target(&self.quality_target_text);
+        let base_url = onl_core::models::normalize_speed_test_base_url(&self.quality_base_url_text);
+        self.quality_target_error = target.as_ref().err().cloned();
+        self.quality_base_url_error = base_url.as_ref().err().cloned();
+        let (Ok(target), Ok(base_url)) = (target, base_url) else {
+            return;
+        };
+        let change = QualitySettingsChange {
+            latency_monitoring: Some(self.quality_latency_on),
+            ping_target: Some(target.unwrap_or_default()),
+            speed_test_schedule: Some(self.quality_schedule),
+            speed_test_base_url: Some(base_url.unwrap_or_default()),
+        };
+        self.quality_saving = true;
+        self.quality_saved_at = None;
+        self.quality_error = None;
+        self.send(Job::QualitySave { change });
+    }
+
+    pub fn start_speed_test(&mut self) {
+        self.quality_error = None;
+        self.send(Job::SpeedTestStart);
+    }
+
+    pub fn request_latency_history(&mut self) {
+        if self.latency_pending {
+            return;
+        }
+        self.latency_pending = true;
+        self.latency_req_id = self.latency_req_id.wrapping_add(1);
+        self.latency_loaded_span = Some(self.history_span);
+        let hours = self.history_span.days() * 24;
+        self.send(Job::LatencyHistory { id: self.latency_req_id, hours });
+    }
+
     pub fn request_connection_tab(&mut self) {
         if self.connection_log_view == crate::connection_log::ConnectionLogView::Hosts {
             self.request_host_history();
@@ -1073,12 +1163,16 @@ impl OnlApp {
                 self.refresh_rules();
                 self.request_profiles();
             }
-            Tab::History => self.request_history(),
+            Tab::History => {
+                self.request_history();
+                self.request_latency_history();
+            }
             Tab::Settings => {
                 self.reset_settings_draft();
                 self.request_history_retention();
                 self.request_service_management();
                 self.request_profiles();
+                self.request_quality();
             }
             Tab::ConnectionLog => self.request_connection_tab(),
             _ => {}
@@ -1216,6 +1310,12 @@ impl OnlApp {
                     self.host_history.reset();
                     self.host_history_pending = false;
                     self.host_history_req_id = self.host_history_req_id.wrapping_add(1);
+                    self.quality = None;
+                    self.quality_loading = false;
+                    self.quality_saving = false;
+                    self.latency_buckets.clear();
+                    self.latency_pending = false;
+                    self.latency_loaded_span = None;
                 } else {
                     // Switching between the real service and the demo backend (or changing which
                     // kind of demo mode is active) makes every list stale: drop it and reload.
@@ -1264,6 +1364,68 @@ impl OnlApp {
                         self.host_history.error = None;
                     }
                     None => self.host_history.error = error,
+                }
+            }
+            Event::Quality { status, error } => {
+                self.quality_loading = false;
+                match status {
+                    Some(status) => {
+                        self.apply_quality_status(status);
+                        self.quality_error = None;
+                    }
+                    None => self.quality_error = error,
+                }
+            }
+            Event::QualitySaved { reply } => {
+                self.quality_saving = false;
+                match reply {
+                    Some(reply) => match serde_json::from_str::<QualityStatus>(&reply) {
+                        Ok(status) => {
+                            self.apply_quality_status(status);
+                            self.quality_saved_at = Some(Instant::now());
+                            self.quality_error = None;
+                        }
+                        Err(_) => {
+                            self.quality_error = Some(
+                                crate::actions::error_msg(Some(&reply))
+                                    .map(|msg| msg.resolve(self.lang))
+                                    .unwrap_or_else(|| text(self.lang, "Quality_Unavailable").to_string()),
+                            );
+                        }
+                    },
+                    None => self.quality_error = Some(text(self.lang, "Quality_Unavailable").to_string()),
+                }
+            }
+            Event::SpeedTestStarted { reply } => match reply {
+                Some(raw) => {
+                    if serde_json::from_str::<serde_json::Value>(&raw)
+                        .ok()
+                        .and_then(|value| value.get("started").and_then(|v| v.as_bool()))
+                        .is_some()
+                    {
+                        self.quality_error = None;
+                        self.request_quality();
+                    } else {
+                        self.quality_error = Some(
+                            crate::actions::error_msg(Some(&raw))
+                                .map(|msg| msg.resolve(self.lang))
+                                .unwrap_or_else(|| text(self.lang, "Quality_Unavailable").to_string()),
+                        );
+                    }
+                }
+                None => self.quality_error = Some(text(self.lang, "Quality_Unavailable").to_string()),
+            },
+            Event::LatencyHistory { id, buckets, error } => {
+                if id != self.latency_req_id {
+                    return;
+                }
+                self.latency_pending = false;
+                match buckets {
+                    Some(buckets) => {
+                        self.latency_buckets = buckets;
+                        self.latency_error = None;
+                    }
+                    None => self.latency_error = error,
                 }
             }
             Event::Ports { rows, error } => {
@@ -1505,6 +1667,16 @@ impl OnlApp {
         self.host_history.reset();
         self.host_history_pending = false;
         self.host_history_req_id = self.host_history_req_id.wrapping_add(1);
+        self.quality = None;
+        self.quality_loading = false;
+        self.quality_saving = false;
+        self.quality_error = None;
+        self.quality_saved_at = None;
+        self.latency_buckets.clear();
+        self.latency_pending = false;
+        self.latency_req_id = self.latency_req_id.wrapping_add(1);
+        self.latency_loaded_span = None;
+        self.latency_error = None;
         self.history_retention = None;
         self.history_retention_draft = None;
         self.history_retention_pending = false;
@@ -1521,11 +1693,13 @@ impl OnlApp {
         }
         if self.tab == Tab::History {
             self.request_history();
+            self.request_latency_history();
         } else if self.tab == Tab::ConnectionLog {
             self.request_connection_tab();
         } else if self.tab == Tab::Settings {
             self.history_retention_draft = self.history_retention_current();
             self.request_history_retention();
+            self.request_quality();
         }
         if self.tab == Tab::Settings {
             self.request_service_management();
@@ -1784,6 +1958,12 @@ impl eframe::App for OnlApp {
             self.send_poll();
             if self.tab == Tab::ConnectionLog {
                 self.request_connection_tab();
+            }
+            if self.tab == Tab::History && self.latency_loaded_span != Some(self.history_span) {
+                self.request_latency_history();
+            }
+            if self.quality.as_ref().is_some_and(|quality| quality.speed_test_running) {
+                self.request_quality();
             }
         }
         if self.updates_enabled && now.duration_since(self.last_update_check) >= Duration::from_secs(6 * 3600) {

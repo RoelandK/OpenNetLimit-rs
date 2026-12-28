@@ -98,13 +98,15 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
     });
     if reload {
         app.request_history();
+        app.request_latency_history();
     }
 
     ui.add_space(8.0);
     let avail_h = ui.available_height();
     let top_rows = history::build_top_apps(&app.history_top);
     let top_h = ((top_rows.len().min(8) as f32) * 29.0 + 76.0).clamp(96.0, (avail_h * 0.42).max(96.0));
-    let chart_h = (avail_h - top_h - 12.0).max(180.0);
+    let quality_h = 146.0;
+    let chart_h = (avail_h - top_h - quality_h - 24.0).max(150.0);
 
     // ----- Chart card ---------------------------------------------------------------------
     Frame::new()
@@ -207,6 +209,9 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                     });
             }
         });
+
+    ui.add_space(8.0);
+    crate::ui::quality_ui::history_quality_card(app, ui, &p, lang, quality_h);
 
     ui.add_space(8.0);
 

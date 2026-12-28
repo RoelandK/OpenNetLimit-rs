@@ -386,6 +386,16 @@ pub fn try_map_to_pipe_command(
             if eq_path(path, "/api/v1/history") {
                 return Some("HISTORY".into());
             }
+            if eq_path(path, "/api/v1/quality") {
+                return Some("QUALITY".into());
+            }
+            if eq_path(path, "/api/v1/quality/latency") {
+                let hours = query.get("hours").and_then(|v| v.parse::<i32>().ok());
+                return Some(match hours {
+                    Some(hours) => format!("LATENCY_HISTORY {}", serde_json::json!({ "hours": hours })),
+                    None => "LATENCY_HISTORY".into(),
+                });
+            }
             if eq_path(path, "/api/v1/quotas") {
                 return Some("QUOTAS".into());
             }
@@ -522,6 +532,9 @@ pub fn try_map_to_pipe_command(
             if eq_path(path, "/api/v1/ask/answer") {
                 return Some(format!("ASK_ANSWER {}", compact_json(json_body)));
             }
+            if eq_path(path, "/api/v1/speedtest") {
+                return Some("RUN_SPEED_TEST".into());
+            }
             if eq_path(path, "/api/v1/engine/pause") {
                 let stay = query
                     .get("stay")
@@ -576,6 +589,9 @@ pub fn try_map_to_pipe_command(
             }
             if eq_path(path, "/api/v1/history") {
                 return Some(format!("SET_HISTORY {}", compact_json(json_body)));
+            }
+            if eq_path(path, "/api/v1/quality") {
+                return Some(format!("SET_QUALITY {}", compact_json(json_body)));
             }
             None
         }
@@ -1114,6 +1130,19 @@ mod tests {
         assert_eq!(
             map(HttpMethod::Get, "/api/v1/hosts?days=30&limit=10", None).as_deref(),
             Some(r#"HOSTS {"days":30,"limit":10}"#)
+        );
+        assert_eq!(map(HttpMethod::Get, "/api/v1/quality", None).as_deref(), Some("QUALITY"));
+        assert_eq!(
+            map(HttpMethod::Get, "/api/v1/quality/latency?hours=24", None).as_deref(),
+            Some(r#"LATENCY_HISTORY {"hours":24}"#)
+        );
+        assert_eq!(
+            map(HttpMethod::Post, "/api/v1/speedtest", Some("")).as_deref(),
+            Some("RUN_SPEED_TEST")
+        );
+        assert_eq!(
+            map(HttpMethod::Put, "/api/v1/quality", Some(r#"{"pingTarget":"8.8.4.4"}"#)).as_deref(),
+            Some(r#"SET_QUALITY {"pingTarget":"8.8.4.4"}"#)
         );
         assert_eq!(map(HttpMethod::Get, "/api/v1/ports", None).as_deref(), Some("PORTS"));
         assert_eq!(map(HttpMethod::Get, "/api/v1/ports?port=443", None).as_deref(), Some("PORTS 443"));

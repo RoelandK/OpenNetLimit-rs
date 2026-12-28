@@ -114,6 +114,10 @@ pub enum Job {
     History(HistoryRequest),
     ConnectionLog { id: u64, days: i32 },
     HostHistory { id: u64, days: i32 },
+    QualityRead,
+    QualitySave { change: QualitySettingsChange },
+    SpeedTestStart,
+    LatencyHistory { id: u64, hours: i32 },
     Ports,
     HistoryRetentionRead { id: u64 },
     SaveHistoryRetention { id: u64, change: HistoryRetentionChange },
@@ -162,6 +166,14 @@ pub enum Event {
     HostHistory {
         id: u64,
         rows: Option<Vec<onl_core::models::HostUsageEntry>>,
+        error: Option<String>,
+    },
+    Quality { status: Option<QualityStatus>, error: Option<String> },
+    QualitySaved { reply: Option<String> },
+    SpeedTestStarted { reply: Option<String> },
+    LatencyHistory {
+        id: u64,
+        buckets: Option<Vec<LatencyBucket>>,
         error: Option<String>,
     },
     Ports { rows: Option<Vec<crate::port_lookup::PortRow>>, error: Option<String> },
@@ -423,6 +435,10 @@ impl Worker {
             Job::History(request) => self.handle_history(request),
             Job::ConnectionLog { id, days } => self.handle_connection_log(id, days),
             Job::HostHistory { id, days } => self.handle_host_history(id, days),
+            Job::QualityRead => self.handle_quality_read(),
+            Job::QualitySave { change } => self.handle_quality_save(change),
+            Job::SpeedTestStart => self.handle_speed_test_start(),
+            Job::LatencyHistory { id, hours } => self.handle_latency_history(id, hours),
             Job::Ports => self.handle_ports(),
             Job::HistoryRetentionRead { id } => self.handle_history_retention_read(id),
             Job::SaveHistoryRetention { id, change } => self.handle_history_retention_save(id, change),
@@ -1053,6 +1069,51 @@ impl Worker {
             },
         };
         self.emit(Event::HostHistory { id, rows, error });
+    }
+
+    fn handle_quality_read(&mut self) {
+        let (status, error) = match self.command("QUALITY") {
+            None => (None, Some(text(self.lang, "Quality_Unavailable").to_string())),
+            Some(raw) => match serde_json::from_str::<QualityStatus>(&raw) {
+                Ok(status) => (Some(status), None),
+                Err(_) => {
+                    let detail = actions::error_msg(Some(&raw))
+                        .map(|msg| msg.resolve(self.lang))
+                        .unwrap_or_else(|| text(self.lang, "Quality_Unavailable").to_string());
+                    (None, Some(detail))
+                }
+            },
+        };
+        self.emit(Event::Quality { status, error });
+    }
+
+    fn handle_quality_save(&mut self, change: QualitySettingsChange) {
+        let payload = serde_json::to_string(&change).unwrap_or_else(|_| "{}".into());
+        let reply = self.command(&format!("SET_QUALITY {payload}"));
+        self.emit(Event::QualitySaved { reply });
+    }
+
+    fn handle_speed_test_start(&mut self) {
+        let reply = self.command("RUN_SPEED_TEST");
+        self.emit(Event::SpeedTestStarted { reply });
+    }
+
+    fn handle_latency_history(&mut self, id: u64, hours: i32) {
+        let payload = serde_json::json!({ "hours": hours }).to_string();
+        let reply = self.command(&format!("LATENCY_HISTORY {payload}"));
+        let (buckets, error) = match reply {
+            None => (None, Some(text(self.lang, "Quality_Unavailable").to_string())),
+            Some(raw) => match serde_json::from_str::<Vec<LatencyBucket>>(&raw) {
+                Ok(buckets) => (Some(buckets), None),
+                Err(_) => {
+                    let detail = actions::error_msg(Some(&raw))
+                        .map(|msg| msg.resolve(self.lang))
+                        .unwrap_or_else(|| text(self.lang, "Quality_Unavailable").to_string());
+                    (None, Some(detail))
+                }
+            },
+        };
+        self.emit(Event::LatencyHistory { id, buckets, error });
     }
 
     fn handle_ports(&mut self) {

@@ -148,6 +148,38 @@ impl SimpleHttpClient {
         self
     }
 
+    /// Opens a plain or TLS connection for streaming work such as the speed test. The caller
+    /// writes the HTTP request and reads the reply from the returned connection.
+    pub(crate) fn open_connection(
+        &self,
+        url: &str,
+        timeout: Duration,
+    ) -> Result<(Conn, ParsedUrl), HttpError> {
+        let parsed = ParsedUrl::parse(url)?;
+        let deadline = Instant::now() + timeout;
+        let stream = self.connect_checked(&parsed.host, parsed.port, deadline)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(HttpError::Timeout);
+        }
+        let read_timeout = remaining.max(Duration::from_millis(1));
+        let _ = stream.set_read_timeout(Some(read_timeout));
+        let _ = stream.set_write_timeout(Some(read_timeout));
+        let conn = if parsed.scheme == "https" {
+            let connector = TlsConnector::builder()
+                .build()
+                .map_err(|e| HttpError::Tls(e.to_string()))?;
+            match connector.connect(&parsed.host, stream) {
+                Ok(tls) => Conn::Tls(tls),
+                Err(HandshakeError::Failure(e)) => return Err(HttpError::Tls(e.to_string())),
+                Err(HandshakeError::WouldBlock(_)) => return Err(HttpError::Timeout),
+            }
+        } else {
+            Conn::Plain(stream)
+        };
+        Ok((conn, parsed))
+    }
+
     /// Resolves `host`, validates every address with the policy, and returns the checked
     /// addresses. Exposed so plugin tests can exercise the DNS-rebinding guard directly.
     pub fn resolve_checked(&self, host: &str) -> Result<Vec<IpAddr>, HttpError> {
@@ -203,7 +235,7 @@ impl SimpleHttpClient {
     }
 }
 
-enum Conn {
+pub(crate) enum Conn {
     Plain(TcpStream),
     Tls(native_tls::TlsStream<TcpStream>),
 }

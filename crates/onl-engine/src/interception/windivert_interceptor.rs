@@ -579,10 +579,12 @@ impl WinDivertInterceptor {
 
     /// Open connections, newest first, with the name each remote end was looked up by.
     pub fn get_open_connections(&self, process_id: Option<u32>) -> Vec<OpenConnection> {
-        let connections = match process_id {
+        let own_pid = std::process::id();
+        let mut connections = match process_id {
             Some(id) => self.inner.flows.get_connections_by_process(id),
             None => self.inner.flows.get_active_connections(),
         };
+        connections.retain(|connection| connection.process_id != own_pid);
         open_connections(connections, &self.inner.dns_cache)
     }
 
@@ -927,6 +929,9 @@ impl Inner {
             if !registered.registered {
                 return;
             }
+            if registered.process_id == std::process::id() {
+                return;
+            }
             self.connection_log.log(ConnectionLogEntry {
                 timestamp: Utc::now(),
                 process_id: registered.process_id,
@@ -1126,6 +1131,11 @@ impl Inner {
         };
 
         let process_id = connection.process_id;
+        if process_id == std::process::id() {
+            // The service's own traffic (webhooks, GeoIP, speed test) is never shaped, blocked or
+            // counted as an app's traffic: let the packet go straight out.
+            return true;
+        }
         let process_name = connection.process_name.as_str();
         let named_at_ms = self.flows.identified_at_tick_ms(flow_key);
         let remote_addr = endpoints.remote_address;
@@ -3872,6 +3882,48 @@ mod tests {
             &ipv4_tcp(server(), 443, pc(), 50001, 4000),
             &network_addr(false)
         ));
+    }
+
+    #[test]
+    fn service_own_traffic_bypasses_blocks_limits_and_accounting() {
+        let own_pid = std::process::id();
+        let limiter = ProcessRateLimiter::with_clock(Arc::new(|| 0));
+        limiter.block(own_pid);
+        let flows = Arc::new(FlowTracker::new());
+        flows.register_flow(
+            flow_key_tcp(pc(), 50001, server(), 443),
+            own_pid,
+            "onl-service",
+            None,
+            None,
+            None,
+        );
+        let monitor = new_monitor();
+        let rules = Arc::new(RuleEngine::new());
+        rules
+            .add_rule(BandwidthRule {
+                process_name: Some("onl-service".to_string()),
+                action: RuleAction::Block,
+                ..Default::default()
+            })
+            .unwrap();
+        let interceptor = WinDivertInterceptor::with_tunnel_adapters(
+            flows,
+            limiter,
+            rules,
+            monitor.clone(),
+            Arc::new(NoopDriverService),
+            Arc::new(FakeServiceHosts::new()),
+            empty_adapters(),
+            None,
+            None,
+        );
+        assert!(interceptor.process_network_packet(
+            &ipv4_tcp(pc(), 50001, server(), 443, 4000),
+            &network_addr(true)
+        ));
+        assert!(monitor.get_process_info(own_pid).is_none());
+        assert!(interceptor.get_open_connections(None).is_empty());
     }
 
     #[test]

@@ -26,10 +26,11 @@ use onl_core::models::{
     AskAnswer, AskChoice, AskStatus, AutoPauseConfig, BandwidthAlertEvent, BandwidthAlertRule,
     BandwidthRule, ConnectionEventRecord, ConnectionFlowRecord, ConnectionHistoryEvent,
     ConnectionHistoryQuery, GeoIpInfo, HistoryRetention, HistoryRetentionChange,
-    HistoryRetentionStatus, HostHistoryQuery, HostUsageEntry, MeteredNetworks, NetworkState,
-    OpenConnection, PcLimitSuggestion, ProcessTrafficInfo, ProcessVerificationInfo,
-    ProfileChoice, ProfileChooser, ProfileTriggers, ProfilesSnapshot, ProfilesState,
-    RestoreResult, TrafficSnapshot, WholePcLimit, WholePcLimitChange,
+    HistoryRetentionStatus, HostHistoryQuery, HostUsageEntry, LatencyBucket, LatencySummary,
+    MeteredNetworks, NetworkState, OpenConnection, PcLimitSuggestion, ProcessTrafficInfo,
+    ProcessVerificationInfo, ProfileChoice, ProfileChooser, ProfileTriggers, ProfilesSnapshot,
+    ProfilesState, QualitySettings, QualitySettingsChange, QualityStatus, RestoreResult,
+    SpeedTestResult, TrafficSnapshot, WholePcLimit, WholePcLimitChange,
 };
 use onl_engine::interception::cancel_token::CancelToken;
 use onl_engine::interception::driver_signature::DriverSignatureStatus;
@@ -37,8 +38,8 @@ use onl_engine::interception::windivert_interceptor::{StartError, WinDivertInter
 use onl_engine::interception::FlowTracker;
 use onl_engine::monitoring::{
     process_token, AuthenticodeSignerCache, AutoPauseDecision, AutoPauseWatcher, ConnectionLogEntry,
-    DnsResolver, EtwDnsWatcher, NetworkWatcher, ServiceHosts, ServiceHostsSource, TrafficMonitor,
-    TrafficUsageSource,
+    DnsResolver, EtwDnsWatcher, NetworkWatcher, PingTargetState, ServiceHosts, ServiceHostsSource,
+    TrafficMonitor, TrafficUsageSource,
 };
 use onl_engine::rate_limiting::{LineFollower, ProcessRateLimiter};
 use onl_engine::rules::{
@@ -96,6 +97,13 @@ pub struct EngineHost {
     /// Reverse-DNS names for flows whose remote address had no observed domain.
     reverse_dns: Arc<DnsResolver>,
     reverse_dns_queue: Mutex<Option<std::sync::mpsc::SyncSender<IpAddr>>>,
+    /// Connection quality settings, shared ping target and live latency summary.
+    quality: RwLock<QualitySettings>,
+    ping_target: Arc<PingTargetState>,
+    latency_summary: Mutex<LatencySummary>,
+    latency_thread_started: AtomicBool,
+    speed_test_running: Arc<AtomicBool>,
+    speed_test_latest: Arc<Mutex<Option<SpeedTestResult>>>,
     plugin_manager: Arc<PluginManager>,
     verifier: Arc<VirusTotalVerifier>,
     virus_total_options: VirusTotalOptions,
@@ -265,10 +273,13 @@ impl EngineHost {
             }));
         }
         let etw_dns = EtwDnsWatcher::new(interceptor.shared_dns_cache());
+        let quality = load_quality_settings(&data_dir.join("quality.json"));
+        let ping_target = Arc::new(PingTargetState::new());
+        ping_target.apply_settings(&quality);
         let line_follower = LineFollower::new(rate_limiter.clone(), traffic_monitor.clone(), {
             let interceptor = interceptor.clone();
             move || interceptor.is_running()
-        });
+        }, ping_target.clone());
         let api_keys = Arc::new(ApiKeySettings::new(rest_options.clone()));
         let control_plane = Arc::new(ControlPlaneState::new());
         control_plane.set_api_keys(api_keys.clone());
@@ -300,6 +311,12 @@ impl EngineHost {
             pending_connection_events,
             reverse_dns: Arc::new(DnsResolver::new()),
             reverse_dns_queue: Mutex::new(None),
+            quality: RwLock::new(quality),
+            ping_target: ping_target.clone(),
+            latency_summary: Mutex::new(LatencySummary::default()),
+            latency_thread_started: AtomicBool::new(false),
+            speed_test_running: Arc::new(AtomicBool::new(false)),
+            speed_test_latest: Arc::new(Mutex::new(None)),
             plugin_manager,
             verifier,
             virus_total_options,
@@ -927,6 +944,179 @@ impl EngineHost {
             .spawn(move || maintenance_loop(weak, stats))
             .ok();
         *guard = handle;
+        drop(guard);
+        self.start_latency_monitor();
+    }
+
+    /// Starts the latency sampler once. It also checks the scheduled speed test; when tracking
+    /// is off it sends no pings.
+    fn start_latency_monitor(self: &Arc<Self>) {
+        if self.latency_thread_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let _ = std::thread::Builder::new()
+            .name("OpenNetLimit.Latency".to_string())
+            .spawn(move || {
+                let mut last_sample: Option<Instant> = None;
+                let mut last_success: Option<i64> = None;
+                let mut last_jitter: Option<i64> = None;
+                let mut recent_rtts: std::collections::VecDeque<i64> = std::collections::VecDeque::new();
+                let mut recent_results: std::collections::VecDeque<bool> = std::collections::VecDeque::new();
+                let mut last_schedule_check = Instant::now();
+                loop {
+                    let Some(host) = weak.upgrade() else { return };
+                    if host.stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let enabled = host.quality.read().latency_monitoring;
+                    let active = enabled && !host.paused.load(Ordering::SeqCst) && host.interceptor.is_running();
+                    let due = active && last_sample.is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(15));
+                    if due {
+                        last_sample = Some(Instant::now());
+                        let (target, rtt) = host.ping_target.ping(Duration::from_secs(1));
+                        let jitter = match (rtt, last_success) {
+                            (Some(now), Some(prev)) => Some((now - prev).abs()),
+                            _ => None,
+                        };
+                        if let Some(ms) = rtt {
+                            last_success = Some(ms);
+                            if jitter.is_some() {
+                                last_jitter = jitter;
+                            }
+                            recent_rtts.push_back(ms);
+                            if recent_rtts.len() > 12 {
+                                recent_rtts.pop_front();
+                            }
+                        }
+                        recent_results.push_back(rtt.is_some());
+                        if recent_results.len() > 12 {
+                            recent_results.pop_front();
+                        }
+                        let at = chrono::Utc::now();
+                        if let Some(db) = host.stats.lock().clone() {
+                            let _ = db.record_latency_sample(at, rtt, jitter);
+                        }
+                        let avg = if recent_rtts.is_empty() {
+                            None
+                        } else {
+                            Some(recent_rtts.iter().sum::<i64>() / recent_rtts.len() as i64)
+                        };
+                        let lost = recent_results.iter().filter(|ok| !**ok).count();
+                        let loss = (!recent_results.is_empty())
+                            .then(|| 100.0 * lost as f64 / recent_results.len() as f64);
+                        let summary = LatencySummary {
+                            last_rtt_ms: rtt,
+                            last_lost: rtt.is_none(),
+                            avg_rtt_ms: avg,
+                            jitter_ms: if rtt.is_some() { jitter.or(last_jitter) } else { last_jitter },
+                            loss_percent: loss,
+                            target: target.map(|ip| ip.to_string()),
+                            last_sample_at: Some(at),
+                        };
+                        *host.latency_summary.lock() = summary;
+                    }
+                    if last_schedule_check.elapsed() >= Duration::from_secs(30) {
+                        last_schedule_check = Instant::now();
+                        host.maybe_run_scheduled_speed_test();
+                    }
+                    drop(host);
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            });
+    }
+
+    fn quality_status(&self) -> QualityStatus {
+        let settings = self.quality.read().clone();
+        let latency = self.latency_summary.lock().clone();
+        let mut speed_tests = self
+            .stats
+            .lock()
+            .clone()
+            .and_then(|db| db.get_speed_tests(20).ok())
+            .unwrap_or_default();
+        if let Some(latest) = self.speed_test_latest.lock().clone() {
+            if speed_tests.first().map(|r| r.finished_at) != Some(latest.finished_at) {
+                speed_tests.insert(0, latest);
+                speed_tests.truncate(20);
+            }
+        }
+        QualityStatus {
+            settings,
+            effective_ping_target: Some(self.ping_target.display()),
+            latency,
+            speed_test_running: self.speed_test_running.load(Ordering::SeqCst),
+            speed_tests,
+        }
+    }
+
+    fn set_quality_settings(&self, change: QualitySettingsChange) -> Result<QualityStatus, BackendError> {
+        let current = self.quality.read().clone();
+        let next = change.apply_to(current).map_err(BackendError::invalid)?;
+        save_quality_settings(&self.data_dir.join("quality.json"), &next)
+            .map_err(|error| BackendError::unavailable(format!("couldn't save quality settings: {error}")))?;
+        self.ping_target.apply_settings(&next);
+        *self.quality.write() = next;
+        Ok(self.quality_status())
+    }
+
+    fn run_speed_test_now(&self) -> Result<bool, BackendError> {
+        if self.speed_test_running.swap(true, Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let base_url = self.quality.read().speed_test_base_url().to_string();
+        let ping_target = self.ping_target.clone();
+        let stats = self.stats.lock().clone();
+        let running = self.speed_test_running.clone();
+        let latest = self.speed_test_latest.clone();
+        let spawned = std::thread::Builder::new()
+            .name("OpenNetLimit.SpeedTest".to_string())
+            .spawn(move || {
+                let result = crate::speed_test::run_speed_test(&ping_target, &base_url);
+                if let Some(db) = stats {
+                    let _ = db.record_speed_test(&result);
+                }
+                *latest.lock() = Some(result);
+                running.store(false, Ordering::SeqCst);
+            });
+        if let Err(error) = spawned {
+            self.speed_test_running.store(false, Ordering::SeqCst);
+            return Err(BackendError::internal(format!("couldn't start the speed test: {error}")));
+        }
+        Ok(true)
+    }
+
+    /// Runs a scheduled speed test when due, skipping metered connections.
+    fn maybe_run_scheduled_speed_test(self: &Arc<Self>) {
+        let Some(interval) = self.quality.read().speed_test_schedule.interval_seconds() else {
+            return;
+        };
+        if self.speed_test_running.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.applied_network().is_some_and(|network| network.metered) {
+            return;
+        }
+        let now = chrono::Utc::now();
+        let latest = self.speed_test_latest.lock().clone();
+        let db_last = self
+            .stats
+            .lock()
+            .clone()
+            .and_then(|db| db.get_speed_tests(1).ok())
+            .and_then(|tests| tests.into_iter().next());
+        let last_finished = [latest, db_last]
+            .into_iter()
+            .flatten()
+            .map(|result| result.finished_at)
+            .max();
+        let due = match last_finished {
+            Some(last) => (now - last).num_seconds() >= interval,
+            None => (now - self.started_at).num_seconds() >= 60,
+        };
+        if due {
+            let _ = self.run_speed_test_now();
+        }
     }
 
     fn record_stats(&self) {
@@ -984,8 +1174,12 @@ impl EngineHost {
         if connections.is_empty() {
             return;
         }
+        let own_pid = std::process::id();
         let mut flows = Vec::with_capacity(connections.len());
         for connection in connections {
+            if connection.process_id == own_pid {
+                continue;
+            }
             let address = connection.flow_key.remote_address;
             let observed = self
                 .flows
@@ -1354,6 +1548,24 @@ fn describe_start_failure(error: &StartError) -> String {
     }
 }
 
+fn load_quality_settings(path: &std::path::Path) -> QualitySettings {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<QualitySettings>(&text) {
+            Ok(settings) => settings.normalized().unwrap_or_default(),
+            Err(_) => QualitySettings::default(),
+        },
+        Err(_) => QualitySettings::default(),
+    }
+}
+
+fn save_quality_settings(path: &std::path::Path, settings: &QualitySettings) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    std::fs::write(path, json).map_err(|e| e.to_string())
+}
+
 fn maintenance_loop(weak: Weak<EngineHost>, stats: Option<Arc<TrafficStatsDb>>) {
     let start = Instant::now();
     let mut last_quota = Instant::now();
@@ -1643,6 +1855,29 @@ impl ServiceBackend for EngineHost {
         stats
             .get_host_history(query.days, query.limit)
             .map_err(|e| BackendError::internal(e.to_string()))
+    }
+
+    fn quality(&self) -> QualityStatus {
+        self.quality_status()
+    }
+
+    fn set_quality(&self, change: QualitySettingsChange) -> Result<QualityStatus, BackendError> {
+        self.set_quality_settings(change)
+    }
+
+    fn latency_history(&self, hours: i32) -> Result<Vec<LatencyBucket>, BackendError> {
+        let stats = self
+            .stats
+            .lock()
+            .clone()
+            .ok_or_else(|| BackendError::unavailable("history unavailable"))?;
+        stats
+            .get_latency_buckets(hours)
+            .map_err(|e| BackendError::internal(e.to_string()))
+    }
+
+    fn run_speed_test(&self) -> Result<bool, BackendError> {
+        self.run_speed_test_now()
     }
 
     fn open_connections(&self, process_id: Option<u32>) -> Vec<OpenConnection> {
@@ -2886,6 +3121,53 @@ repeated_bytes_sent: 0,
     }
 
     #[test]
+    fn quality_settings_load_save_validate_and_update_the_ping_target() {
+        let dir = temp_dir("quality_host");
+        let host = EngineHost::with_admin(dir.clone(), true);
+        let status = host.quality_status();
+        assert!(!status.settings.latency_monitoring);
+        assert_eq!(status.effective_ping_target.as_deref(), Some("8.8.8.8 or 9.9.9.9"));
+        let updated = host
+            .set_quality_settings(QualitySettingsChange {
+                latency_monitoring: Some(true),
+                ping_target: Some(" 8.8.4.4 ".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(updated.settings.latency_monitoring);
+        assert_eq!(updated.settings.ping_target.as_deref(), Some("8.8.4.4"));
+        assert_eq!(host.ping_target.override_ip().unwrap().to_string(), "8.8.4.4");
+        assert_eq!(updated.effective_ping_target.as_deref(), Some("8.8.4.4"));
+        let saved = std::fs::read_to_string(dir.join("quality.json")).unwrap();
+        assert!(saved.contains("\"pingTarget\": \"8.8.4.4\""), "{saved}");
+        assert!(host
+            .set_quality_settings(QualitySettingsChange {
+                ping_target: Some("google.com".into()),
+                ..Default::default()
+            })
+            .is_err());
+        assert_eq!(host.quality_status().settings.ping_target.as_deref(), Some("8.8.4.4"));
+        let cleared = host
+            .set_quality_settings(QualitySettingsChange {
+                ping_target: Some(String::new()),
+                speed_test_base_url: Some("ftp://bad".into()),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(cleared.message.contains("http:// or https://"), "{}", cleared.message);
+        let cleared = host
+            .set_quality_settings(QualitySettingsChange {
+                ping_target: Some("".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(cleared.settings.ping_target, None);
+        assert_eq!(host.ping_target.override_ip(), None);
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn follow_line_is_carried_by_global_and_profile_limits_and_reported() {
         let dir = temp_dir("follow_line_host");
         let host = EngineHost::with_admin(dir.clone(), true);
@@ -2901,7 +3183,7 @@ repeated_bytes_sent: 0,
         let saved = std::fs::read_to_string(dir.join("pc-limit.json")).unwrap();
         assert!(saved.contains("\"followLine\": true"), "{saved}");
         let status = host.diagnostics().following_line.expect("following the line");
-        assert_eq!(status.ping_server, "1.1.1.1");
+        assert_eq!(status.ping_server, "8.8.8.8 or 9.9.9.9");
         assert_eq!(status.download_bytes_per_second, 1_000_000);
         assert_eq!(status.upload_bytes_per_second, 0);
 

@@ -7,7 +7,7 @@ pub mod token_bucket;
 
 pub use fair_share::FairShare;
 pub use host_programs::HostPrograms;
-pub use line_follower::{LineFollower, PING_SERVER};
+pub use line_follower::LineFollower;
 pub use pc_limit_scope::PcLimitScope;
 pub use rate_limiter::ProcessRateLimiter;
 pub use token_bucket::TokenBucket;

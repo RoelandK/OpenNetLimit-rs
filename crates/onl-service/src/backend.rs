@@ -17,10 +17,10 @@ use onl_core::models::{
     AskAnswer, AskChoice, AskStatus, AutoPauseConfig, BandwidthAlertEvent, BandwidthAlertRule,
     BandwidthRule, ConnectionHistoryEvent, ConnectionHistoryQuery, GeoIpInfo, GeoIpStatus,
     HistoryRetention, HistoryRetentionChange, HistoryRetentionStatus, HostHistoryQuery,
-    HostUsageEntry, MeteredNetworks, NetworkState, OpenConnection, PcLimitSuggestion,
+    HostUsageEntry, LatencyBucket, MeteredNetworks, NetworkState, OpenConnection, PcLimitSuggestion,
     PluginManifest, ProcessTrafficInfo, ProcessVerificationInfo, ProcessVerificationStatus,
-    ProfileChoice, ProfileChooser, ProfilesSnapshot, ProfilesState, ProfileTriggers, RestoreResult, TrafficSnapshot,
-    WholePcLimit, WholePcLimitChange,
+    ProfileChoice, ProfileChooser, ProfilesSnapshot, ProfilesState, ProfileTriggers, QualitySettingsChange,
+    QualityStatus, RestoreResult, TrafficSnapshot, WholePcLimit, WholePcLimitChange,
 };
 use onl_engine::monitoring::ConnectionLogEntry;
 use onl_engine::rules::QuotaState;
@@ -397,6 +397,20 @@ pub trait ServiceBackend: Send + Sync {
         Err(BackendError::unavailable("engine control unavailable"))
     }
 
+    // ---- Connection quality and speed test ----
+    fn quality(&self) -> QualityStatus {
+        QualityStatus::default()
+    }
+    fn set_quality(&self, _change: QualitySettingsChange) -> Result<QualityStatus, BackendError> {
+        Err(BackendError::unavailable("quality settings unavailable"))
+    }
+    fn latency_history(&self, _hours: i32) -> Result<Vec<LatencyBucket>, BackendError> {
+        Ok(Vec::new())
+    }
+    fn run_speed_test(&self) -> Result<bool, BackendError> {
+        Err(BackendError::unavailable("speed test unavailable"))
+    }
+
     /// Why changes to rules, alerts and the whole-PC limit are refused, or `None`.
     fn changes_refused(&self) -> Option<String> {
         None
@@ -431,6 +445,25 @@ pub trait ServiceBackend: Send + Sync {
             "HOSTS" => {
                 let query = parse_host_history_query(payload).map_err(BackendError::invalid)?;
                 to_json(&self.host_history(query)?)
+            }
+            "QUALITY" => to_json(&self.quality()),
+            "SET_QUALITY" => {
+                let change: QualitySettingsChange = serde_json::from_str(payload.trim())
+                    .map_err(|e| BackendError::invalid(format!("invalid quality settings: {e}")))?;
+                if change.is_empty() {
+                    return Err(BackendError::invalid(
+                        "give at least one of latencyMonitoring, pingTarget, speedTestSchedule or speedTestBaseUrl",
+                    ));
+                }
+                to_json(&self.set_quality(change)?)
+            }
+            "LATENCY_HISTORY" => {
+                let hours = parse_latency_hours(payload).map_err(BackendError::invalid)?;
+                to_json(&self.latency_history(hours)?)
+            }
+            "RUN_SPEED_TEST" => {
+                let started = self.run_speed_test()?;
+                to_json(&serde_json::json!({ "started": started }))
             }
             "EXPORT_RULES" => {
                 let exported = self.export_rules()?;
@@ -1111,6 +1144,24 @@ pub(crate) fn parse_host_history_query(payload: &str) -> Result<HostHistoryQuery
         return Ok(HostHistoryQuery { days, ..Default::default() }.normalized());
     }
     Err("host history query must be JSON or a number of days".to_string())
+}
+
+/// Parses a `LATENCY_HISTORY` payload: empty or a number of hours, or `{"hours": N}`.
+pub(crate) fn parse_latency_hours(payload: &str) -> Result<i32, String> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return Ok(24);
+    }
+    if trimmed.starts_with('{') {
+        let value: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("latency query isn't valid JSON: {e}"))?;
+        let hours = value.get("hours").and_then(|v| v.as_i64()).unwrap_or(24);
+        return Ok(hours.clamp(1, 24 * 365) as i32);
+    }
+    let hours = trimmed
+        .parse::<i32>()
+        .map_err(|_| "hours must be a number from 1 to 8760".to_string())?;
+    Ok(hours.clamp(1, 24 * 365))
 }
 
 /// Parses `{"enabled": bool}` with field names in any case (as `AskModeRequest` uses AnyCase).

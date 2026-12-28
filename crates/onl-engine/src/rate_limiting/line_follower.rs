@@ -1,18 +1,15 @@
 use super::ProcessRateLimiter;
-use crate::monitoring::TrafficMonitor;
-use onl_core::models::{LineFollowing, WholePcLimit};
+use crate::monitoring::{PingTargetState, TrafficMonitor};
+use onl_core::models::{LineFollowing, WholePcLimit, AUTO_PING_CANDIDATES};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Where the pings go: Cloudflare's public DNS server, which answers from a place near most lines.
-pub const PING_SERVER: &str = "1.1.1.1";
-
 /// Puts the whole-PC limit in force. One set to follow the line is lowered while round trips take
 /// longer than they do on the quiet line, which means the line is slower than the limit and data
-/// waits in front of it, and raised again after, never past what the user set. It pings
-/// [`PING_SERVER`] for that, and only for a limit that follows the line.
+/// waits in front of it, and raised again after, never past what the user set. It pings the shared
+/// target for that, and only for a limit that follows the line.
 pub struct LineFollower {
     core: Arc<Core>,
 }
@@ -24,6 +21,8 @@ struct Core {
     holding: Box<dyn Fn() -> bool + Send + Sync>,
     /// One round trip in milliseconds, or None when nothing came back.
     ping: Box<dyn Fn() -> Option<i64> + Send + Sync>,
+    /// What the status reports as the ping target.
+    status_target: Box<dyn Fn() -> String + Send + Sync>,
     /// Waits between two looks; false stops the run (tests move their clock instead).
     delay: Box<dyn Fn(Duration) -> bool + Send + Sync>,
     /// Milliseconds on a monotonic clock.
@@ -38,17 +37,21 @@ struct State {
 }
 
 impl LineFollower {
-    /// The service's follower, pinging [`PING_SERVER`] and waiting between looks in real time.
+    /// The service's follower, pinging the shared target and waiting between looks in real time.
     pub fn new(
         limiter: ProcessRateLimiter,
         monitor: Arc<TrafficMonitor>,
         holding: impl Fn() -> bool + Send + Sync + 'static,
+        target: Arc<PingTargetState>,
     ) -> Self {
-        Self::with_fns(
+        let ping_target = target.clone();
+        let status_target = target;
+        Self::with_fns_and_status(
             limiter,
             monitor,
             holding,
-            default_ping,
+            move || ping_target.ping(Duration::from_millis(LOST_MS as u64)).1,
+            move || status_target.display(),
             default_delay,
             crate::clock::monotonic_ms,
         )
@@ -63,12 +66,33 @@ impl LineFollower {
         delay: impl Fn(Duration) -> bool + Send + Sync + 'static,
         tick_ms: impl Fn() -> i64 + Send + Sync + 'static,
     ) -> Self {
+        Self::with_fns_and_status(
+            limiter,
+            monitor,
+            holding,
+            ping,
+            || AUTO_PING_CANDIDATES.join(" or "),
+            delay,
+            tick_ms,
+        )
+    }
+
+    fn with_fns_and_status(
+        limiter: ProcessRateLimiter,
+        monitor: Arc<TrafficMonitor>,
+        holding: impl Fn() -> bool + Send + Sync + 'static,
+        ping: impl Fn() -> Option<i64> + Send + Sync + 'static,
+        status_target: impl Fn() -> String + Send + Sync + 'static,
+        delay: impl Fn(Duration) -> bool + Send + Sync + 'static,
+        tick_ms: impl Fn() -> i64 + Send + Sync + 'static,
+    ) -> Self {
         Self {
             core: Arc::new(Core {
                 limiter,
                 monitor,
                 holding: Box::new(holding),
                 ping: Box::new(ping),
+                status_target: Box::new(status_target),
                 delay: Box::new(delay),
                 tick_ms: Box::new(tick_ms),
                 state: Mutex::new(State {
@@ -94,7 +118,7 @@ impl LineFollower {
         }
         let now = self.core.limiter.pc_limit()?;
         Some(LineFollowing {
-            ping_server: PING_SERVER.to_string(),
+            ping_server: (self.core.status_target)(),
             download_bytes_per_second: now.download_bytes_per_second,
             upload_bytes_per_second: now.upload_bytes_per_second,
         })
@@ -319,66 +343,6 @@ impl Direction {
 fn default_delay(delay: Duration) -> bool {
     std::thread::sleep(delay);
     true
-}
-
-fn default_ping() -> Option<i64> {
-    ping_server(Duration::from_millis(LOST_MS as u64))
-}
-
-#[cfg(windows)]
-fn ping_server(timeout: Duration) -> Option<i64> {
-    use std::ffi::c_void;
-    #[link(name = "iphlpapi")]
-    extern "system" {
-        fn IcmpCreateFile() -> *mut c_void;
-        fn IcmpCloseHandle(handle: *mut c_void) -> i32;
-        fn IcmpSendEcho(
-            handle: *mut c_void,
-            destination: u32,
-            request_data: *const c_void,
-            request_size: u16,
-            request_options: *mut c_void,
-            reply_buffer: *mut c_void,
-            reply_size: u32,
-            timeout: u32,
-        ) -> u32;
-    }
-    // 1.1.1.1 has the same bytes in either order; keep the network-order form.
-    let destination = u32::from_be_bytes([1, 1, 1, 1]);
-    let payload = [0u8; 32];
-    let mut reply = [0u8; 128];
-    // SAFETY: buffers live for the call; handle closed before returning.
-    unsafe {
-        let handle = IcmpCreateFile();
-        if handle.is_null() || handle as usize == usize::MAX {
-            return None;
-        }
-        let replied = IcmpSendEcho(
-            handle,
-            destination,
-            payload.as_ptr() as *const c_void,
-            payload.len() as u16,
-            std::ptr::null_mut(),
-            reply.as_mut_ptr() as *mut c_void,
-            reply.len() as u32,
-            timeout.as_millis().min(u32::MAX as u128) as u32,
-        );
-        IcmpCloseHandle(handle);
-        if replied == 0 {
-            return None;
-        }
-        let status = u32::from_ne_bytes(reply[0..4].try_into().ok()?);
-        if status != 0 {
-            return None;
-        }
-        let rtt = u32::from_ne_bytes(reply[8..12].try_into().ok()?);
-        Some(rtt as i64)
-    }
-}
-
-#[cfg(not(windows))]
-fn ping_server(_timeout: Duration) -> Option<i64> {
-    None
 }
 
 #[cfg(test)]

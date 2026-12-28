@@ -36,6 +36,9 @@ pub const READ_COMMANDS: &[&str] = &[
     "PORTS",
     "CONNECTION_HISTORY",
     "HOSTS",
+    "QUALITY",
+    "LATENCY_HISTORY",
+    "RUN_SPEED_TEST",
 ];
 
 pub const WRITE_COMMANDS: &[&str] = &[
@@ -61,6 +64,7 @@ pub const WRITE_COMMANDS: &[&str] = &[
     "CREATE_API_KEY",
     "REVOKE_API_KEY",
     "SET_HISTORY",
+    "SET_QUALITY",
     "RESTORE",
     "PREVIEW_RESTORE",
     "CLOSE_CONNECTION",

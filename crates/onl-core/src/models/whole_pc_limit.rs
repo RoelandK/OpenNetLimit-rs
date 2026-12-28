@@ -89,7 +89,7 @@ pub struct LineFollowing {
 impl Default for LineFollowing {
     fn default() -> Self {
         Self {
-            ping_server: "1.1.1.1".to_string(),
+            ping_server: "8.8.8.8 or 9.9.9.9".to_string(),
             download_bytes_per_second: 0,
             upload_bytes_per_second: 0,
         }
@@ -344,12 +344,12 @@ mod tests {
         assert!(!WholePcLimit::parse(r#"{"downloadBytesPerSecond":1000,"followLine":"yes"}"#).is_ok());
 
         let status = LineFollowing {
-            ping_server: "1.1.1.1".into(),
+            ping_server: "8.8.8.8 or 9.9.9.9".into(),
             download_bytes_per_second: 900,
             upload_bytes_per_second: 100,
         };
         let json = serde_json::to_value(status).unwrap();
-        assert_eq!(json["pingServer"], "1.1.1.1");
+        assert_eq!(json["pingServer"], "8.8.8.8 or 9.9.9.9");
         assert_eq!(json["downloadBytesPerSecond"], 900);
         assert_eq!(json["uploadBytesPerSecond"], 100);
     }

@@ -7,6 +7,7 @@ pub mod history_tab;
 pub mod port_lookup_ui;
 pub mod power_watch_ui;
 pub mod profiles_ui;
+pub mod quality_ui;
 pub mod realtime;
 pub mod rules_tab;
 pub mod service_settings_ui;

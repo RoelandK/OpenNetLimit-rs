@@ -76,17 +76,31 @@ Commands:
     [--upload <speed>]              cap. Apps with their own limit stay under it
     [--include-lan]                 Count the local network too
     [--follow-line]                 Lower the cap while the line is slower than
-                                  it. While it's on, the service pings 1.1.1.1
+                                  it. While it's on, the service pings the
+                                  configured quality target (automatic: 8.8.8.8
+                                  or 9.9.9.9; change it with `onl quality set`)
   pc-limit off                   Turn the whole-PC limit off
   pc-limit suggest                Show the highest speeds seen and 90% of them, a
                                   good place to start a limit
-  pc-limit check                  Measure the round trip to 1.1.1.1 with the line
-                                  quiet, then during a download you start
+  pc-limit check                  Measure the round trip to the configured quality
+                                  target with the line quiet, then during a
+                                  download you start
 
   history                         Show how long traffic history is kept
   history set                     Change it. A time left out stays as it is
     [--hourly <days>]               Hour by hour, 30 to 365 days
     [--daily <days>|keep]           Daily totals, 90 days or more, or for good
+
+  quality                         Show connection quality settings, live latency
+                                  and recent speed tests
+  quality set                     Change them (Administrator terminal)
+    [--ping on|off]                 Track latency (off by default)
+    [--target <ip>|auto]            One IPv4 or IPv6 address, or auto (8.8.8.8
+                                    then 9.9.9.9). Used by follow-line and checks
+    [--speedtest off|6h|daily]      Scheduled speed tests (skip metered networks)
+    [--speedtest-url <url>|default] http(s) base URL instead of Cloudflare
+  speedtest [--json]              Run a speed test now (about 25 MB download and
+                                  10 MB upload) and print the result
 
   rules list                      List all bandwidth rules
   rules add --process <name>      Add a bandwidth rule
@@ -387,6 +401,8 @@ impl<'a> App<'a> {
             "profile" | "profiles" => self.handle_profiles(&args[1..]),
             "pc-limit" => self.handle_pc_limit(&args[1..]),
             "history" => self.handle_history(&args[1..]),
+            "quality" => self.handle_quality(&args[1..]),
+            "speedtest" => self.run_speed_test(&args[1..]),
             "data" => self.run_data(&args[1..]),
             "api-key" => self.run_api_key(&args[1..]),
             "virustotal-key" => self.run_virustotal_key(&args[1..]),
@@ -1105,10 +1121,23 @@ impl<'a> App<'a> {
             self.error("Error: this measures the PC it runs on, so run it on the PC with the service.");
             return Ok(1);
         }
+        let configured_target = match self.send_with_pipe_fallback(HttpMethod::Get, "/api/v1/quality", None) {
+            Ok((true, body)) => serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("settings")
+                        .and_then(|settings| settings.get("pingTarget"))
+                        .and_then(|target| target.as_str())
+                        .map(str::to_string)
+                }),
+            _ => None,
+        }
+        .and_then(|text| text.parse::<std::net::IpAddr>().ok());
         let _ = writeln!(
             self.console.stderr,
-            "This sends small pings to {} (Cloudflare) while it runs.",
-            roundtrip::SERVER
+            "This sends small pings to {} while it runs.",
+            roundtrip::target_description(configured_target)
         );
         let backend = self.backend;
         let base_url = self.base_url.clone();
@@ -1144,7 +1173,7 @@ impl<'a> App<'a> {
                 .or_else(|| value.get("totalDownloadBytesPerSecond").and_then(|v| v.as_i64()))
                 .unwrap_or(0)
         };
-        let ping = roundtrip::ping_server;
+        let ping = move || roundtrip::ping(configured_target);
         let mut delay = || std::thread::sleep(Duration::from_millis(500));
         let report = {
             let mut check = roundtrip::Check {
@@ -1465,6 +1494,162 @@ impl<'a> App<'a> {
         }
         let console = &mut *self.console;
         Ok(change_outcome(succeeded, &reply, &mut *console.stderr))
+    }
+
+    // ---- connection quality and speed test ----
+
+    fn handle_quality(&mut self, args: &[String]) -> CliResult {
+        if args.is_empty() || args[0].eq_ignore_ascii_case("show") {
+            return self.get_json("/api/v1/quality");
+        }
+        if !args[0].eq_ignore_ascii_case("set") {
+            return Ok(self.no_such_command(&format!("quality {}", args[0])));
+        }
+        let options = match commands::parse_options(
+            &args[1..],
+            &["--ping", "--target", "--speedtest", "--speedtest-url"],
+            &[],
+            &[],
+            0,
+        ) {
+            Ok(options) => options,
+            Err(message) => {
+                self.error(&message);
+                return Ok(1);
+            }
+        };
+        let mut body = serde_json::Map::new();
+        if let Some(value) = options.value("--ping") {
+            let on = match value.trim().to_ascii_lowercase().as_str() {
+                "on" | "true" | "1" | "yes" => true,
+                "off" | "false" | "0" | "no" => false,
+                _ => {
+                    self.error("Error: --ping takes on or off");
+                    return Ok(1);
+                }
+            };
+            body.insert("latencyMonitoring".into(), Value::from(on));
+        }
+        if let Some(value) = options.value("--target") {
+            match onl_core::models::normalize_ping_target(value) {
+                Ok(target) => {
+                    body.insert("pingTarget".into(), Value::from(target.unwrap_or_default()));
+                }
+                Err(message) => {
+                    self.error(&format!("Error: --target: {message}"));
+                    return Ok(1);
+                }
+            }
+        }
+        if let Some(value) = options.value("--speedtest") {
+            let schedule = match value.trim().to_ascii_lowercase().as_str() {
+                "off" | "never" => onl_core::models::SpeedTestSchedule::Off,
+                "6h" | "every6hours" => onl_core::models::SpeedTestSchedule::Every6Hours,
+                "daily" | "day" => onl_core::models::SpeedTestSchedule::Daily,
+                _ => {
+                    self.error("Error: --speedtest takes off, 6h or daily");
+                    return Ok(1);
+                }
+            };
+            body.insert(
+                "speedTestSchedule".into(),
+                serde_json::to_value(schedule).unwrap_or(Value::Null),
+            );
+        }
+        if let Some(value) = options.value("--speedtest-url") {
+            let value = if value.trim().eq_ignore_ascii_case("default")
+                || value.trim().eq_ignore_ascii_case("cloudflare")
+            {
+                ""
+            } else {
+                value
+            };
+            match onl_core::models::normalize_speed_test_base_url(value) {
+                Ok(url) => {
+                    body.insert("speedTestBaseUrl".into(), Value::from(url.unwrap_or_default()));
+                }
+                Err(message) => {
+                    self.error(&format!("Error: --speedtest-url: {message}"));
+                    return Ok(1);
+                }
+            }
+        }
+        if body.is_empty() {
+            self.error("Error: give at least one of --ping, --target, --speedtest or --speedtest-url");
+            return Ok(1);
+        }
+        self.put_json("/api/v1/quality", Value::Object(body).to_string())
+    }
+
+    fn run_speed_test(&mut self, args: &[String]) -> CliResult {
+        let options = match commands::parse_options(args, &[], &[], &["--json"], 0) {
+            Ok(options) => options,
+            Err(message) => {
+                self.error(&message);
+                return Ok(1);
+            }
+        };
+        let as_json = options.has("--json");
+        let _ = writeln!(
+            self.console.stderr,
+            "Speed test started. This uses about 25 MB download and 10 MB upload."
+        );
+        let (started_ok, reply) = self.send_with_pipe_fallback(
+            HttpMethod::Post,
+            "/api/v1/speedtest",
+            Some(""),
+        )?;
+        if !started_ok {
+            self.print_formatted(&reply);
+            let console = &mut *self.console;
+            return Ok(change_outcome(false, &reply, &mut *console.stderr));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(75);
+        loop {
+            let (ok, body) = self.send_with_pipe_fallback(HttpMethod::Get, "/api/v1/quality", None)?;
+            if !ok {
+                self.print_formatted(&body);
+                let console = &mut *self.console;
+                return Ok(change_outcome(false, &body, &mut *console.stderr));
+            }
+            let Ok(value) = serde_json::from_str::<Value>(&body) else {
+                self.print_formatted(&body);
+                return Ok(1);
+            };
+            let running = value
+                .get("speedTestRunning")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !running {
+                let Some(result) = value
+                    .get("speedTests")
+                    .and_then(|v| v.as_array())
+                    .and_then(|tests| tests.first())
+                    .cloned()
+                else {
+                    self.error("Error: the speed test finished without a result");
+                    return Ok(1);
+                };
+                if as_json {
+                    self.print_formatted(&serde_json::to_string(&result).unwrap_or_else(|_| "{}".into()));
+                    return Ok(0);
+                }
+                let lines = speed_test_summary(&result);
+                for line in &lines.0 {
+                    let _ = writeln!(self.console.stdout, "{line}");
+                }
+                if let Some(error) = lines.1 {
+                    self.error(&format!("Error: {error}"));
+                    return Ok(1);
+                }
+                return Ok(0);
+            }
+            if std::time::Instant::now() >= deadline {
+                self.error("Error: the speed test didn't finish in 75 seconds");
+                return Ok(1);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
     }
 
     // ---- data remove ----
@@ -1988,6 +2173,40 @@ pub fn resume_outcome(status_json: &str, error: &mut dyn Write) -> i32 {
     );
     let _ = writeln!(error, "{}", line.trim_end());
     1
+}
+
+/// Lines to print for one speed test result, and its error message when it failed.
+fn speed_test_summary(result: &Value) -> (Vec<String>, Option<String>) {
+    let text = |key: &str| result.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let number = |key: &str| result.get(key).and_then(|v| v.as_i64()).unwrap_or(0);
+    let mbps = |bytes_per_second: i64| bytes_per_second as f64 * 8.0 / 1_000_000.0;
+    let mut lines = Vec::new();
+    let error = result
+        .get("error")
+        .and_then(|v| v.as_str())
+        .filter(|e| !e.is_empty())
+        .map(str::to_string);
+    let ping = result.get("pingMs").and_then(|v| v.as_i64());
+    let jitter = result.get("jitterMs").and_then(|v| v.as_i64());
+    let mut header = format!("Server: {}", text("server"));
+    if let Some(ping) = ping {
+        header.push_str(&format!(", ping {ping} ms"));
+        if let Some(jitter) = jitter {
+            header.push_str(&format!(" (jitter {jitter} ms)"));
+        }
+    }
+    lines.push(header);
+    lines.push(format!(
+        "Download: {:.1} Mbps ({:.2} MB/s)",
+        mbps(number("downloadBytesPerSecond")),
+        number("downloadBytesPerSecond") as f64 / 1_048_576.0
+    ));
+    lines.push(format!(
+        "Upload: {:.1} Mbps ({:.2} MB/s)",
+        mbps(number("uploadBytesPerSecond")),
+        number("uploadBytesPerSecond") as f64 / 1_048_576.0
+    ));
+    (lines, error)
 }
 
 fn with_query(base: &str, params: &[(&str, String)]) -> String {
@@ -3879,6 +4098,63 @@ mod tests {
             assert!(r.err.contains("whole number above 0"), "{args:?}: {}", r.err);
             assert_eq!(r.backend.http_count(), 0, "{args:?}");
         }
+    }
+
+    #[test]
+    fn quality_set_validates_target_and_builds_the_change_body() {
+        let r = run(
+            &["quality", "set", "--ping", "on", "--target", " 8.8.4.4 ", "--speedtest", "6h", "--speedtest-url", "https://speed.example.com/"],
+            MockBackend::ok("{}"),
+        );
+        assert_eq!(r.code, 0, "{}", r.err);
+        let calls = r.backend.http_calls.borrow();
+        assert_eq!(calls[0].1, "http://127.0.0.1:47719/api/v1/quality");
+        let body: Value = serde_json::from_str(calls[0].3.as_deref().unwrap()).unwrap();
+        assert_eq!(body["latencyMonitoring"], true);
+        assert_eq!(body["pingTarget"], "8.8.4.4");
+        assert_eq!(body["speedTestSchedule"], "every6Hours");
+        assert_eq!(body["speedTestBaseUrl"], "https://speed.example.com");
+
+        let r = run(&["quality", "set", "--target", "auto", "--speedtest-url", "default"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 0, "{}", r.err);
+        let body: Value = serde_json::from_str(r.backend.http_calls.borrow()[0].3.as_deref().unwrap()).unwrap();
+        assert_eq!(body["pingTarget"], "");
+        assert_eq!(body["speedTestBaseUrl"], "");
+
+        for (args, expected) in [
+            (vec!["quality", "set", "--target", "google.com"], "Enter one IP address"),
+            (vec!["quality", "set", "--target", "8.8.8.8:53"], "Enter one IP address"),
+            (vec!["quality", "set", "--speedtest-url", "ftp://x"], "http:// or https://"),
+            (vec!["quality", "set"], "give at least one"),
+            (vec!["quality", "set", "--ping", "maybe"], "--ping takes on or off"),
+            (vec!["quality", "set", "--speedtest", "hourly"], "off, 6h or daily"),
+        ] {
+            let r = run(&args, MockBackend::ok("{}"));
+            assert_eq!(r.code, 1, "{args:?}");
+            assert!(r.err.contains(expected), "{args:?}: {}", r.err);
+            assert_eq!(r.backend.http_count(), 0, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn speed_test_result_summary_lists_rates_ping_and_errors() {
+        let ok = serde_json::json!({
+            "downloadBytesPerSecond": 12_500_000,
+            "uploadBytesPerSecond": 2_500_000,
+            "pingMs": 12,
+            "jitterMs": 2,
+            "server": "https://speed.cloudflare.com",
+            "error": null
+        });
+        let (lines, error) = speed_test_summary(&ok);
+        assert_eq!(error, None);
+        assert_eq!(lines[0], "Server: https://speed.cloudflare.com, ping 12 ms (jitter 2 ms)");
+        assert_eq!(lines[1], "Download: 100.0 Mbps (11.92 MB/s)");
+        assert_eq!(lines[2], "Upload: 20.0 Mbps (2.38 MB/s)");
+
+        let failed = serde_json::json!({"server": "x", "error": "Download failed: offline"});
+        let (_, error) = speed_test_summary(&failed);
+        assert_eq!(error.as_deref(), Some("Download failed: offline"));
     }
 
     #[test]

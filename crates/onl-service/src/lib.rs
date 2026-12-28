@@ -18,6 +18,7 @@ pub mod logging;
 pub mod paths;
 pub mod plugins;
 pub mod security;
+pub mod speed_test;
 pub mod storage;
 pub mod sys_admin;
 pub mod util;

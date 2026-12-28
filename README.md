@@ -69,6 +69,13 @@ on first run.
   connection decisions (7 days) with search, filters, copy and refresh, and its Hosts view groups
   open-flow traffic by host/domain with each app's share. The app also notifies when a limit stays
   exceeded for 10 seconds.
+- **Connection quality and speed test**: optional latency tracking (off by default) pings the
+  chosen target (automatic 8.8.8.8 then 9.9.9.9, or one IPv4/IPv6 address), stores minute buckets
+  for the History chart and shows live ping, jitter and loss. The same target is shared with
+  follow-line PC limits and `onl pc-limit check`. A built-in speed test uses Cloudflare (or a
+  custom http(s) base URL), reports download, upload, ping and jitter, runs on demand or every 6
+  hours/daily (scheduled runs skip metered connections), and the service's own traffic is exempt
+  from rules, whole-PC accounting and statistics.
 - **Quotas and alerts**: daily, weekly or monthly data caps with a reset day, Throttle / Block /
   Warn only, active-hours counting and a forecast of whether the cap will last; speed-threshold
   alerts with cooldowns.
@@ -150,6 +157,10 @@ Unique to this Rust port (not in any C# OpenNetLimit version):
 - **Connection and host history** - persisted connection decisions (7 days) and host traffic totals
   with per-app breakdown; searchable in the Connection log tab and available through the CLI, REST
   API and MCP tools.
+- **Connection quality and speed test** - latency tracking (off by default) with a strict IPv4/IPv6
+  or automatic ping target shared by follow-line and `onl pc-limit check`, a latency chart in the
+  History tab, and a Cloudflare or custom speed test (about 25 MB down and 10 MB up) on demand or
+  every 6 hours/daily, skipped on metered connections.
 - **Port lookup** - *Port lookup* on the Connection log tab shows which process owns each local TCP
   or UDP socket, with search by port, process, PID or address. The CLI has `onl ports [PORT]` and
   the REST API has `GET /api/v1/ports?port=443`; `PORTS [PORT]` works over the local pipe too.
@@ -200,7 +211,7 @@ Requirements: Windows 10/11 x64, stable Rust and a C compiler for the bundled SQ
 MinGW-w64 gcc; the original port was developed with `x86_64-pc-windows-gnu` and MinGW in `PATH`).
 
 ```powershell
-cargo test --workspace          # 1138 tests
+cargo test --workspace          # 1150 tests
 cargo build --release --workspace
 ./scripts/build-release.ps1     # assembles .\dist and downloads WinDivert 2.2.2 x64
 ./scripts/build-installer.ps1   # optional: compiles OpenNetLimit-RS-<version>-setup.exe (Inno Setup 6.3+)
@@ -236,7 +247,7 @@ It walks the tabs, saves `realtime.png`, `rules.png`, `history.png`, `settings.p
 
 ## Tests
 
-1138 tests pass with `cargo test --workspace`: rule matching and validation, token buckets / fair
+1150 tests pass with `cargo test --workspace`: rule matching and validation, token buckets / fair
 share / shared app limits / whole-PC limits, scope-split traffic accounting, follow-line
 adaptation, quota periods, reset days, forecasts and persistence, Ask mode with publisher
 verification, process families, TLS ClientHello parsing, flow tracking with clock-rollback-safe

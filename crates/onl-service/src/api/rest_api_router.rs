@@ -14,7 +14,8 @@ use crate::util::{
 use onl_core::ipc::{CONNECTION_NOT_OPEN, RULE_NOT_FOUND};
 use onl_core::models::{
     AutoPauseConfig, BandwidthAlertRule, BandwidthRule, ConnectionHistoryQuery, HistoryRetentionChange,
-    HostHistoryQuery, MeteredNetworks, OpenConnection, WholePcLimit, WholePcLimitChange,
+    HostHistoryQuery, MeteredNetworks, OpenConnection, QualitySettingsChange, WholePcLimit,
+    WholePcLimitChange,
 };
 use onl_core::normalize_process_name;
 use std::collections::HashMap;
@@ -210,6 +211,17 @@ impl RestApiRouter {
             ("GET", "/api/v1/connections/open") => return self.get_open_connections(&query),
             ("GET", "/api/v1/ports") => return self.get_ports(&query),
             ("GET", "/api/v1/hosts") => return self.get_hosts(&query),
+            ("GET", "/api/v1/quality") => {
+                return RestApiResponse::json(200, &self.backend.quality());
+            }
+            ("PUT", "/api/v1/quality") => return self.set_quality(&request.body),
+            ("GET", "/api/v1/quality/latency") => return self.get_latency_history(&query),
+            ("POST", "/api/v1/speedtest") => {
+                return match self.backend.run_speed_test() {
+                    Ok(started) => RestApiResponse::json(200, &serde_json::json!({ "started": started })),
+                    Err(e) => error_response(e),
+                };
+            }
             ("POST", "/api/v1/connections/close") => return self.close_connection(&request.body),
             ("GET", "/api/v1/history") => {
                 return RestApiResponse::json(200, &self.backend.history_retention());
@@ -512,6 +524,31 @@ impl RestApiRouter {
         .normalized();
         match self.backend.connection_history(history_query) {
             Ok(events) => RestApiResponse::json(200, &events),
+            Err(e) => error_response(e),
+        }
+    }
+
+    fn set_quality(&self, body: &str) -> RestApiResponse {
+        let change: QualitySettingsChange = match serde_json::from_str(body.trim()) {
+            Ok(change) => change,
+            Err(e) => return RestApiResponse::error(400, format!("invalid quality settings: {e}")),
+        };
+        if change.is_empty() {
+            return RestApiResponse::error(
+                400,
+                "give at least one of latencyMonitoring, pingTarget, speedTestSchedule or speedTestBaseUrl",
+            );
+        }
+        match self.backend.set_quality(change) {
+            Ok(status) => RestApiResponse::json(200, &status),
+            Err(e) => error_response(e),
+        }
+    }
+
+    fn get_latency_history(&self, query: &HashMap<String, String>) -> RestApiResponse {
+        let hours = query_int(query, "hours", 24, 1, 24 * 365);
+        match self.backend.latency_history(hours) {
+            Ok(buckets) => RestApiResponse::json(200, &buckets),
             Err(e) => error_response(e),
         }
     }

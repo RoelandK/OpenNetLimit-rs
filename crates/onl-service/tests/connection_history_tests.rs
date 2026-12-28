@@ -190,6 +190,61 @@ fn flows_upsert_into_host_history_with_app_breakdown_and_purge() {
 }
 
 #[test]
+fn latency_samples_aggregate_into_minutes_and_speed_tests_round_trip() {
+    let tmp = TempDir::new("quality_db");
+    let clock = Arc::new(Mutex::new(now()));
+    let clock_for_db = clock.clone();
+    let db = TrafficStatsDb::with_clock(tmp.0.join("traffic.db"), Box::new(move || *clock_for_db.lock())).unwrap();
+
+    let first = Utc.with_ymd_and_hms(2026, 12, 28, 12, 0, 5).unwrap();
+    db.record_latency_sample(first, Some(10), None).unwrap();
+    db.record_latency_sample(first + Duration::seconds(15), Some(20), Some(10)).unwrap();
+    db.record_latency_sample(first + Duration::seconds(30), None, None).unwrap();
+    let next_minute = first + Duration::minutes(1);
+    db.record_latency_sample(next_minute, Some(30), Some(10)).unwrap();
+
+    let buckets = db.get_latency_buckets(24).unwrap();
+    assert_eq!(buckets.len(), 2);
+    assert_eq!(buckets[0].minute_utc, "2026-12-28T12:00");
+    assert_eq!(buckets[0].samples, 3);
+    assert_eq!(buckets[0].lost, 1);
+    assert_eq!(buckets[0].min_ms, Some(10));
+    assert_eq!(buckets[0].max_ms, Some(20));
+    assert!((buckets[0].avg_ms.unwrap() - 15.0).abs() < 0.001);
+    assert!((buckets[0].jitter_ms.unwrap() - 10.0).abs() < 0.001);
+    assert_eq!(buckets[1].avg_ms, Some(30.0));
+
+    let result = onl_core::models::SpeedTestResult {
+        started_at: first,
+        finished_at: first + Duration::seconds(30),
+        download_bytes_per_second: 12_000_000,
+        upload_bytes_per_second: 3_000_000,
+        ping_ms: Some(12),
+        jitter_ms: Some(2),
+        server: "https://speed.cloudflare.com".into(),
+        error: None,
+    };
+    db.record_speed_test(&result).unwrap();
+    db.record_speed_test(&onl_core::models::SpeedTestResult {
+        finished_at: first + Duration::minutes(2),
+        error: Some("Download failed: offline".into()),
+        ..result.clone()
+    })
+    .unwrap();
+    let recent = db.get_speed_tests(10).unwrap();
+    assert_eq!(recent.len(), 2);
+    assert!(recent[0].error.is_some());
+    assert_eq!(recent[1].download_bytes_per_second, 12_000_000);
+    assert_eq!(db.get_speed_tests(1).unwrap().len(), 1);
+
+    // 40 days later the hourly retention purge removes the latency buckets and old flows.
+    *clock.lock() = now() + Duration::days(91);
+    db.purge_with_retention(30, 90).unwrap();
+    assert!(db.get_latency_buckets(24 * 365).unwrap().is_empty());
+    assert!(db.get_speed_tests(10).unwrap().is_empty());
+}
+
+#[test]
 fn connection_history_and_host_routes_and_pipe_commands_respond() {
     let backend = Arc::new(InMemoryBackend::new());
     assert_eq!(backend.execute_command("CONNECTION_HISTORY", "", false).unwrap(), "[]");

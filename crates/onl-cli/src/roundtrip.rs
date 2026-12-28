@@ -1,8 +1,9 @@
-//! Port of `RoundTripCheck.cs` / `RoundTripText.cs`: measures how long a round trip to 1.1.1.1
-//! takes while the line is quiet, then during a download the user starts. Used by
-//! `onl pc-limit check`.
+//! Port of `RoundTripCheck.cs` / `RoundTripText.cs`: measures how long a round trip to the
+//! configured ping target takes while the line is quiet, then during a download the user starts.
+//! Used by `onl pc-limit check`.
 
 use onl_core::format_rate;
+use std::net::IpAddr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoundTripStep {
@@ -28,8 +29,9 @@ pub struct RoundTripReport {
     pub download_bytes_per_second: i64,
 }
 
-/// Cloudflare's public DNS server, which answers from a place near most lines.
-pub const SERVER: &str = "1.1.1.1";
+/// Automatic ping targets, tried in order when the user has not set one: Google Public DNS,
+/// then Quad9.
+pub const AUTO_TARGETS: [&str; 2] = onl_core::models::AUTO_PING_CANDIDATES;
 pub const DOWNLOAD_RUNS: i64 = 128 * 1024;
 const PINGS: i64 = 20;
 const FEWEST_PINGS: i64 = 5;
@@ -63,7 +65,7 @@ pub fn report_text(report: &RoundTripReport) -> String {
             format_rate(report.download_bytes_per_second)
         ),
         RoundTripOutcome::NoAnswer => format!(
-            "Error: {SERVER} didn't answer. The network or a firewall may block pings."
+            "Error: the ping target didn't answer. The network or a firewall may block pings."
         ),
         RoundTripOutcome::NeverQuiet => {
             "Error: downloads kept running, so there was no quiet moment to measure. Stop them and try again."
@@ -187,87 +189,215 @@ impl<'a> Check<'a> {
     }
 }
 
-/// One real ping to 1.1.1.1.
-pub fn ping_server() -> Option<i64> {
-    #[cfg(windows)]
-    {
-        use std::ffi::c_void;
-        #[repr(C)]
-        struct IpOptionInformation {
-            tos: u8,
-            ttl: u8,
-            flags: u8,
-            options_size: u8,
-            options_data: u32,
-        }
-        #[repr(C)]
-        struct IcmpEchoReply {
-            address: u32,
-            status: u32,
-            round_trip_time: u32,
-            data_size: u16,
-            reserved: u16,
-            data: u32,
-            options: IpOptionInformation,
-        }
-        #[link(name = "iphlpapi")]
-        extern "system" {
-            fn IcmpCreateFile() -> *mut c_void;
-            fn IcmpSendEcho(
-                icmp_handle: *mut c_void,
-                destination_address: u32,
-                request_data: *mut c_void,
-                request_size: u16,
-                request_options: *mut c_void,
-                reply_buffer: *mut c_void,
-                reply_size: u32,
-                timeout: u32,
-            ) -> u32;
-            fn IcmpCloseHandle(icmp_handle: *mut c_void) -> i32;
-        }
-        #[link(name = "ws2_32")]
-        extern "system" {
-            fn inet_addr(cp: *const u8) -> u32;
-        }
-        let addr = unsafe { inet_addr(b"1.1.1.1\0".as_ptr()) };
-        let handle = unsafe { IcmpCreateFile() };
-        if handle.is_null() || handle == usize::MAX as *mut c_void {
-            return None;
-        }
-        let mut payload = [0u8; 32];
-        let mut reply = [0u8; 128];
-        let mut options: IpOptionInformation = unsafe { std::mem::zeroed() };
-        let result = unsafe {
-            IcmpSendEcho(
-                handle,
-                addr,
-                payload.as_mut_ptr() as *mut c_void,
-                payload.len() as u16,
-                &mut options as *mut IpOptionInformation as *mut c_void,
-                reply.as_mut_ptr() as *mut c_void,
-                reply.len() as u32,
-                3000,
-            )
-        };
-        unsafe {
-            IcmpCloseHandle(handle);
-        }
-        if result == 0 {
-            return None;
-        }
-        let reply = unsafe { &*(reply.as_ptr() as *const IcmpEchoReply) };
-        if reply.status == 0 {
-            Some(reply.round_trip_time as i64)
-        } else {
-            None
-        }
+/// Describes the target for messages: the fixed IP, or the automatic pair.
+pub fn target_description(target: Option<IpAddr>) -> String {
+    match target {
+        Some(ip) => ip.to_string(),
+        None => AUTO_TARGETS.join(" or "),
     }
-    #[cfg(not(windows))]
-    {
+}
+
+/// One real ping to the configured target, or to the automatic pair in order when none is set.
+pub fn ping(target: Option<IpAddr>) -> Option<i64> {
+    let candidates: Vec<IpAddr> = match target {
+        Some(ip) => vec![ip],
+        None => AUTO_TARGETS.iter().filter_map(|text| text.parse().ok()).collect(),
+    };
+    candidates.into_iter().find_map(|ip| ping_ip(ip, 3000))
+}
+
+#[cfg(windows)]
+fn ping_ip(address: IpAddr, timeout_ms: u32) -> Option<i64> {
+    match address {
+        IpAddr::V4(v4) => ping_v4(v4, timeout_ms),
+        IpAddr::V6(v6) => ping_v6(v6, timeout_ms),
+    }
+}
+
+#[cfg(not(windows))]
+fn ping_ip(_address: IpAddr, _timeout_ms: u32) -> Option<i64> {
+    None
+}
+
+#[cfg(windows)]
+fn ping_v4(address: std::net::Ipv4Addr, timeout_ms: u32) -> Option<i64> {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct IpOptionInformation {
+        tos: u8,
+        ttl: u8,
+        flags: u8,
+        options_size: u8,
+        options_data: u32,
+    }
+    #[repr(C)]
+    struct IcmpEchoReply {
+        address: u32,
+        status: u32,
+        round_trip_time: u32,
+        data_size: u16,
+        reserved: u16,
+        data: u32,
+        options: IpOptionInformation,
+    }
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn IcmpCreateFile() -> *mut c_void;
+        fn IcmpSendEcho(
+            icmp_handle: *mut c_void,
+            destination_address: u32,
+            request_data: *mut c_void,
+            request_size: u16,
+            request_options: *mut c_void,
+            reply_buffer: *mut c_void,
+            reply_size: u32,
+            timeout: u32,
+        ) -> u32;
+        fn IcmpCloseHandle(icmp_handle: *mut c_void) -> i32;
+    }
+    let addr = u32::from_ne_bytes(address.octets());
+    let handle = unsafe { IcmpCreateFile() };
+    if handle.is_null() || handle == usize::MAX as *mut c_void {
+        return None;
+    }
+    let mut payload = [0u8; 32];
+    let mut reply = [0u8; 128];
+    let mut options: IpOptionInformation = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        IcmpSendEcho(
+            handle,
+            addr,
+            payload.as_mut_ptr() as *mut c_void,
+            payload.len() as u16,
+            &mut options as *mut IpOptionInformation as *mut c_void,
+            reply.as_mut_ptr() as *mut c_void,
+            reply.len() as u32,
+            timeout_ms,
+        )
+    };
+    unsafe {
+        IcmpCloseHandle(handle);
+    }
+    if result == 0 {
+        return None;
+    }
+    let reply = unsafe { &*(reply.as_ptr() as *const IcmpEchoReply) };
+    if reply.status == 0 {
+        Some(reply.round_trip_time as i64)
+    } else {
         None
     }
 }
 
+#[cfg(windows)]
+fn ping_v6(address: std::net::Ipv6Addr, timeout_ms: u32) -> Option<i64> {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+    #[repr(C)]
+    struct WsaData {
+        version: u16,
+        high_version: u16,
+        max_sockets: u16,
+        max_udp: u16,
+        vendor: *mut u8,
+        description: [u8; 257],
+        status: [u8; 129],
+    }
+    #[repr(C)]
+    struct SockAddrIn6 {
+        family: u16,
+        port: u16,
+        flowinfo: u32,
+        address: [u8; 16],
+        scope_id: u32,
+    }
+    #[repr(C)]
+    struct Ipv6AddressEx {
+        port: u16,
+        flowinfo: u32,
+        family: u16,
+        address: [u16; 8],
+        scope_id: u32,
+    }
+    #[repr(C)]
+    struct IcmpV6EchoReply {
+        address: Ipv6AddressEx,
+        status: u32,
+        round_trip_time: u32,
+    }
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAStartup(version: u16, data: *mut WsaData) -> i32;
+    }
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn Icmp6CreateFile() -> *mut c_void;
+        fn Icmp6SendEcho2(
+            handle: *mut c_void,
+            event: *mut c_void,
+            apc_routine: *mut c_void,
+            apc_context: *mut c_void,
+            source_address: *mut SockAddrIn6,
+            destination_address: *mut SockAddrIn6,
+            request_data: *const c_void,
+            request_size: u16,
+            request_options: *mut c_void,
+            reply_buffer: *mut c_void,
+            reply_size: u32,
+            timeout: u32,
+        ) -> u32;
+        fn IcmpCloseHandle(handle: *mut c_void) -> i32;
+    }
+    static WSA: OnceLock<bool> = OnceLock::new();
+    let _ = WSA.get_or_init(|| unsafe {
+        let mut data = WsaData {
+            version: 0,
+            high_version: 0,
+            max_sockets: 0,
+            max_udp: 0,
+            vendor: std::ptr::null_mut(),
+            description: [0u8; 257],
+            status: [0u8; 129],
+        };
+        WSAStartup(0x0202, &mut data) == 0
+    });
+    let source = SockAddrIn6 { family: 23, port: 0, flowinfo: 0, address: [0u8; 16], scope_id: 0 };
+    let destination = SockAddrIn6 { family: 23, port: 0, flowinfo: 0, address: address.octets(), scope_id: 0 };
+    let payload = [0u8; 32];
+    let mut reply = [0u8; 160];
+    let handle = unsafe { Icmp6CreateFile() };
+    if handle.is_null() || handle == usize::MAX as *mut c_void {
+        return None;
+    }
+    let result = unsafe {
+        Icmp6SendEcho2(
+            handle,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &source as *const SockAddrIn6 as *mut SockAddrIn6,
+            &destination as *const SockAddrIn6 as *mut SockAddrIn6,
+            payload.as_ptr() as *const c_void,
+            payload.len() as u16,
+            std::ptr::null_mut(),
+            reply.as_mut_ptr() as *mut c_void,
+            reply.len() as u32,
+            timeout_ms,
+        )
+    };
+    unsafe {
+        IcmpCloseHandle(handle);
+    }
+    if result == 0 {
+        return None;
+    }
+    let reply = unsafe { &*(reply.as_ptr() as *const IcmpV6EchoReply) };
+    if reply.status == 0 {
+        Some(reply.round_trip_time as i64)
+    } else {
+        None
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,7 +428,7 @@ mod tests {
         };
         assert_eq!(
             report_text(&no),
-            "Error: 1.1.1.1 didn't answer. The network or a firewall may block pings."
+            "Error: the ping target didn't answer. The network or a firewall may block pings."
         );
         let nd = RoundTripReport {
             outcome: RoundTripOutcome::NoDownload,
