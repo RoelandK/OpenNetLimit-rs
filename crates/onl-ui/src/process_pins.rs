@@ -1,23 +1,47 @@
 //! Pinned ("sticky") processes for the Applications table, saved per user next to the other UI
-//! settings (`process-pins.txt`). Pinned rows stay at the top of the list in the order they were
+//! settings (`process-pins.json`). Pinned rows stay at the top of the list in the order they were
 //! pinned, so they don't jump around as rates change; the pin is matched by process name
 //! (case-insensitive), so it also holds when the app restarts with a new process ID.
 
 use crate::settings;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-const FILE_NAME: &str = "process-pins.txt";
-const LIST_FILE_NAME: &str = "process-list-pin.txt";
+const FILE_NAME: &str = "process-pins.json";
+const LEGACY_FILE_NAME: &str = "process-pins.txt";
+const LIST_FILE_NAME: &str = "process-list-pin.json";
+const LEGACY_LIST_FILE_NAME: &str = "process-list-pin.txt";
 /// Bounds a corrupted or hand-edited file; the oldest pins fall off when full.
 const MAX_PINS: usize = 200;
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct PinsFile {
+    pins: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct ListPinFile {
+    pinned: bool,
+}
 
 /// Whether the whole Applications overview is pinned (its row order frozen). Rows then keep
 /// their positions as speeds change; new apps land at the bottom and pinned apps still lead.
 pub fn load_list_pinned() -> bool {
-    match std::fs::read_to_string(settings::settings_file(LIST_FILE_NAME)) {
-        Ok(text) => parse_list_pinned(&text),
-        Err(_) => false,
+    let path = settings::settings_file(LIST_FILE_NAME);
+    if let Some(file) = settings::read_json::<ListPinFile>(&path) {
+        return file.pinned;
     }
+    if !path.exists() {
+        if let Ok(text) = std::fs::read_to_string(settings::settings_file(LEGACY_LIST_FILE_NAME)) {
+            let pinned = parse_list_pinned(&text);
+            save_list_pinned(pinned);
+            let _ = std::fs::remove_file(settings::settings_file(LEGACY_LIST_FILE_NAME));
+            return pinned;
+        }
+    }
+    false
 }
 
 fn parse_list_pinned(text: &str) -> bool {
@@ -29,10 +53,8 @@ fn parse_list_pinned(text: &str) -> bool {
 
 pub fn save_list_pinned(pinned: bool) {
     let path = settings::settings_file(LIST_FILE_NAME);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(path, if pinned { "pinned\n" } else { "off\n" });
+    settings::write_json_best_effort(&path, &ListPinFile { pinned });
+    let _ = std::fs::remove_file(settings::settings_file(LEGACY_LIST_FILE_NAME));
 }
 
 /// How a process name is stored and compared: trimmed and lowercased.
@@ -53,16 +75,25 @@ fn pins_path() -> PathBuf {
 impl ProcessPins {
     /// Loads the saved pins, ignoring a missing file (an empty set).
     pub fn load() -> Self {
-        match std::fs::read_to_string(pins_path()) {
-            Ok(text) => Self::parse(&text),
-            Err(_) => Self::default(),
+        let path = pins_path();
+        if let Some(file) = settings::read_json::<PinsFile>(&path) {
+            return Self::from_pins(file.pins);
         }
+        if !path.exists() {
+            if let Ok(text) = std::fs::read_to_string(settings::settings_file(LEGACY_FILE_NAME)) {
+                let pins = Self::parse_legacy(&text);
+                pins.save();
+                let _ = std::fs::remove_file(settings::settings_file(LEGACY_FILE_NAME));
+                return pins;
+            }
+        }
+        Self::default()
     }
 
-    fn parse(text: &str) -> Self {
+    fn from_pins(pins: Vec<String>) -> Self {
         let mut order: Vec<String> = Vec::new();
-        for line in text.lines() {
-            let key = pin_key(line);
+        for entry in pins {
+            let key = pin_key(&entry);
             if key.is_empty() || order.contains(&key) {
                 continue;
             }
@@ -74,21 +105,28 @@ impl ProcessPins {
         Self { order }
     }
 
-    fn to_text(&self) -> String {
-        if self.order.is_empty() {
-            return String::new();
-        }
-        let mut text = self.order.join("\n");
+    fn parse_legacy(text: &str) -> Self {
+        Self::from_pins(text.lines().map(str::to_string).collect())
+    }
+
+    fn to_json(&self) -> String {
+        let mut text = serde_json::to_string_pretty(&PinsFile {
+            pins: self.order.clone(),
+        })
+        .unwrap_or_default();
         text.push('\n');
         text
     }
 
     pub fn save(&self) {
         let path = pins_path();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(path, self.to_text());
+        settings::write_json_best_effort(
+            &path,
+            &PinsFile {
+                pins: self.order.clone(),
+            },
+        );
+        let _ = std::fs::remove_file(settings::settings_file(LEGACY_FILE_NAME));
     }
 
     pub fn is_empty(&self) -> bool {
@@ -143,7 +181,7 @@ mod tests {
 
     #[test]
     fn parse_trims_lowercases_and_drops_blanks_and_duplicates() {
-        let pins = ProcessPins::parse("  Steam \r\n\nchrome\nSTEAM\n   \t\ndiscord\n");
+        let pins = ProcessPins::parse_legacy("  Steam \r\n\nchrome\nSTEAM\n   \t\ndiscord\n");
         assert_eq!(pins.names(), &["steam", "chrome", "discord"]);
         assert_eq!(pins.len(), 3);
         assert!(pins.contains("Steam"));
@@ -152,21 +190,22 @@ mod tests {
         assert_eq!(pins.rank("chrome"), Some(1));
         assert_eq!(pins.rank("discord"), Some(2));
         assert_eq!(pins.rank(""), None);
+        let from_json = ProcessPins::from_pins(vec![" Steam ".into(), "chrome".into(), "STEAM".into(), " ".into()]);
+        assert_eq!(from_json.names(), &["steam", "chrome"]);
     }
 
     #[test]
-    fn to_text_round_trips_through_parse() {
+    fn to_json_round_trips_through_pins_file() {
         let mut pins = ProcessPins::default();
-        assert_eq!(pins.to_text(), "");
-        assert!(pins.is_empty());
         pins.toggle("steam");
         pins.toggle("Discord");
-        let text = pins.to_text();
-        assert_eq!(text, "steam\ndiscord\n");
-        assert_eq!(ProcessPins::parse(&text), pins);
-        // An empty or missing file gives an empty set, never an error.
-        assert!(ProcessPins::parse("").is_empty());
-        assert!(ProcessPins::default().is_empty());
+        let text = pins.to_json();
+        let file: PinsFile = serde_json::from_str(&text).unwrap();
+        assert_eq!(file.pins, vec!["steam", "discord"]);
+        assert_eq!(ProcessPins::from_pins(file.pins), pins);
+        let empty = ProcessPins::default();
+        let file: PinsFile = serde_json::from_str(&empty.to_json()).unwrap();
+        assert!(file.pins.is_empty());
     }
 
     #[test]

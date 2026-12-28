@@ -71,7 +71,7 @@
         </div>
         <div class="fact">
           <dt>Tests &amp; languages</dt>
-          <dd>1163 automated tests; UI in English, Español and 简体中文</dd>
+          <dd>1164 automated tests; UI in English, Español and 简体中文</dd>
         </div>
       </dl>
     </div>
@@ -151,7 +151,7 @@
         <p><strong>Additions unique to this Rust port (not in any C# OpenNetLimit version):</strong></p>
         <ul class="plain-list">
           <li><strong>MCP server for AI agents</strong> - <code>onl mcp</code> over stdio and <code>POST /mcp</code> on the service (28 tools, 5 resources, 4 prompts, legacy and 2026-07-28 MCP revisions, loopback without a token and named API keys with last-used times and per-key revocation for other clients), plus a bundled Agent Skill (<code>skills/opennetlimit/SKILL.md</code>, installed with <code>scripts/install-skill.ps1</code>) for OpenCode, Claude Code and Codex. Details in the <a href="mcp.html">MCP guide</a>.</li>
-          <li><strong>Pin list overview freeze</strong> - freeze the whole app table's order on top of per-app pinning; remembered per user in <code>process-list-pin.txt</code>.</li>
+          <li><strong>Pin list overview freeze</strong> - freeze the whole app table's order on top of per-app pinning; remembered per user in <code>process-list-pin.json</code>.</li>
           <li><strong>Connection and host history</strong> - connection decisions are persisted in SQLite for 7 days (Connection log tab <em>Events</em> view, <code>onl connections history</code>, <code>GET /api/v1/connections/history</code>), and open flows are summarised per host with each app's share (Hosts view, <code>onl hosts</code>, <code>GET /api/v1/hosts</code>), using observed domains, reverse DNS or the IP as the label.</li>
           <li><strong>Connection quality and speed test</strong> - latency tracking (off by default) against one IPv4/IPv6 target or automatic 8.8.8.8 then 9.9.9.9 (shared with follow-line and <code>onl pc-limit check</code>), a latency chart in the History tab, and a Cloudflare or custom speed test (about 25 MB down and 10 MB up) on demand or every 6 hours/daily, skipped on metered connections. Service traffic bypasses limits and stats.</li>
           <li><strong>New-app alerts and global shortcuts</strong> - the first time an app moves internet traffic it is announced once with a tray notification, a Settings list entry and an <code>app.firstSeen</code> plugin event; known apps are seeded silently in <code>known-apps.json</code>, and <code>GET/PUT /api/v1/alerts/new-apps</code> expose the toggle and events. Global shortcuts <code>Ctrl+Alt+P</code> (pause/resume), <code>Ctrl+Alt+O</code> (show window) and <code>Ctrl+Alt+S</code> (speeds on top) work in the tray and can be rebound in Settings &gt; Alerts &amp; shortcuts (<code>hotkeys.json</code>).</li>
@@ -218,6 +218,53 @@
             <tr><td>onl-cli</td><td><code>onl</code> commands (including profiles, auto-pause, metered, backup/restore, explain, missing, history, update), WinHTTP and pipe transport, diagnostics, and the MCP stdio bridge.</td></tr>
             <tr><td>onl-mcp</td><td>MCP protocol (legacy handshake revisions and 2026-07-28), 28 tools, 5 resources and 4 prompts.</td></tr>
             <tr><td>onl-ui</td><td>Desktop dashboard with real-time, rules, history, settings and connection-log tabs, profile toolbar/dialogs, auto-pause/metered/backup-restore/retention/updater editors, power watch, overrun notices, zip diagnostics, notification-area icon with balloons, single-instance guard, topmost speed window, undo toasts, three UI languages.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h3>Data and settings files</h3>
+      <p>All structured settings and state are UTF-8 JSON. The service keeps its files in <code>%ProgramData%\OpenNetLimit</code>; per-user UI preferences live in <code>%LOCALAPPDATA%\OpenNetLimit</code> (overridable with <code>OPENNETLIMIT_UI_SETTINGS_DIR</code>). Logs and diagnostics (<code>last-error.txt</code>, <code>crash.log</code>, and the text reports inside a diagnostics zip) stay plain text because people read them. Older UI preference <code>.txt</code> files (<code>theme.txt</code>, <code>culture.txt</code>, <code>speed-units.txt</code>, <code>text-size.txt</code>, <code>speed-window.txt</code>, <code>speed-window-open</code>, <code>setup-complete</code>, <code>process-pins.txt</code>, <code>process-list-pin.txt</code>, <code>process-sort.txt</code>, <code>process-columns.txt</code>) are read once for migration, saved as their JSON replacements and removed.</p>
+      <div class="table-scroll">
+        <table class="crates">
+          <thead>
+            <tr><th scope="col">Service file</th><th scope="col">What it holds</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>rules.json</code></td><td>Bandwidth rules as <code>{ "version": 1, "rules": [...] }</code>: process/path/service match, download and upload limits, action, schedule, scope, priority, per-process and per-connection flags, remote address filter, group, profile, enabled state and optional data cap.</td></tr>
+            <tr><td><code>alerts.json</code></td><td>Bandwidth alert rules: target app, direction, threshold and cooldown.</td></tr>
+            <tr><td><code>quotas.json</code></td><td>Per-rule data-cap state: period, bytes used, counting start and reset day, in the upstream shape.</td></tr>
+            <tr><td><code>pc-limit.json</code></td><td>Whole-PC limit: <code>downloadBytesPerSecond</code>, <code>uploadBytesPerSecond</code>, <code>includeLan</code> and <code>followLine</code>.</td></tr>
+            <tr><td><code>ask-mode.json</code></td><td>Ask mode on/off and whether it also asks on metered connections.</td></tr>
+            <tr><td><code>profiles.json</code></td><td>Rule profiles: profile names, active profile, automatic program/network triggers and each profile's whole-PC limit.</td></tr>
+            <tr><td><code>auto-pause.json</code></td><td>Anti-cheat auto-pause watchlist: enabled flag and watched process names.</td></tr>
+            <tr><td><code>metered-networks.json</code></td><td>Network names the user marked as metered (<code>names</code>).</td></tr>
+            <tr><td><code>history.json</code></td><td>Retention in days for hourly buckets and daily totals (<code>hourlyDays</code>, <code>dailyDays</code>).</td></tr>
+            <tr><td><code>quality.json</code></td><td>Latency monitor on/off, optional ping target IPv4/IPv6 literal, speed test schedule (<code>off</code>, <code>every6Hours</code>, <code>daily</code>) and optional custom speed test base URL.</td></tr>
+            <tr><td><code>known-apps.json</code></td><td>Apps already seen online (<code>apps</code> with <code>key</code>, <code>name</code>, <code>path</code>, <code>firstSeenAt</code>) so each new app is announced only once.</td></tr>
+            <tr><td><code>notifications.json</code></td><td>New-app alert toggle (<code>newAppAlerts</code>).</td></tr>
+            <tr><td><code>ip-names.json</code></td><td>Friendly IP labels: <code>{ "names": [{ "ip": "192.168.1.10", "name": "Home server" }] }</code>, written through the IP names dialog, CLI or REST API.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p><code>traffic.db</code> is the SQLite database beside these files and holds time-series traffic history, connection events, host flow aggregates, latency buckets and speed test results. <code>paused</code> is the stay-paused marker and <code>last-error.txt</code> is the service error log.</p>
+      <div class="table-scroll">
+        <table class="crates">
+          <thead>
+            <tr><th scope="col">Per-user UI file</th><th scope="col">Shape and purpose</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>theme.json</code></td><td><code>{ "theme": "dark" }</code> or <code>"light"</code>.</td></tr>
+            <tr><td><code>culture.json</code></td><td><code>{ "culture": "en-US" }</code> or another Windows culture name such as <code>es</code> or <code>zh-Hans</code>; absent follows Windows.</td></tr>
+            <tr><td><code>speed-units.json</code></td><td><code>{ "unit": "bytes" }</code> or <code>"bits"</code> for speeds shown everywhere.</td></tr>
+            <tr><td><code>text-size.json</code></td><td><code>{ "percent": 115 }</code> with 100, 115, 130 or 150; absent follows Windows text size.</td></tr>
+            <tr><td><code>speed-window.json</code></td><td><code>{ "open": true, "x": 120, "y": 40 }</code> for the speeds-on-top window; <code>x</code> and <code>y</code> are <code>null</code> until dragged.</td></tr>
+            <tr><td><code>process-pins.json</code></td><td><code>{ "pins": ["steam", "chrome"] }</code> in pin order; names are matched case-insensitively and capped at 200.</td></tr>
+            <tr><td><code>process-list-pin.json</code></td><td><code>{ "pinned": true }</code> for the whole-list overview freeze.</td></tr>
+            <tr><td><code>process-sort.json</code></td><td><code>{ "column": "download", "direction": "desc" }</code>; columns are <code>name</code>, <code>pid</code>, <code>download</code>, <code>upload</code>, <code>total_down</code>, <code>total_up</code>, directions <code>asc</code> or <code>desc</code>.</td></tr>
+            <tr><td><code>process-columns.json</code></td><td><code>{ "customized": true, "widths": [32.0, 196.0, ...] }</code> with ten column widths in pixels, clamped to each column's bounds on load.</td></tr>
+            <tr><td><code>setup.json</code></td><td><code>{ "completedAt": "&lt;RFC 3339 time&gt;" }</code> written when the first-run wizard is finished or skipped; absent means the wizard shows.</td></tr>
+            <tr><td><code>hotkeys.json</code></td><td><code>{ "pause_resume": "Ctrl+Alt+P", "show_window": "Ctrl+Alt+O", "speeds_on_top": "Ctrl+Alt+S" }</code>; an empty string disables that shortcut.</td></tr>
+            <tr><td><code>update-check.json</code></td><td>Cached update check state written by the updater (last checked time, latest tag and the user's on/off choice).</td></tr>
           </tbody>
         </table>
       </div>

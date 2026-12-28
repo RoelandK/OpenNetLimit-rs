@@ -102,7 +102,7 @@ on first run.
   metered connections, JSON backup and validated restore with preview and undo.
 - **Pinned rows**: pin an app to the top of the table, or use *Pin list* to freeze the whole
   table's order so rows stop moving as speeds change. Saved per user in
-  `%LOCALAPPDATA%\OpenNetLimit\process-pins.txt` and `process-list-pin.txt`.
+  `%LOCALAPPDATA%\OpenNetLimit\process-pins.json` and `process-list-pin.json`.
 - **Desktop polish**: per-app icons and Windows file descriptions, undo toasts, text size,
   topmost speeds window, tray balloons, single-instance guard, redesigned settings tab with
   in-app editors for profiles, auto-pause, metered networks, backup/restore, history retention and
@@ -163,7 +163,7 @@ Unique to this Rust port (not in any C# OpenNetLimit version):
   ([`skills/opennetlimit/SKILL.md`](skills/opennetlimit/SKILL.md), installed with
   `scripts/install-skill.ps1`) teaches OpenCode, Claude Code and Codex how to use it.
 - **Pin list overview freeze** - freeze the whole app table's order on top of per-app pinning;
-  remembered per user in `process-list-pin.txt`.
+  remembered per user in `process-list-pin.json`.
 - **Connection and host history** - persisted connection decisions (7 days) and host traffic totals
   with per-app breakdown; searchable in the Connection log tab and available through the CLI, REST
   API and MCP tools.
@@ -224,13 +224,63 @@ disabled unless `OPENNETLIMIT_API_URLS` / options enable it; remote listening ne
 key and `OPENNETLIMIT_ENABLE_REMOTE_API=1`. Named API keys are protected with DPAPI, record when
 each one was last used, and can be revoked one at a time.
 
+## Data and settings files
+
+All structured settings and state are plain UTF-8 JSON. The service owns its files in
+`%ProgramData%\OpenNetLimit`; per-user UI preferences live in `%LOCALAPPDATA%\OpenNetLimit`
+(overridable with `OPENNETLIMIT_UI_SETTINGS_DIR`). Logs and diagnostics (`last-error.txt`,
+`crash.log`, the text reports inside a diagnostics zip) stay plain text because they are read by
+people. Older UI preference `.txt` files (`theme.txt`, `culture.txt`, `speed-units.txt`,
+`text-size.txt`, `speed-window.txt`, `speed-window-open`, `setup-complete`, `process-pins.txt`,
+`process-list-pin.txt`, `process-sort.txt`, `process-columns.txt`) are read once for migration,
+saved as their JSON replacements and then removed.
+
+### Service data (`%ProgramData%\OpenNetLimit`)
+
+| File | What it holds |
+|---|---|
+| `rules.json` | Bandwidth rules: `{ "version": 1, "rules": [...] }` with process/path/service match, download and upload limits, action, schedule, scope, priority, per-process and per-connection flags, remote address filter, group, profile, enabled state and optional data cap. |
+| `alerts.json` | Bandwidth alert rules: target app, direction, threshold and cooldown. |
+| `quotas.json` | Per-rule data-cap state: period, bytes used, counting start and reset day, in the upstream shape. |
+| `pc-limit.json` | Whole-PC limit: `downloadBytesPerSecond`, `uploadBytesPerSecond`, `includeLan` and `followLine`. |
+| `ask-mode.json` | Ask mode on/off and whether it also asks on metered connections. |
+| `profiles.json` | Rule profiles: profile names, active profile, automatic program/network triggers and each profile's whole-PC limit. |
+| `auto-pause.json` | Anti-cheat auto-pause watchlist: enabled flag and watched process names. |
+| `metered-networks.json` | Network names the user marked as metered (`names`). |
+| `history.json` | Retention in days for hourly buckets and daily totals (`hourlyDays`, `dailyDays`). |
+| `quality.json` | Latency monitor on/off, optional ping target IPv4/IPv6 literal, speed test schedule (`off`, `every6Hours`, `daily`) and optional custom speed test base URL. |
+| `known-apps.json` | Apps already seen online (`apps` with `key`, `name`, `path`, `firstSeenAt`) so each new app is announced only once. |
+| `notifications.json` | New-app alert toggle (`newAppAlerts`). |
+| `ip-names.json` | Friendly IP labels: `{ "names": [{ "ip": "192.168.1.10", "name": "Home server" }] }`, written through the IP names dialog, CLI or REST API. |
+
+`traffic.db` is the SQLite database next to these files and holds time-series traffic history,
+connection events, host flow aggregates, latency buckets and speed test results. `paused` and
+`last-error.txt` are a stay-paused marker and the service error log.
+
+### Per-user UI settings (`%LOCALAPPDATA%\OpenNetLimit`)
+
+| File | Shape and purpose |
+|---|---|
+| `theme.json` | `{ "theme": "dark" }` or `"light"`. |
+| `culture.json` | `{ "culture": "en-US" }` or another Windows culture name such as `es` or `zh-Hans`; absent follows Windows. |
+| `speed-units.json` | `{ "unit": "bytes" }` or `"bits"` for speeds shown everywhere. |
+| `text-size.json` | `{ "percent": 115 }` with 100, 115, 130 or 150; absent follows Windows text size. |
+| `speed-window.json` | `{ "open": true, "x": 120, "y": 40 }` for the speeds-on-top window; `x` and `y` are `null` until dragged. |
+| `process-pins.json` | `{ "pins": ["steam", "chrome"] }` in pin order; names are matched case-insensitively and capped at 200. |
+| `process-list-pin.json` | `{ "pinned": true }` for the whole-list overview freeze. |
+| `process-sort.json` | `{ "column": "download", "direction": "desc" }`; columns are `name`, `pid`, `download`, `upload`, `total_down`, `total_up`, directions `asc` or `desc`. |
+| `process-columns.json` | `{ "customized": true, "widths": [32.0, 196.0, ...] }` with ten column widths in pixels, clamped to each column's bounds on load. |
+| `setup.json` | `{ "completedAt": "<RFC 3339 time>" }` written when the first-run wizard is finished or skipped; absent means the wizard shows. |
+| `hotkeys.json` | `{ "pause_resume": "Ctrl+Alt+P", "show_window": "Ctrl+Alt+O", "speeds_on_top": "Ctrl+Alt+S" }`; an empty string disables that shortcut. |
+| `update-check.json` | Cached update check state written by the updater (last checked time, latest tag and the user's on/off choice). |
+
 ## Build from source
 
 Requirements: Windows 10/11 x64, stable Rust and a C compiler for the bundled SQLite (MSVC or
 MinGW-w64 gcc; the original port was developed with `x86_64-pc-windows-gnu` and MinGW in `PATH`).
 
 ```powershell
-cargo test --workspace          # 1163 tests
+cargo test --workspace          # 1164 tests
 cargo build --release --workspace
 ./scripts/build-release.ps1     # assembles .\dist and downloads WinDivert 2.2.2 x64
 ./scripts/build-installer.ps1   # optional: compiles OpenNetLimit-RS-<version>-setup.exe (Inno Setup 6.3+)
@@ -251,8 +301,9 @@ The REST listener supports `https://` prefixes with a certificate from
 `OPENNETLIMIT_TLS_THUMBPRINT` (certificate with private key in the Windows certificate store).
 
 The screenshots in `docs/assets/` come from the UI's documentation mode: point
-`OPENNETLIMIT_UI_SETTINGS_DIR` at a scratch folder containing `setup-complete`, `demo-mode` and
-`process-pins.txt` (with `steam`), then run `onl-ui.exe` with `OPENNETLIMIT_UI_SCREENSHOT=<out dir>`.
+`OPENNETLIMIT_UI_SETTINGS_DIR` at a scratch folder containing `setup.json` (or the legacy
+`setup-complete` marker), `demo-mode` and `process-pins.json` (with `steam`), then run `onl-ui.exe`
+with `OPENNETLIMIT_UI_SCREENSHOT=<out dir>`.
 It walks the tabs, saves `realtime.png`, `rules.png`, `history.png`, `settings.png` and
 `connection-log.png`, and exits.
 
@@ -269,7 +320,7 @@ It walks the tabs, saves `realtime.png`, `rules.png`, `history.png`, `settings.p
 
 ## Tests
 
-1163 tests pass with `cargo test --workspace`: rule matching and validation, token buckets / fair
+1164 tests pass with `cargo test --workspace`: rule matching and validation, token buckets / fair
 share / shared app limits / whole-PC limits, scope-split traffic accounting, follow-line
 adaptation, quota periods, reset days, forecasts and persistence, Ask mode with publisher
 verification, process families, TLS ClientHello parsing, flow tracking with clock-rollback-safe

@@ -1,8 +1,9 @@
 //! Resizable column widths for the Applications table, saved per user next to the other UI
-//! settings (`process-columns.txt`). The first column (expand toggle) and last (Block) keep
+//! settings (`process-columns.json`). The first column (expand toggle) and last (Block) keep
 //! small bounds; every divider in the header can be dragged and double-clicked to reset.
 
 use crate::settings;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub const COLUMN_COUNT: usize = 10;
@@ -26,7 +27,15 @@ pub const MAX_WIDTHS: [f32; COLUMN_COUNT] = [44.0, 760.0, 140.0, 220.0, 220.0, 2
 /// column; the sum (1010 px) fits the default 1120 px window without a horizontal scrollbar.
 pub const DEFAULT_WIDTHS: [f32; COLUMN_COUNT] = [32.0, 196.0, 52.0, 88.0, 88.0, 112.0, 88.0, 172.0, 98.0, 84.0];
 
-const FILE_NAME: &str = "process-columns.txt";
+const FILE_NAME: &str = "process-columns.json";
+const LEGACY_FILE_NAME: &str = "process-columns.txt";
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct ColumnsFile {
+    customized: bool,
+    widths: Vec<f32>,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProcessColumns {
@@ -57,44 +66,75 @@ fn clamp_width(index: usize, value: f32) -> f32 {
 impl ProcessColumns {
     /// Loads the saved widths, ignoring a missing or malformed file (falling back to defaults).
     pub fn load() -> Self {
-        let Ok(text) = std::fs::read_to_string(columns_path()) else {
-            return Self::default();
-        };
-        Self::parse(&text).unwrap_or_default()
+        let path = columns_path();
+        if let Some(file) = settings::read_json::<ColumnsFile>(&path) {
+            return Self::from_file(&file).unwrap_or_default();
+        }
+        if !path.exists() {
+            let legacy = settings::settings_file(LEGACY_FILE_NAME);
+            if let Ok(text) = std::fs::read_to_string(&legacy) {
+                if let Some(columns) = Self::parse_legacy(&text) {
+                    columns.save();
+                    let _ = std::fs::remove_file(legacy);
+                    return columns;
+                }
+            }
+        }
+        Self::default()
     }
 
-    fn parse(text: &str) -> Option<Self> {
+    fn from_file(file: &ColumnsFile) -> Option<Self> {
+        if file.widths.len() != COLUMN_COUNT {
+            return None;
+        }
+        let mut widths = [0.0f32; COLUMN_COUNT];
+        for (index, value) in file.widths.iter().copied().enumerate() {
+            if !value.is_finite() {
+                return None;
+            }
+            widths[index] = clamp_width(index, value);
+        }
+        Some(Self {
+            widths,
+            customized: file.customized,
+        })
+    }
+
+    fn parse_legacy(text: &str) -> Option<Self> {
         let mut parts = text.split(|c: char| c == ',' || c.is_whitespace()).filter(|p| !p.is_empty());
         let customized = match parts.next()? {
             "custom" => true,
             "default" => false,
             _ => return None,
         };
-        let mut widths = [0.0f32; COLUMN_COUNT];
-        for (index, slot) in widths.iter_mut().enumerate() {
+        let mut widths = Vec::with_capacity(COLUMN_COUNT);
+        for _ in 0..COLUMN_COUNT {
             let value: f32 = parts.next()?.parse().ok()?;
             if !value.is_finite() {
                 return None;
             }
-            *slot = clamp_width(index, value);
+            widths.push(value);
         }
         if parts.next().is_some() {
             return None;
         }
-        Some(Self { widths, customized })
+        Self::from_file(&ColumnsFile {
+            customized,
+            widths,
+        })
+    }
+
+    fn to_file(&self) -> ColumnsFile {
+        ColumnsFile {
+            customized: self.customized,
+            widths: self.widths.to_vec(),
+        }
     }
 
     pub fn save(&self) {
-        let mut text = String::from(if self.customized { "custom" } else { "default" });
-        for width in self.widths {
-            text.push(',');
-            text.push_str(&format!("{width:.1}"));
-        }
         let path = columns_path();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(path, text);
+        settings::write_json_best_effort(&path, &self.to_file());
+        let _ = std::fs::remove_file(settings::settings_file(LEGACY_FILE_NAME));
     }
 
     /// Puts every column back to its designed width.
@@ -217,30 +257,48 @@ mod tests {
         };
         columns.widths[COL_DOWN] = 131.5;
         columns.widths[COL_LIMIT] = 210.0;
+        let json = serde_json::to_string(&columns.to_file()).unwrap();
+        let file: ColumnsFile = serde_json::from_str(&json).unwrap();
+        let parsed = ProcessColumns::from_file(&file).unwrap();
+        assert!(parsed.customized);
+        assert_eq!(parsed.widths, columns.widths);
+
+        let defaults = ProcessColumns::from_file(&ColumnsFile {
+            customized: false,
+            widths: DEFAULT_WIDTHS.to_vec(),
+        })
+        .unwrap();
+        assert!(!defaults.customized);
+        assert_eq!(defaults.widths, DEFAULT_WIDTHS);
+
+        // Legacy text files still migrate when the JSON is missing.
         let mut text = String::from("custom");
         for width in columns.widths {
             text.push(',');
             text.push_str(&format!("{width:.1}"));
         }
-        let parsed = ProcessColumns::parse(&text).unwrap();
-        assert!(parsed.customized);
-        assert_eq!(parsed.widths, columns.widths);
+        let migrated = ProcessColumns::parse_legacy(&text).unwrap();
+        assert!(migrated.customized);
+        assert_eq!(migrated.widths, columns.widths);
         let mut default_text = String::from("default");
         for width in DEFAULT_WIDTHS {
             default_text.push(',');
             default_text.push_str(&format!("{width:.1}"));
         }
-        let defaults = ProcessColumns::parse(&default_text).unwrap();
-        assert!(!defaults.customized);
-        assert_eq!(defaults.widths, DEFAULT_WIDTHS);
-        // A marker without widths, or garbage, is ignored.
-        assert!(ProcessColumns::parse("default").is_none());
-        assert!(ProcessColumns::parse("garbage").is_none());
-        assert!(ProcessColumns::parse("custom,1,2,3").is_none());
-        assert!(ProcessColumns::parse("custom,1,2,3,4,5,6,7,8,9,NaN").is_none());
-        assert!(ProcessColumns::parse("").is_none());
+        assert_eq!(ProcessColumns::parse_legacy(&default_text).unwrap().widths, DEFAULT_WIDTHS);
+
+        // A missing or wrong number of widths, or garbage, falls back to defaults.
+        assert!(ProcessColumns::parse_legacy("default").is_none());
+        assert!(ProcessColumns::parse_legacy("garbage").is_none());
+        assert!(ProcessColumns::parse_legacy("custom,1,2,3").is_none());
+        assert!(ProcessColumns::parse_legacy("custom,1,2,3,4,5,6,7,8,9,NaN").is_none());
+        assert!(ProcessColumns::from_file(&ColumnsFile { customized: true, widths: vec![100.0; 3] }).is_none());
         // Out-of-range values are clamped when read.
-        let clamped = ProcessColumns::parse("custom,999,999,999,999,999,999,999,999,999,999").unwrap();
+        let clamped = ProcessColumns::from_file(&ColumnsFile {
+            customized: true,
+            widths: vec![999.0; COLUMN_COUNT],
+        })
+        .unwrap();
         assert_eq!(clamped.widths, MAX_WIDTHS);
     }
 }

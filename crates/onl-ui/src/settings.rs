@@ -4,12 +4,14 @@
 
 use crate::speed::RateDisplayUnit;
 use onl_core::update_checker::{UpdateChecker, UpdateState, Version};
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub const SETTINGS_DIR_VARIABLE: &str = "OPENNETLIMIT_UI_SETTINGS_DIR";
 const APP_FOLDER: &str = "OpenNetLimit";
 
-/// The folder holding theme.txt, culture.txt, setup-complete and update-check.json.
+/// The folder holding the per-user JSON settings (`theme.json`, `culture.json`,
+/// `hotkeys.json`, `process-*.json`, `setup.json` and `update-check.json`).
 pub fn settings_dir() -> PathBuf {
     match std::env::var(SETTINGS_DIR_VARIABLE) {
         Ok(value) if !value.trim().is_empty() => PathBuf::from(value.trim()),
@@ -39,6 +41,22 @@ fn write_best_effort(path: &std::path::Path, text: &str) {
     let _ = std::fs::write(path, text);
 }
 
+pub(crate) fn read_json<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Option<T> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+pub(crate) fn write_json_best_effort<T: Serialize>(path: &std::path::Path, value: &T) {
+    if let Ok(mut text) = serde_json::to_string_pretty(value) {
+        text.push('\n');
+        write_best_effort(path, &text);
+    }
+}
+
+fn remove_legacy(name: &str) {
+    let _ = std::fs::remove_file(settings_file(name));
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Theme {
     #[default]
@@ -46,22 +64,49 @@ pub enum Theme {
     Light,
 }
 
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct ThemeFile {
+    theme: String,
+}
+
+const THEME_FILE: &str = "theme.json";
+
 impl Theme {
     pub fn load() -> Theme {
-        match read_trimmed(&settings_file("theme.txt")) {
-            Some(v) if v.eq_ignore_ascii_case("light") => Theme::Light,
-            _ => Theme::Dark,
+        let path = settings_file(THEME_FILE);
+        if let Some(file) = read_json::<ThemeFile>(&path) {
+            return if file.theme.eq_ignore_ascii_case("light") {
+                Theme::Light
+            } else {
+                Theme::Dark
+            };
         }
+        if !path.exists() {
+            if let Some(old) = read_trimmed(&settings_file("theme.txt")) {
+                let theme = if old.eq_ignore_ascii_case("light") {
+                    Theme::Light
+                } else {
+                    Theme::Dark
+                };
+                theme.save();
+                remove_legacy("theme.txt");
+                return theme;
+            }
+        }
+        Theme::Dark
     }
 
     pub fn save(self) {
-        write_best_effort(
-            &settings_file("theme.txt"),
-            match self {
-                Theme::Dark => "Dark",
-                Theme::Light => "Light",
-            },
-        );
+        let file = ThemeFile {
+            theme: match self {
+                Theme::Dark => "dark",
+                Theme::Light => "light",
+            }
+            .to_string(),
+        };
+        write_json_best_effort(&settings_file(THEME_FILE), &file);
+        remove_legacy("theme.txt");
     }
 
     pub fn toggled(self) -> Theme {
@@ -76,16 +121,37 @@ impl Theme {
 // Speed units (bytes/s vs bits/s)
 // ---------------------------------------------------------------------------------------------
 
-/// The saved speed unit setting (`speed-units.txt`), bytes per second by default.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct SpeedUnitFile {
+    unit: String,
+}
+
+const SPEED_UNIT_FILE: &str = "speed-units.json";
+
+/// The saved speed unit setting (`speed-units.json`), bytes per second by default.
 pub fn load_speed_unit() -> RateDisplayUnit {
-    match read_trimmed(&settings_file("speed-units.txt")) {
-        Some(value) => RateDisplayUnit::parse(&value),
-        None => RateDisplayUnit::BytesPerSecond,
+    let path = settings_file(SPEED_UNIT_FILE);
+    if let Some(file) = read_json::<SpeedUnitFile>(&path) {
+        return RateDisplayUnit::parse(&file.unit);
     }
+    if !path.exists() {
+        if let Some(old) = read_trimmed(&settings_file("speed-units.txt")) {
+            let unit = RateDisplayUnit::parse(&old);
+            save_speed_unit(unit);
+            remove_legacy("speed-units.txt");
+            return unit;
+        }
+    }
+    RateDisplayUnit::BytesPerSecond
 }
 
 pub fn save_speed_unit(unit: RateDisplayUnit) {
-    write_best_effort(&settings_file("speed-units.txt"), unit.stored());
+    let file = SpeedUnitFile {
+        unit: unit.stored().to_string(),
+    };
+    write_json_best_effort(&settings_file(SPEED_UNIT_FILE), &file);
+    remove_legacy("speed-units.txt");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -106,48 +172,116 @@ pub fn text_size_percent(saved: Option<u32>, windows_percent: u32) -> u32 {
         .unwrap_or(100)
 }
 
-/// The saved pick (`text-size.txt`), if the user chose one. `None` follows Windows.
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct TextSizeFile {
+    percent: Option<u32>,
+}
+
+const TEXT_SIZE_FILE: &str = "text-size.json";
+
+/// The saved pick (`text-size.json`), if the user chose one. `None` follows Windows.
 pub fn load_text_size_choice() -> Option<u32> {
-    read_trimmed(&settings_file("text-size.txt"))
-        .and_then(|v| v.parse::<u32>().ok())
-        .filter(|v| TEXT_SIZES.contains(v))
+    let path = settings_file(TEXT_SIZE_FILE);
+    if let Some(file) = read_json::<TextSizeFile>(&path) {
+        return file.percent.filter(|value| TEXT_SIZES.contains(value));
+    }
+    if !path.exists() {
+        if let Some(old) = read_trimmed(&settings_file("text-size.txt")) {
+            let percent = old
+                .parse::<u32>()
+                .ok()
+                .filter(|value| TEXT_SIZES.contains(value));
+            save_text_size_choice(percent);
+            remove_legacy("text-size.txt");
+            return percent;
+        }
+    }
+    None
 }
 
 pub fn save_text_size_choice(percent: Option<u32>) {
     match percent {
-        Some(percent) => write_best_effort(&settings_file("text-size.txt"), &percent.to_string()),
+        Some(percent) => {
+            let file = TextSizeFile {
+                percent: Some(percent),
+            };
+            write_json_best_effort(&settings_file(TEXT_SIZE_FILE), &file);
+        }
         None => {
-            let _ = std::fs::remove_file(settings_file("text-size.txt"));
+            let _ = std::fs::remove_file(settings_file(TEXT_SIZE_FILE));
         }
     }
+    remove_legacy("text-size.txt");
 }
 
 // ---------------------------------------------------------------------------------------------
 // Speeds-on-top window: remembered open/closed state and position
 // ---------------------------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct SpeedWindowFile {
+    open: bool,
+    x: Option<i32>,
+    y: Option<i32>,
+}
+
+const SPEED_WINDOW_FILE: &str = "speed-window.json";
+
+fn load_speed_window_file() -> SpeedWindowFile {
+    let path = settings_file(SPEED_WINDOW_FILE);
+    if let Some(file) = read_json::<SpeedWindowFile>(&path) {
+        return file;
+    }
+    if !path.exists() {
+        let legacy_open = settings_file("speed-window-open").exists();
+        let legacy_position = read_trimmed(&settings_file("speed-window.txt")).and_then(|text| {
+            let (x, y) = text.split_once(',')?;
+            Some((x.trim().parse::<i32>().ok()?, y.trim().parse::<i32>().ok()?))
+        });
+        if legacy_open || legacy_position.is_some() {
+            let file = SpeedWindowFile {
+                open: legacy_open,
+                x: legacy_position.map(|(x, _)| x),
+                y: legacy_position.map(|(_, y)| y),
+            };
+            save_speed_window_file(file);
+            let _ = std::fs::remove_file(settings_file("speed-window-open"));
+            remove_legacy("speed-window.txt");
+            return file;
+        }
+    }
+    SpeedWindowFile::default()
+}
+
+fn save_speed_window_file(file: SpeedWindowFile) {
+    write_json_best_effort(&settings_file(SPEED_WINDOW_FILE), &file);
+    let _ = std::fs::remove_file(settings_file("speed-window-open"));
+    remove_legacy("speed-window.txt");
+}
+
 pub fn load_speed_window_open() -> bool {
-    settings_file("speed-window-open").exists()
+    load_speed_window_file().open
 }
 
 pub fn save_speed_window_open(open: bool) {
-    let marker = settings_file("speed-window-open");
-    if open {
-        write_best_effort(&marker, "1");
-    } else {
-        let _ = std::fs::remove_file(marker);
-    }
+    let mut file = load_speed_window_file();
+    file.open = open;
+    save_speed_window_file(file);
 }
 
 /// The saved top-left corner of the speeds window, if it was ever dragged.
 pub fn load_speed_window_position() -> Option<(i32, i32)> {
-    let text = read_trimmed(&settings_file("speed-window.txt"))?;
-    let (x, y) = text.split_once(',')?;
-    Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+    let file = load_speed_window_file();
+    Some((file.x?, file.y?))
 }
 
 pub fn save_speed_window_position(x: i32, y: i32) {
-    write_best_effort(&settings_file("speed-window.txt"), &format!("{x},{y}"));
+    let mut file = load_speed_window_file();
+    file.x = Some(x);
+    file.y = Some(y);
+    save_speed_window_file(file);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -207,23 +341,76 @@ pub fn install_panic_hook() {
     }));
 }
 
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct CultureFile {
+    culture: String,
+}
+
+const CULTURE_FILE: &str = "culture.json";
+
 /// The saved culture name, if any (before normalization).
 pub fn load_saved_culture() -> Option<String> {
-    read_trimmed(&settings_file("culture.txt"))
+    let path = settings_file(CULTURE_FILE);
+    if let Some(file) = read_json::<CultureFile>(&path) {
+        let value = file.culture.trim();
+        return if value.is_empty() {
+            None
+        } else {
+            Some(value.to_string())
+        };
+    }
+    if !path.exists() {
+        if let Some(old) = read_trimmed(&settings_file("culture.txt")) {
+            if !old.is_empty() {
+                save_culture(&old);
+                remove_legacy("culture.txt");
+                return Some(old);
+            }
+        }
+    }
+    None
 }
 
 pub fn save_culture(code: &str) {
-    write_best_effort(&settings_file("culture.txt"), code);
+    let file = CultureFile {
+        culture: code.trim().to_string(),
+    };
+    write_json_best_effort(&settings_file(CULTURE_FILE), &file);
+    remove_legacy("culture.txt");
 }
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct SetupFile {
+    completed_at: Option<String>,
+}
+
+const SETUP_FILE: &str = "setup.json";
+const LEGACY_SETUP_MARKER: &str = "setup-complete";
 
 /// The first-run marker: absent until the wizard is finished or skipped.
 pub fn is_first_run() -> bool {
-    !settings_file("setup-complete").exists()
+    let path = settings_file(SETUP_FILE);
+    if let Some(file) = read_json::<SetupFile>(&path) {
+        return file
+            .completed_at
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty());
+    }
+    if path.exists() {
+        return !settings_file(LEGACY_SETUP_MARKER).exists();
+    }
+    !settings_file(LEGACY_SETUP_MARKER).exists()
 }
 
 pub fn mark_setup_complete() {
-    let marker = settings_file("setup-complete");
-    write_best_effort(&marker, &chrono::Utc::now().to_rfc3339());
+    let marker = settings_file(SETUP_FILE);
+    let file = SetupFile {
+        completed_at: Some(chrono::Utc::now().to_rfc3339()),
+    };
+    write_json_best_effort(&marker, &file);
+    let _ = std::fs::remove_file(settings_file(LEGACY_SETUP_MARKER));
 }
 
 /// The version this UI reports to the update checker.
@@ -266,18 +453,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn theme_round_trips_and_ignores_junk() {
+    fn theme_round_trips_through_json_and_ignores_junk() {
         let dir = std::env::temp_dir().join(format!("onl-settings-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        // Use the same file helpers the app uses, against a temporary folder.
-        let path = dir.join("theme.txt");
-        write_best_effort(&path, "Light");
-        assert_eq!(read_trimmed(&path).as_deref(), Some("Light"));
-        write_best_effort(&path, "purple");
-        assert_ne!(read_trimmed(&path).as_deref(), Some("Light"));
+        let path = dir.join("theme.json");
+        write_json_best_effort(
+            &path,
+            &ThemeFile {
+                theme: "light".into(),
+            },
+        );
+        let saved: ThemeFile = read_json(&path).unwrap();
+        assert_eq!(saved.theme, "light");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("\"theme\": \"light\""));
+        write_json_best_effort(
+            &path,
+            &ThemeFile {
+                theme: "purple".into(),
+            },
+        );
+        assert_ne!(read_json::<ThemeFile>(&path).unwrap().theme, "light");
         assert_eq!(Theme::Dark.toggled(), Theme::Light);
         assert_eq!(Theme::Light.toggled(), Theme::Dark);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn structured_settings_serialize_with_stable_json_shapes() {
+        let window = SpeedWindowFile {
+            open: true,
+            x: Some(120),
+            y: Some(-40),
+        };
+        let json = serde_json::to_string(&window).unwrap();
+        assert_eq!(json, r#"{"open":true,"x":120,"y":-40}"#);
+        let back: SpeedWindowFile = serde_json::from_str(r#"{"open":false}"#).unwrap();
+        assert!(!back.open);
+        assert_eq!((back.x, back.y), (None, None));
+
+        let setup = SetupFile {
+            completed_at: Some("2026-12-28T10:00:00Z".into()),
+        };
+        let json = serde_json::to_string(&setup).unwrap();
+        assert!(json.contains("\"completedAt\":\"2026-12-28T10:00:00Z\""), "{json}");
+        let default_setup: SetupFile = serde_json::from_str("{}").unwrap();
+        assert!(default_setup.completed_at.is_none());
+
+        let size = TextSizeFile {
+            percent: Some(130),
+        };
+        assert_eq!(serde_json::to_string(&size).unwrap(), r#"{"percent":130}"#);
+        let unit = SpeedUnitFile {
+            unit: "bits".into(),
+        };
+        assert_eq!(serde_json::to_string(&unit).unwrap(), r#"{"unit":"bits"}"#);
+        let culture = CultureFile {
+            culture: "es".into(),
+        };
+        assert_eq!(serde_json::to_string(&culture).unwrap(), r#"{"culture":"es"}"#);
     }
 
     #[test]
