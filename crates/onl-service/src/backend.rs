@@ -17,16 +17,18 @@ use onl_core::models::{
     AskAnswer, AskChoice, AskStatus, AutoPauseConfig, BandwidthAlertEvent, BandwidthAlertRule,
     BandwidthRule, ConnectionHistoryEvent, ConnectionHistoryQuery, GeoIpInfo, GeoIpStatus,
     HistoryRetention, HistoryRetentionChange, HistoryRetentionStatus, HostHistoryQuery,
-    HostUsageEntry, LatencyBucket, MeteredNetworks, NetworkState, NewAppAlertsStatus,
-    OpenConnection, PcLimitSuggestion, PluginManifest, ProcessTrafficInfo,
+    HostUsageEntry, IpNameEntry, IpNamesStatus, LatencyBucket, MeteredNetworks, NetworkState,
+    NewAppAlertsStatus, OpenConnection, PcLimitSuggestion, PluginManifest, ProcessTrafficInfo,
     ProcessVerificationInfo, ProcessVerificationStatus, ProfileChoice, ProfileChooser,
     ProfilesSnapshot, ProfilesState, ProfileTriggers, QualitySettingsChange, QualityStatus,
-    RestoreResult, TrafficSnapshot, WholePcLimit, WholePcLimitChange,
+    RestoreResult, TrafficSnapshot, WholePcLimit, WholePcLimitChange, MAX_IP_NAMES,
+    normalize_ip_name_ip, normalize_ip_name_label,
 };
 use onl_engine::monitoring::ConnectionLogEntry;
 use onl_engine::rules::QuotaState;
 use parking_lot::RwLock;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -420,6 +422,15 @@ pub trait ServiceBackend: Send + Sync {
         Err(BackendError::unavailable("notification settings unavailable"))
     }
 
+    // ---- Friendly IP names ----
+    fn ip_names(&self) -> IpNamesStatus {
+        IpNamesStatus::default()
+    }
+    /// Sets (or, with an empty name, removes) the friendly name for one IP address.
+    fn set_ip_name(&self, _ip: &str, _name: &str) -> Result<IpNamesStatus, BackendError> {
+        Err(BackendError::unavailable("IP names unavailable"))
+    }
+
     /// Why changes to rules, alerts and the whole-PC limit are refused, or `None`.
     fn changes_refused(&self) -> Option<String> {
         None
@@ -478,6 +489,11 @@ pub trait ServiceBackend: Send + Sync {
             "SET_NEW_APP_ALERTS" => {
                 let enabled = parse_new_app_alerts_request(payload).map_err(BackendError::invalid)?;
                 to_json(&self.set_new_app_alerts(enabled)?)
+            }
+            "IP_NAMES" => to_json(&self.ip_names()),
+            "SET_IP_NAME" => {
+                let (ip, name) = parse_ip_name_request(payload).map_err(BackendError::invalid)?;
+                to_json(&self.set_ip_name(&ip, &name)?)
             }
             "EXPORT_RULES" => {
                 let exported = self.export_rules()?;
@@ -1170,6 +1186,20 @@ pub(crate) fn parse_new_app_alerts_request(payload: &str) -> Result<bool, String
         .ok_or_else(|| "give {\"enabled\": true} or {\"enabled\": false}".to_string())
 }
 
+/// Parses `{"ip": "...", "name": "..."}` for setting or removing an IP's friendly name.
+pub(crate) fn parse_ip_name_request(payload: &str) -> Result<(String, String), String> {
+    let value: serde_json::Value = serde_json::from_str(payload.trim())
+        .map_err(|e| format!("invalid IP name: {e}"))?;
+    let ip = value
+        .get("ip")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "give {\"ip\": \"192.168.1.10\", \"name\": \"Home server\"}".to_string())?;
+    let name = value.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    Ok((ip.to_string(), name.to_string()))
+}
+
 /// Parses a `LATENCY_HISTORY` payload: empty or a number of hours, or `{"hours": N}`.
 pub(crate) fn parse_latency_hours(payload: &str) -> Result<i32, String> {
     let trimmed = payload.trim();
@@ -1328,6 +1358,7 @@ pub struct InMemoryBackend {
     metered_networks: RwLock<MeteredNetworks>,
     ask_when_metered: AtomicBool,
     new_app_alerts: RwLock<NewAppAlertsStatus>,
+    ip_names: RwLock<BTreeMap<String, String>>,
     virus_total_keys: RwLock<Option<Arc<VirusTotalKeySettings>>>,
 }
 
@@ -1370,6 +1401,7 @@ impl InMemoryBackend {
             metered_networks: RwLock::new(MeteredNetworks::default()),
             ask_when_metered: AtomicBool::new(false),
             new_app_alerts: RwLock::new(NewAppAlertsStatus::default()),
+            ip_names: RwLock::new(BTreeMap::new()),
             virus_total_keys: RwLock::new(None),
         }
     }
@@ -1494,6 +1526,38 @@ impl ServiceBackend for InMemoryBackend {
         let mut status = self.new_app_alerts.write();
         status.enabled = enabled;
         Ok(status.clone())
+    }
+
+    fn ip_names(&self) -> IpNamesStatus {
+        let names = self.ip_names.read();
+        IpNamesStatus {
+            names: names
+                .iter()
+                .map(|(ip, name)| IpNameEntry {
+                    ip: ip.clone(),
+                    name: name.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    fn set_ip_name(&self, ip: &str, name: &str) -> Result<IpNamesStatus, BackendError> {
+        let ip = normalize_ip_name_ip(ip).map_err(BackendError::invalid)?;
+        let trimmed = name.trim();
+        let mut names = self.ip_names.write();
+        if trimmed.is_empty() {
+            names.remove(&ip);
+        } else {
+            let label = normalize_ip_name_label(trimmed).map_err(BackendError::invalid)?;
+            if !names.contains_key(&ip) && names.len() >= MAX_IP_NAMES {
+                return Err(BackendError::invalid(format!(
+                    "at most {MAX_IP_NAMES} IP names can be saved"
+                )));
+            }
+            names.insert(ip, label);
+        }
+        drop(names);
+        Ok(self.ip_names())
     }
 
     fn diagnostics(&self) -> DiagnosticInfo {

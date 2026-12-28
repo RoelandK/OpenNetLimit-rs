@@ -538,6 +538,7 @@ impl TrafficStatsDb {
                     local_endpoint: row.get(6)?,
                     remote_endpoint: row.get(7)?,
                     remote_domain: row.get(8)?,
+                    remote_ip_name: None,
                     rule_name: row.get(9)?,
                 })
             })?;
@@ -569,6 +570,7 @@ impl TrafficStatsDb {
                     let last: String = row.get(5)?;
                     Ok(HostUsageEntry {
                         host: row.get(0)?,
+                        ip_name: None,
                         bytes_received: row.get(1)?,
                         bytes_sent: row.get(2)?,
                         connections: row.get(3)?,

@@ -147,6 +147,8 @@ pub struct OpenConnection {
     pub remote_port: i32,
     /// The name the PC looked up for the remote address, when a DNS answer gave one.
     pub remote_host: Option<String>,
+    /// Friendly name the user gave `remote_address`, when one is saved.
+    pub remote_ip_name: Option<String>,
     pub bytes_received: i64,
     pub bytes_sent: i64,
     /// Download rate over the service's last sampling window, 0 when it hasn't sampled yet.
@@ -166,6 +168,7 @@ impl Default for OpenConnection {
             remote_address: String::new(),
             remote_port: 0,
             remote_host: None,
+            remote_ip_name: None,
             bytes_received: 0,
             bytes_sent: 0,
             current_download_bytes_per_second: 0,

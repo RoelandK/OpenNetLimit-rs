@@ -10,7 +10,7 @@ use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use onl_core::ipc::DiagnosticInfo;
 use onl_core::models::*;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use uuid::Uuid;
 
 struct DemoProcess {
@@ -47,6 +47,7 @@ pub struct DemoService {
     pub auto_pause: AutoPauseConfig,
     pub metered: MeteredNetworks,
     pub new_app_alerts_enabled: bool,
+    pub ip_names: BTreeMap<String, String>,
     started_at: DateTime<Utc>,
     tick: u64,
     processes: Vec<DemoProcess>,
@@ -244,6 +245,11 @@ impl DemoService {
             },
             metered: MeteredNetworks { names: vec![] },
             new_app_alerts_enabled: true,
+            ip_names: BTreeMap::from([
+                ("93.184.216.34".to_string(), "Example update server".to_string()),
+                ("203.0.113.9".to_string(), "Metrics server".to_string()),
+                ("192.168.1.50".to_string(), "Home server".to_string()),
+            ]),
             started_at: now - Duration::hours(2),
             tick: 0,
             processes,
@@ -857,6 +863,7 @@ impl DemoService {
         let elapsed = self.tick.saturating_sub(last).max(1) as f64;
         let paused = self.paused;
         let established = Utc::now() - Duration::minutes(4);
+        let ip_names = self.ip_names.clone();
         self.connections
             .get_mut(&pid)
             .map(|conns| {
@@ -875,6 +882,7 @@ impl DemoService {
                             remote_address: c.remote_address.clone(),
                             remote_port: c.remote_port,
                             remote_host: c.remote_host.clone(),
+                            remote_ip_name: ip_names.get(&c.remote_address).cloned(),
                             bytes_received: c.bytes_received,
                             bytes_sent: c.bytes_sent,
                             current_download_bytes_per_second: 0,
@@ -885,6 +893,26 @@ impl DemoService {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    fn ip_names_status(&self) -> IpNamesStatus {
+        IpNamesStatus {
+            names: self
+                .ip_names
+                .iter()
+                .map(|(ip, name)| IpNameEntry {
+                    ip: ip.clone(),
+                    name: name.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    fn enrich_log_entries(&self, entries: &mut [crate::connection_log::ConnectionLogEntry]) {
+        for entry in entries {
+            entry.remote_ip_name = onl_core::models::ip_from_endpoint(&entry.remote_endpoint)
+                .and_then(|ip| self.ip_names.get(&ip.to_string()).cloned());
+        }
     }
 
     fn ask_status(&self) -> AskStatus {
@@ -989,13 +1017,47 @@ impl DemoService {
                 serde_json::to_string(&rules).unwrap_or_else(|_| "[]".into())
             }
             "CONNECTION_LOG" => {
-                let entries = crate::connection_log::demo_entries(Utc::now());
+                let mut entries = crate::connection_log::demo_entries(Utc::now());
+                self.enrich_log_entries(&mut entries);
                 serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into())
             }
             "CONNECTION_HISTORY" => {
                 let mut entries = crate::connection_log::demo_entries(Utc::now());
+                self.enrich_log_entries(&mut entries);
                 entries.reverse();
                 serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into())
+            }
+            "IP_NAMES" => serde_json::to_string(&self.ip_names_status()).unwrap_or_else(|_| "{}".into()),
+            "SET_IP_NAME" => {
+                let value: Option<Value> = serde_json::from_str(payload).ok();
+                let ip_raw = value
+                    .as_ref()
+                    .and_then(|v| v.get("ip"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let name_raw = value
+                    .as_ref()
+                    .and_then(|v| v.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                match onl_core::models::normalize_ip_name_ip(ip_raw) {
+                    Ok(ip) => {
+                        let trimmed = name_raw.trim();
+                        if trimmed.is_empty() {
+                            self.ip_names.remove(&ip);
+                            serde_json::to_string(&self.ip_names_status()).unwrap_or_else(|_| "{}".into())
+                        } else {
+                            match onl_core::models::normalize_ip_name_label(trimmed) {
+                                Ok(label) => {
+                                    self.ip_names.insert(ip, label);
+                                    serde_json::to_string(&self.ip_names_status()).unwrap_or_else(|_| "{}".into())
+                                }
+                                Err(error) => error_reply(&error),
+                            }
+                        }
+                    }
+                    Err(error) => error_reply(&error),
+                }
             }
             "QUALITY" => serde_json::to_string(&QualityStatus::default()).unwrap_or_else(|_| "{}".into()),
             "SET_QUALITY" => {
@@ -1036,9 +1098,10 @@ impl DemoService {
             }
             "HOSTS" => {
                 let now = Utc::now();
-                let entries = vec![
+                let mut entries = vec![
                     HostUsageEntry {
                         host: "cdn.steamstatic.com".into(),
+                        ip_name: None,
                         bytes_received: 184_320_000,
                         bytes_sent: 3_120_000,
                         connections: 6,
@@ -1054,6 +1117,7 @@ impl DemoService {
                     },
                     HostUsageEntry {
                         host: "example.com".into(),
+                        ip_name: None,
                         bytes_received: 2_450_000,
                         bytes_sent: 96_000,
                         connections: 3,
@@ -1076,7 +1140,26 @@ impl DemoService {
                             },
                         ],
                     },
+                    HostUsageEntry {
+                        host: "192.168.1.50".into(),
+                        ip_name: None,
+                        bytes_received: 840_000,
+                        bytes_sent: 120_000,
+                        connections: 2,
+                        first_seen: now - chrono::Duration::minutes(30),
+                        last_seen: now - chrono::Duration::minutes(2),
+                        apps: vec![HostAppUsage {
+                            process_name: "chrome".into(),
+                            bytes_received: 840_000,
+                            bytes_sent: 120_000,
+                            connections: 2,
+                            last_seen: now - chrono::Duration::minutes(2),
+                        }],
+                    },
                 ];
+                for entry in &mut entries {
+                    entry.ip_name = self.ip_names.get(&entry.host).cloned();
+                }
                 serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into())
             }
             "PORTS" => serde_json::json!([
@@ -1626,8 +1709,17 @@ mod tests {
         assert_eq!(history[0].process_name, "telemetry-agent");
         let hosts: Vec<HostUsageEntry> =
             serde_json::from_str(&demo.execute(r#"HOSTS {"days":30}"#)).unwrap();
-        assert_eq!(hosts.len(), 2);
+        assert_eq!(hosts.len(), 3);
         assert_eq!(hosts[1].apps.len(), 2);
+        let named = hosts.iter().find(|h| h.host == "192.168.1.50").unwrap();
+        assert_eq!(named.ip_name.as_deref(), Some("Home server"));
+        let names: IpNamesStatus = serde_json::from_str(&demo.execute("IP_NAMES")).unwrap();
+        assert_eq!(names.names.len(), 3);
+        let updated = demo.execute(r#"SET_IP_NAME {"ip":"192.168.1.50","name":"Living room NAS"}"#);
+        assert!(updated.contains("Living room NAS"), "{updated}");
+        let removed = demo.execute(r#"SET_IP_NAME {"ip":"192.168.1.50","name":""}"#);
+        assert!(!removed.contains("Living room NAS"), "{removed}");
+        assert!(demo.execute(r#"SET_IP_NAME {"ip":"router.local","name":"Router"}"#).contains("error"));
         let status: DiagnosticInfo = serde_json::from_str(&demo.execute("STATUS")).unwrap();
         assert_eq!(status.limit_overruns.len(), 2);
         assert!(status.limit_overruns.iter().any(|o| o.process_name == "OneDrive" && o.adapter.as_deref() == Some("Wi-Fi")));

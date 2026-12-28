@@ -26,6 +26,9 @@ pub struct ConnectionLogEntry {
     pub remote_endpoint: String,
     #[serde(default)]
     pub remote_domain: Option<String>,
+    /// Friendly name the user gave the remote IP, when one is saved.
+    #[serde(default)]
+    pub remote_ip_name: Option<String>,
     #[serde(default)]
     pub rule_name: Option<String>,
 }
@@ -41,6 +44,7 @@ impl Default for ConnectionLogEntry {
             local_endpoint: String::new(),
             remote_endpoint: String::new(),
             remote_domain: None,
+            remote_ip_name: None,
             rule_name: None,
         }
     }

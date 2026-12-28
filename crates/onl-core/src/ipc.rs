@@ -40,6 +40,7 @@ pub const READ_COMMANDS: &[&str] = &[
     "LATENCY_HISTORY",
     "RUN_SPEED_TEST",
     "NEW_APP_ALERTS",
+    "IP_NAMES",
 ];
 
 pub const WRITE_COMMANDS: &[&str] = &[
@@ -67,6 +68,7 @@ pub const WRITE_COMMANDS: &[&str] = &[
     "SET_HISTORY",
     "SET_QUALITY",
     "SET_NEW_APP_ALERTS",
+    "SET_IP_NAME",
     "RESTORE",
     "PREVIEW_RESTORE",
     "CLOSE_CONNECTION",

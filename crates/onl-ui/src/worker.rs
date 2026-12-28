@@ -120,6 +120,8 @@ pub enum Job {
     LatencyHistory { id: u64, hours: i32 },
     NewAppAlertsRead,
     NewAppAlertsSave { enabled: bool },
+    IpNamesRead,
+    IpNamesSet { ip: String, name: String },
     Ports,
     HistoryRetentionRead { id: u64 },
     SaveHistoryRetention { id: u64, change: HistoryRetentionChange },
@@ -180,6 +182,8 @@ pub enum Event {
     },
     NewAppAlerts { status: Option<NewAppAlertsStatus>, error: Option<String> },
     NewAppAlertsSaved { reply: Option<String> },
+    IpNames { status: Option<IpNamesStatus>, error: Option<String> },
+    IpNamesSaved { reply: Option<String> },
     Ports { rows: Option<Vec<crate::port_lookup::PortRow>>, error: Option<String> },
     HistoryRetentionRead { id: u64, reply: Option<String> },
     HistoryRetentionSaved { id: u64, reply: Option<String> },
@@ -445,6 +449,8 @@ impl Worker {
             Job::LatencyHistory { id, hours } => self.handle_latency_history(id, hours),
             Job::NewAppAlertsRead => self.handle_new_app_alerts_read(),
             Job::NewAppAlertsSave { enabled } => self.handle_new_app_alerts_save(enabled),
+            Job::IpNamesRead => self.handle_ip_names_read(),
+            Job::IpNamesSet { ip, name } => self.handle_ip_names_set(ip, name),
             Job::Ports => self.handle_ports(),
             Job::HistoryRetentionRead { id } => self.handle_history_retention_read(id),
             Job::SaveHistoryRetention { id, change } => self.handle_history_retention_save(id, change),
@@ -1142,6 +1148,28 @@ impl Worker {
         let payload = serde_json::json!({ "enabled": enabled }).to_string();
         let reply = self.command(&format!("SET_NEW_APP_ALERTS {payload}"));
         self.emit(Event::NewAppAlertsSaved { reply });
+    }
+
+    fn handle_ip_names_read(&mut self) {
+        let (status, error) = match self.command("IP_NAMES") {
+            None => (None, Some(text(self.lang, "IpNames_Unavailable").to_string())),
+            Some(raw) => match serde_json::from_str::<IpNamesStatus>(&raw) {
+                Ok(status) => (Some(status), None),
+                Err(_) => {
+                    let detail = actions::error_msg(Some(&raw))
+                        .map(|msg| msg.resolve(self.lang))
+                        .unwrap_or_else(|| text(self.lang, "IpNames_Unavailable").to_string());
+                    (None, Some(detail))
+                }
+            },
+        };
+        self.emit(Event::IpNames { status, error });
+    }
+
+    fn handle_ip_names_set(&mut self, ip: String, name: String) {
+        let payload = serde_json::json!({ "ip": ip, "name": name }).to_string();
+        let reply = self.command(&format!("SET_IP_NAME {payload}"));
+        self.emit(Event::IpNamesSaved { reply });
     }
 
     fn handle_ports(&mut self) {

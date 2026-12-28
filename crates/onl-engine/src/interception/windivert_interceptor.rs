@@ -652,6 +652,7 @@ where
             remote_address: c.flow_key.remote_address.to_string(),
             remote_port: c.flow_key.remote_port as i32,
             remote_host: dns_cache.lookup_domain(c.flow_key.remote_address),
+            remote_ip_name: None,
             bytes_received: c.bytes_received,
             bytes_sent: c.bytes_sent,
             current_download_bytes_per_second: c.current_download_bytes_per_second,
@@ -941,6 +942,7 @@ impl Inner {
                 local_endpoint: format!("{}:{}", flow_key.local_address, addr.flow_local_port()),
                 remote_endpoint: format!("{}:{}", flow_key.remote_address, addr.flow_remote_port()),
                 remote_domain: self.dns_cache.lookup_domain(flow_key.remote_address),
+                remote_ip_name: None,
                 rule_name: None,
             });
         } else if addr.event() == WINDIVERT_EVENT_FLOW_DELETED {
@@ -1272,6 +1274,7 @@ impl Inner {
                                 local_endpoint: format!("{}:{}", endpoints.local_address, endpoints.local_port),
                                 remote_endpoint: format!("{}:{}", endpoints.remote_address, endpoints.remote_port),
                                 remote_domain: resolved_domain.clone(),
+                                remote_ip_name: None,
                                 rule_name: Some("Ask mode".to_string()),
                             });
                         }
@@ -1309,6 +1312,7 @@ impl Inner {
                 local_endpoint: format!("{}:{}", endpoints.local_address, endpoints.local_port),
                 remote_endpoint: format!("{}:{}", endpoints.remote_address, endpoints.remote_port),
                 remote_domain: resolved_domain.clone(),
+                remote_ip_name: None,
                 rule_name: Some(if blocked_by_rule {
                     matching_rule.as_ref().map(|r| r.name.clone()).unwrap_or_default()
                 } else {

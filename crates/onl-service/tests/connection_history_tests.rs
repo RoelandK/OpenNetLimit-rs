@@ -276,6 +276,25 @@ fn connection_history_and_host_routes_and_pipe_commands_respond() {
     assert_eq!(reply.status_code, 200, "{}", reply.body);
     assert!(reply.body.contains("\"enabled\":true"), "{}", reply.body);
 
+    let req = RestApiRequest::new("GET", "/api/v1/ip-names", "", "", true, None);
+    let reply = router.handle(req);
+    assert_eq!(reply.status_code, 200, "{}", reply.body);
+    assert_eq!(reply.body, r#"{"names":[]}"#);
+    assert_eq!(backend.execute_command("IP_NAMES", "", false).unwrap(), r#"{"names":[]}"#);
+    let saved = backend
+        .execute_command("SET_IP_NAME", r#"{"ip":"192.168.1.10","name":"Home server"}"#, true)
+        .unwrap();
+    assert!(saved.contains("\"ip\":\"192.168.1.10\""), "{saved}");
+    assert!(saved.contains("\"name\":\"Home server\""), "{saved}");
+    let invalid = backend.execute_command("SET_IP_NAME", r#"{"ip":"router.local","name":"Router"}"#, true);
+    assert!(invalid.is_err());
+    let removed = backend
+        .execute_command("SET_IP_NAME", r#"{"ip":"192.168.1.10","name":""}"#, true)
+        .unwrap();
+    assert_eq!(removed, r#"{"names":[]}"#);
+    let blocked = backend.execute_command("SET_IP_NAME", r#"{"ip":"192.168.1.10","name":"Home"}"#, false);
+    assert!(blocked.is_err());
+
     let query = HostHistoryQuery { days: 0, limit: 9999 }.normalized();
     assert_eq!((query.days, query.limit), (1, 1000));
 }

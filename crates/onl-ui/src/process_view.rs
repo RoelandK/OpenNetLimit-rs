@@ -695,17 +695,23 @@ pub fn connection_key(c: &OpenConnection) -> String {
     format!("{}|{}|{}|{}|{}", c.protocol, c.local_address, c.local_port, c.remote_address, c.remote_port)
 }
 
+fn connection_remote(c: &OpenConnection) -> String {
+    if let Some(name) = c.remote_ip_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        return format!("{name} ({}:{})", c.remote_address, c.remote_port);
+    }
+    if c.remote_host.as_deref().is_some_and(|h| !h.is_empty()) {
+        format!("{}:{}", c.remote_host.as_deref().unwrap_or(""), c.remote_port)
+    } else {
+        format!("{}:{}", c.remote_address, c.remote_port)
+    }
+}
+
 impl ConnectionRow {
     pub fn from_connection(c: &OpenConnection) -> Self {
-        let remote = if c.remote_host.as_deref().is_none_or(|h| h.is_empty()) {
-            format!("{}:{}", c.remote_address, c.remote_port)
-        } else {
-            format!("{}:{}", c.remote_host.as_deref().unwrap_or(""), c.remote_port)
-        };
         Self {
             key: connection_key(c),
             protocol: c.protocol.to_uppercase(),
-            remote,
+            remote: connection_remote(c),
             remote_address: format!("{}:{}", c.remote_address, c.remote_port),
             local_port: c.local_port,
             since: c.established_at.with_timezone(&chrono::Local).format("%H:%M:%S").to_string(),
@@ -722,6 +728,7 @@ impl ConnectionRow {
             self.download_rate = rate_of(c.bytes_received - self.bytes_received, seconds);
             self.upload_rate = rate_of(c.bytes_sent - self.bytes_sent, seconds);
         }
+        self.remote = connection_remote(c);
         self.bytes_received = c.bytes_received;
         self.bytes_sent = c.bytes_sent;
     }
@@ -1340,8 +1347,14 @@ mod tests {
 
         // The same connection twice shows once.
         let mut dup = Vec::new();
-        update_connections(&mut dup, &[web.clone(), web], None);
+        update_connections(&mut dup, &[web.clone(), web.clone()], None);
         assert_eq!(dup.len(), 1);
+
+        // A saved IP name replaces the DNS host in the row, with the address kept beside it.
+        let mut named = web;
+        named.remote_ip_name = Some("Example server".into());
+        update_connections(&mut rows, &[named], Some(1.0));
+        assert_eq!(rows[0].remote, "Example server (93.184.216.34:443)");
     }
 
     #[test]

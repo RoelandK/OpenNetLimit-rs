@@ -27,6 +27,7 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
     let mut copy_clicked = false;
     let mut clear_clicked = false;
     let mut open_ports = false;
+    let mut open_ip_names = false;
     let mut toggle_index: Option<usize> = None;
     let mut toggle_host: Option<String> = None;
     let mut view_switch: Option<ConnectionLogView> = None;
@@ -99,6 +100,13 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                     if copy.clicked() {
                         copy_clicked = true;
                     }
+                }
+                if ui
+                    .add(compact_button(text(lang, "ConnLog_IpNames")))
+                    .on_hover_text(text(lang, "ConnLog_IpNamesHint"))
+                    .clicked()
+                {
+                    open_ip_names = true;
                 }
                 if ui
                     .add(compact_button(text(lang, "ConnLog_PortLookup")))
@@ -183,6 +191,9 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
     }
     if open_ports {
         app.port_lookup.open = true;
+    }
+    if open_ip_names {
+        app.open_ip_names();
     }
     if copy_clicked {
         let selected: Vec<usize> = app.connection_log_selected.iter().copied().collect();
@@ -407,7 +418,11 @@ fn show_hosts_table(
                                 }
                             });
                             cell(ui, host_w, |ui| {
-                                ui::ellipsis_label(ui, &entry.host, p.text, 12.5);
+                                let label = match entry.ip_name.as_deref().filter(|name| !name.trim().is_empty()) {
+                                    Some(name) => format!("{name} ({})", entry.host),
+                                    None => entry.host.clone(),
+                                };
+                                ui::ellipsis_label(ui, &label, p.text, 12.5);
                             });
                             cell(ui, apps_w, |ui| {
                                 ui.label(RichText::new(entry.apps.len().to_string()).size(12.0).color(p.muted));

@@ -220,6 +220,10 @@ impl RestApiRouter {
             ("PUT", "/api/v1/alerts/new-apps") => {
                 return self.set_new_app_alerts(&request.body);
             }
+            ("GET", "/api/v1/ip-names") => {
+                return RestApiResponse::json(200, &self.backend.ip_names());
+            }
+            ("PUT", "/api/v1/ip-names") => return self.set_ip_name(&request.body),
             ("PUT", "/api/v1/quality") => return self.set_quality(&request.body),
             ("GET", "/api/v1/quality/latency") => return self.get_latency_history(&query),
             ("POST", "/api/v1/speedtest") => {
@@ -540,6 +544,17 @@ impl RestApiRouter {
             Err(error) => return RestApiResponse::error(400, error),
         };
         match self.backend.set_new_app_alerts(enabled) {
+            Ok(status) => RestApiResponse::json(200, &status),
+            Err(e) => error_response(e),
+        }
+    }
+
+    fn set_ip_name(&self, body: &str) -> RestApiResponse {
+        let (ip, name) = match crate::backend::parse_ip_name_request(body) {
+            Ok(parsed) => parsed,
+            Err(error) => return RestApiResponse::error(400, error),
+        };
+        match self.backend.set_ip_name(&ip, &name) {
             Ok(status) => RestApiResponse::json(200, &status),
             Err(e) => error_response(e),
         }

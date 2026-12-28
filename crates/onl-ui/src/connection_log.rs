@@ -65,6 +65,7 @@ pub struct ConnectionLogEntry {
     pub local_endpoint: String,
     pub remote_endpoint: String,
     pub remote_domain: Option<String>,
+    pub remote_ip_name: Option<String>,
     pub rule_name: Option<String>,
 }
 
@@ -80,6 +81,7 @@ impl Default for ConnectionLogEntry {
             local_endpoint: String::new(),
             remote_endpoint: String::new(),
             remote_domain: None,
+            remote_ip_name: None,
             rule_name: None,
         }
     }
@@ -97,6 +99,7 @@ pub struct ConnectionLogRow {
     pub local_endpoint: String,
     pub remote_endpoint: String,
     pub remote_domain: Option<String>,
+    pub remote_ip_name: Option<String>,
     pub rule_name: String,
 }
 
@@ -112,6 +115,7 @@ impl ConnectionLogRow {
             local_endpoint: entry.local_endpoint,
             remote_endpoint: entry.remote_endpoint,
             remote_domain: entry.remote_domain,
+            remote_ip_name: entry.remote_ip_name,
             rule_name: entry.rule_name.unwrap_or_default(),
         }
     }
@@ -148,6 +152,9 @@ impl ConnectionLogRow {
     }
 
     pub fn remote_display(&self) -> String {
+        if let Some(name) = self.remote_ip_name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+            return format!("{name} ({})", self.remote_endpoint);
+        }
         match self.remote_domain.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
             Some(domain) => format!("{domain} ({})", self.remote_endpoint),
             None => self.remote_endpoint.clone(),
@@ -201,6 +208,7 @@ pub fn matches_filter(row: &ConnectionLogRow, action_filter: ConnectionLogAction
         row.process_name.clone(),
         row.remote_endpoint.clone(),
         row.remote_domain.clone().unwrap_or_default(),
+        row.remote_ip_name.clone().unwrap_or_default(),
         row.rule_name.clone(),
         row.rule_display(lang),
         row.protocol.clone(),
@@ -386,6 +394,7 @@ pub fn demo_rows(now: DateTime<Utc>) -> Vec<ConnectionLogRow> {
             local_endpoint: "192.168.1.24:54812".into(),
             remote_endpoint: "203.0.113.42:443".into(),
             remote_domain: Some("metrics.example.net".into()),
+            remote_ip_name: None,
             rule_name: Some("Block telemetry".into()),
         }),
         ConnectionLogRow::from_entry(ConnectionLogEntry {
@@ -398,6 +407,7 @@ pub fn demo_rows(now: DateTime<Utc>) -> Vec<ConnectionLogRow> {
             local_endpoint: "192.168.1.24:54790".into(),
             remote_endpoint: "198.51.100.17:443".into(),
             remote_domain: Some("updates.example.org".into()),
+            remote_ip_name: None,
             rule_name: Some("Ask mode".into()),
         }),
         ConnectionLogRow::from_entry(ConnectionLogEntry {
@@ -410,6 +420,7 @@ pub fn demo_rows(now: DateTime<Utc>) -> Vec<ConnectionLogRow> {
             local_endpoint: "192.168.1.24:54601".into(),
             remote_endpoint: "192.0.2.88:443".into(),
             remote_domain: Some("cdn.steamstatic.com".into()),
+            remote_ip_name: None,
             rule_name: None,
         }),
     ]
@@ -430,6 +441,7 @@ pub fn demo_entries(now: DateTime<Utc>) -> Vec<ConnectionLogEntry> {
             local_endpoint: row.local_endpoint,
             remote_endpoint: row.remote_endpoint,
             remote_domain: row.remote_domain,
+            remote_ip_name: row.remote_ip_name,
             rule_name: if row.rule_name.is_empty() { None } else { Some(row.rule_name) },
         })
         .collect()
@@ -657,5 +669,18 @@ mod tests {
         state.load_entries(entries);
         assert_eq!(state.entries, rows);
         assert!(state.entries[0].timestamp_utc > state.entries[2].timestamp_utc);
+    }
+
+    #[test]
+    fn saved_ip_name_replaces_the_domain_in_display_copy_and_search() {
+        let entry: ConnectionLogEntry = serde_json::from_str(
+            r#"{"sequence":1,"timestamp":"2026-12-21T18:00:00Z","processName":"browser","action":"Established","protocol":"TCP","localEndpoint":"192.168.1.10:50000","remoteEndpoint":"192.0.2.10:443","remoteDomain":"cdn.example.com","remoteIpName":"Home server"}"#,
+        )
+        .unwrap();
+        let row = ConnectionLogRow::from_entry(entry);
+        assert_eq!(row.remote_display(), "Home server (192.0.2.10:443)");
+        assert!(matches_filter(&row, ConnectionLogActionFilter::All, "home server", Lang::En));
+        assert!(matches_filter(&row, ConnectionLogActionFilter::All, "192.0.2.10", Lang::En));
+        assert!(row.format_tsv_line().contains("Home server (192.0.2.10:443)"));
     }
 }

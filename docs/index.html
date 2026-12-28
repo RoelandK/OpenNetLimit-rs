@@ -71,7 +71,7 @@
         </div>
         <div class="fact">
           <dt>Tests &amp; languages</dt>
-          <dd>1154 automated tests; UI in English, Español and 简体中文</dd>
+          <dd>1163 automated tests; UI in English, Español and 简体中文</dd>
         </div>
       </dl>
     </div>
@@ -155,6 +155,7 @@
           <li><strong>Connection and host history</strong> - connection decisions are persisted in SQLite for 7 days (Connection log tab <em>Events</em> view, <code>onl connections history</code>, <code>GET /api/v1/connections/history</code>), and open flows are summarised per host with each app's share (Hosts view, <code>onl hosts</code>, <code>GET /api/v1/hosts</code>), using observed domains, reverse DNS or the IP as the label.</li>
           <li><strong>Connection quality and speed test</strong> - latency tracking (off by default) against one IPv4/IPv6 target or automatic 8.8.8.8 then 9.9.9.9 (shared with follow-line and <code>onl pc-limit check</code>), a latency chart in the History tab, and a Cloudflare or custom speed test (about 25 MB down and 10 MB up) on demand or every 6 hours/daily, skipped on metered connections. Service traffic bypasses limits and stats.</li>
           <li><strong>New-app alerts and global shortcuts</strong> - the first time an app moves internet traffic it is announced once with a tray notification, a Settings list entry and an <code>app.firstSeen</code> plugin event; known apps are seeded silently in <code>known-apps.json</code>, and <code>GET/PUT /api/v1/alerts/new-apps</code> expose the toggle and events. Global shortcuts <code>Ctrl+Alt+P</code> (pause/resume), <code>Ctrl+Alt+O</code> (show window) and <code>Ctrl+Alt+S</code> (speeds on top) work in the tray and can be rebound in Settings &gt; Alerts &amp; shortcuts (<code>hotkeys.json</code>).</li>
+          <li><strong>Named IP addresses</strong> - friendly labels for IPv4/IPv6 addresses stored in <code>ip-names.json</code>, edited in the Connection log tab's <em>IP names</em> dialog or with <code>onl ip-names set/remove</code>, and served over <code>GET/PUT /api/v1/ip-names</code>. Open connections, connection log events and host history show the name with the address.</li>
           <li><strong>Port lookup</strong> - <em>Port lookup</em> on the Connection log tab shows which process owns each local TCP or UDP socket, with search by port, process, PID or address. The CLI has <code>onl ports [PORT]</code> and the REST API has <code>GET /api/v1/ports?port=443</code>; <code>PORTS [PORT]</code> works over the local pipe too.</li>
           <li><strong>Status-bar Pause / Resume button</strong> - one click beside Diagnostics to stop all limits and filtering (unloads WinDivert) or re-enable them.</li>
           <li><strong>Version info section in Settings</strong> - build details (version, upstream base, build type, architecture, engine, license) and links back to the project page, source code, releases, issue tracker, MCP guide, third-party notices, license and the original OpenNetLimit.</li>

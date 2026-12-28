@@ -26,12 +26,13 @@ use onl_core::models::{
     AskAnswer, AskChoice, AskStatus, AutoPauseConfig, BandwidthAlertEvent, BandwidthAlertRule,
     BandwidthRule, ConnectionEventRecord, ConnectionFlowRecord, ConnectionHistoryEvent,
     ConnectionHistoryQuery, GeoIpInfo, HistoryRetention, HistoryRetentionChange,
-    HistoryRetentionStatus, HostHistoryQuery, HostUsageEntry, KnownApp, KnownAppsFile,
-    LatencyBucket, LatencySummary, MeteredNetworks, NetworkState, NewAppAlertsStatus,
-    NewAppEvent, OpenConnection, PcLimitSuggestion, ProcessTrafficInfo,
-    ProcessVerificationInfo, ProfileChoice, ProfileChooser, ProfileTriggers, ProfilesSnapshot,
-    ProfilesState, QualitySettings, QualitySettingsChange, QualityStatus, RestoreResult,
-    SpeedTestResult, TrafficSnapshot, WholePcLimit, WholePcLimitChange,
+    HistoryRetentionStatus, HostHistoryQuery, HostUsageEntry, IpNameEntry, IpNamesFile,
+    IpNamesStatus, KnownApp, KnownAppsFile, LatencyBucket, LatencySummary, MeteredNetworks,
+    NetworkState, NewAppAlertsStatus, NewAppEvent, OpenConnection, PcLimitSuggestion,
+    ProcessTrafficInfo, ProcessVerificationInfo, ProfileChoice, ProfileChooser, ProfileTriggers,
+    ProfilesSnapshot, ProfilesState, QualitySettings, QualitySettingsChange, QualityStatus,
+    RestoreResult, SpeedTestResult, TrafficSnapshot, WholePcLimit, WholePcLimitChange,
+    MAX_IP_NAME_CHARS, MAX_IP_NAMES, ip_from_endpoint, normalize_ip_name_ip, normalize_ip_name_label,
 };
 use onl_engine::interception::cancel_token::CancelToken;
 use onl_engine::interception::driver_signature::DriverSignatureStatus;
@@ -48,7 +49,7 @@ use onl_engine::rules::{
     RuleEngine, RuleReconciler,
 };
 use parking_lot::{Mutex, RwLock};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -111,6 +112,8 @@ pub struct EngineHost {
     new_apps_seeded: AtomicBool,
     new_app_events: Mutex<VecDeque<NewAppEvent>>,
     new_app_alerts: RwLock<bool>,
+    /// Friendly names for IPv4/IPv6 addresses (`ip-names.json`).
+    ip_names: RwLock<BTreeMap<String, String>>,
     plugin_manager: Arc<PluginManager>,
     verifier: Arc<VirusTotalVerifier>,
     virus_total_options: VirusTotalOptions,
@@ -285,6 +288,7 @@ impl EngineHost {
         ping_target.apply_settings(&quality);
         let (known_apps, new_apps_seeded) = load_known_apps(&data_dir.join("known-apps.json"));
         let new_app_alerts = load_new_app_alerts(&data_dir.join("notifications.json"));
+        let ip_names = load_ip_names(&data_dir.join("ip-names.json"));
         let line_follower = LineFollower::new(rate_limiter.clone(), traffic_monitor.clone(), {
             let interceptor = interceptor.clone();
             move || interceptor.is_running()
@@ -330,6 +334,7 @@ impl EngineHost {
             new_apps_seeded: AtomicBool::new(new_apps_seeded),
             new_app_events: Mutex::new(VecDeque::new()),
             new_app_alerts: RwLock::new(new_app_alerts),
+            ip_names: RwLock::new(ip_names),
             plugin_manager,
             verifier,
             virus_total_options,
@@ -1215,6 +1220,41 @@ impl EngineHost {
         Ok(self.new_app_alerts_status())
     }
 
+    fn ip_names_status(&self) -> IpNamesStatus {
+        ip_names_status_from(&self.ip_names.read())
+    }
+
+    fn ip_name_for(&self, ip: &str) -> Option<String> {
+        let canonical = ip.trim().parse::<IpAddr>().ok()?.to_string();
+        self.ip_names.read().get(&canonical).cloned()
+    }
+
+    fn ip_name_for_endpoint(&self, endpoint: &str) -> Option<String> {
+        ip_from_endpoint(endpoint).and_then(|ip| self.ip_name_for(&ip.to_string()))
+    }
+
+    fn set_ip_name_setting(&self, ip: &str, name: &str) -> Result<IpNamesStatus, BackendError> {
+        let canonical = normalize_ip_name_ip(ip).map_err(BackendError::invalid)?;
+        let trimmed = name.trim();
+        let mut names = self.ip_names.read().clone();
+        if trimmed.is_empty() {
+            names.remove(&canonical);
+        } else {
+            let label = normalize_ip_name_label(trimmed).map_err(BackendError::invalid)?;
+            if !names.contains_key(&canonical) && names.len() >= MAX_IP_NAMES {
+                return Err(BackendError::invalid(format!(
+                    "At most {MAX_IP_NAMES} IP names can be saved."
+                )));
+            }
+            names.insert(canonical, label);
+        }
+        save_ip_names(&self.data_dir.join("ip-names.json"), &names).map_err(|error| {
+            BackendError::unavailable(format!("couldn't save IP names: {error}"))
+        })?;
+        *self.ip_names.write() = names.clone();
+        Ok(ip_names_status_from(&names))
+    }
+
     /// Runs a scheduled speed test when due, skipping metered connections.
     fn maybe_run_scheduled_speed_test(self: &Arc<Self>) {
         let Some(interval) = self.quality.read().speed_test_schedule.interval_seconds() else {
@@ -1695,6 +1735,61 @@ fn new_app_identity(process: &ProcessTrafficInfo) -> Option<(String, String, Opt
     Some((format!("name:{}", name.to_lowercase()), name.to_string(), process.process_path.clone()))
 }
 
+fn ip_names_status_from(names: &BTreeMap<String, String>) -> IpNamesStatus {
+    IpNamesStatus {
+        names: names
+            .iter()
+            .map(|(ip, name)| IpNameEntry {
+                ip: ip.clone(),
+                name: name.clone(),
+            })
+            .collect(),
+    }
+}
+
+fn load_ip_names(path: &std::path::Path) -> BTreeMap<String, String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    let Ok(file) = serde_json::from_str::<IpNamesFile>(&text) else {
+        return BTreeMap::new();
+    };
+    let mut names = BTreeMap::new();
+    for entry in file.names {
+        if names.len() >= MAX_IP_NAMES {
+            break;
+        }
+        let Ok(ip) = normalize_ip_name_ip(&entry.ip) else {
+            continue;
+        };
+        let Ok(label) = normalize_ip_name_label(&entry.name) else {
+            continue;
+        };
+        names.insert(ip, label);
+    }
+    names
+}
+
+fn save_ip_names(
+    path: &std::path::Path,
+    names: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let file = IpNamesFile {
+        names: names
+            .iter()
+            .map(|(ip, name)| IpNameEntry {
+                ip: ip.clone(),
+                name: name.clone(),
+            })
+            .collect(),
+    };
+    let json = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(path, json).map_err(|e| e.to_string())
+}
+
 fn load_known_apps(path: &std::path::Path) -> (HashMap<String, KnownApp>, bool) {
     match std::fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<KnownAppsFile>(&text) {
@@ -2034,7 +2129,11 @@ impl ServiceBackend for EngineHost {
     }
 
     fn connection_log(&self) -> Vec<ConnectionLogEntry> {
-        self.interceptor.get_recent_connection_log(100)
+        let mut entries = self.interceptor.get_recent_connection_log(100);
+        for entry in &mut entries {
+            entry.remote_ip_name = self.ip_name_for_endpoint(&entry.remote_endpoint);
+        }
+        entries
     }
 
     fn connection_history(
@@ -2046,9 +2145,13 @@ impl ServiceBackend for EngineHost {
             .lock()
             .clone()
             .ok_or_else(|| BackendError::unavailable("history unavailable"))?;
-        stats
+        let mut events = stats
             .get_connection_history(&query)
-            .map_err(|e| BackendError::internal(e.to_string()))
+            .map_err(|e| BackendError::internal(e.to_string()))?;
+        for event in &mut events {
+            event.remote_ip_name = self.ip_name_for_endpoint(&event.remote_endpoint);
+        }
+        Ok(events)
     }
 
     fn host_history(&self, query: HostHistoryQuery) -> Result<Vec<HostUsageEntry>, BackendError> {
@@ -2058,9 +2161,13 @@ impl ServiceBackend for EngineHost {
             .lock()
             .clone()
             .ok_or_else(|| BackendError::unavailable("history unavailable"))?;
-        stats
+        let mut hosts = stats
             .get_host_history(query.days, query.limit)
-            .map_err(|e| BackendError::internal(e.to_string()))
+            .map_err(|e| BackendError::internal(e.to_string()))?;
+        for host in &mut hosts {
+            host.ip_name = self.ip_name_for(&host.host);
+        }
+        Ok(hosts)
     }
 
     fn quality(&self) -> QualityStatus {
@@ -2094,6 +2201,14 @@ impl ServiceBackend for EngineHost {
         self.set_new_app_alerts_setting(enabled)
     }
 
+    fn ip_names(&self) -> IpNamesStatus {
+        self.ip_names_status()
+    }
+
+    fn set_ip_name(&self, ip: &str, name: &str) -> Result<IpNamesStatus, BackendError> {
+        self.set_ip_name_setting(ip, name)
+    }
+
     fn open_connections(&self, process_id: Option<u32>) -> Vec<OpenConnection> {
         let all = self.interceptor.get_open_connections(None);
         {
@@ -2104,10 +2219,15 @@ impl ServiceBackend for EngineHost {
             });
         }
         let closed = self.closed_connections.lock();
-        all.into_iter()
+        let mut connections: Vec<OpenConnection> = all
+            .into_iter()
             .filter(|connection| process_id.is_none_or(|id| connection.process_id == id))
             .filter(|connection| !closed.iter().any(|c| same_connection(c, connection)))
-            .collect()
+            .collect();
+        for connection in &mut connections {
+            connection.remote_ip_name = self.ip_name_for(&connection.remote_address);
+        }
+        connections
     }
 
     fn ask_status(&self) -> AskStatus {
@@ -3445,6 +3565,98 @@ repeated_bytes_sent: 0,
         assert!(seeded);
         assert!(known.contains_key("name:quietapp"));
         assert!(!load_new_app_alerts(&dir.join("notifications.json")));
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ip_names_save_load_remove_and_enrich_connection_and_host_history() {
+        let dir = temp_dir("ip_names");
+        let host = EngineHost::with_admin(dir.clone(), true);
+        let stats = Arc::new(TrafficStatsDb::new(dir.join("traffic.db")).unwrap());
+        let now = chrono::Utc::now();
+        stats
+            .record_connection_events(&[ConnectionEventRecord {
+                timestamp: now,
+                process_id: 42,
+                process_name: "browser".into(),
+                action: "Blocked".into(),
+                protocol: "TCP".into(),
+                local_endpoint: "192.168.1.2:50000".into(),
+                remote_endpoint: "192.168.1.10:443".into(),
+                remote_domain: Some("nas.local".into()),
+                rule_name: None,
+            }])
+            .unwrap();
+        stats
+            .upsert_connection_flows(&[ConnectionFlowRecord {
+                protocol: "TCP".into(),
+                local_address: "192.168.1.2".into(),
+                local_port: 50000,
+                remote_address: "192.168.1.10".into(),
+                remote_port: 443,
+                established_at: now,
+                last_seen_at: now,
+                process_id: 42,
+                process_name: "browser".into(),
+                process_path: None,
+                host: Some("192.168.1.10".into()),
+                bytes_received: 1_000,
+                bytes_sent: 200,
+            }])
+            .unwrap();
+        *host.stats.lock() = Some(stats);
+
+        assert!(host.ip_names_status().names.is_empty());
+        let status = host.set_ip_name_setting(" 192.168.1.10 ", " Home server ").unwrap();
+        assert_eq!(
+            status.names,
+            vec![IpNameEntry {
+                ip: "192.168.1.10".into(),
+                name: "Home server".into()
+            }]
+        );
+        let saved = std::fs::read_to_string(dir.join("ip-names.json")).unwrap();
+        assert!(saved.contains("\"ip\": \"192.168.1.10\""), "{saved}");
+        assert!(saved.contains("\"name\": \"Home server\""), "{saved}");
+        let status = host.set_ip_name_setting("2001:0DB8::0010", "NAS").unwrap();
+        assert_eq!(status.names.len(), 2);
+        assert_eq!(status.names[1].ip, "2001:db8::10");
+        assert_eq!(host.ip_name_for_endpoint("[2001:db8::10]:443").as_deref(), Some("NAS"));
+        assert!(host
+            .set_ip_name_setting("router.local", "Router")
+            .unwrap_err()
+            .message
+            .contains("IPv4 or IPv6"));
+        assert!(host
+            .set_ip_name_setting("192.168.1.11", &"x".repeat(MAX_IP_NAME_CHARS + 1))
+            .is_err());
+
+        let events = host
+            .connection_history(ConnectionHistoryQuery::default().normalized())
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].remote_ip_name.as_deref(), Some("Home server"));
+        let hosts = host
+            .host_history(HostHistoryQuery { days: 30, limit: 50 })
+            .unwrap();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].ip_name.as_deref(), Some("Home server"));
+
+        let removed = host.set_ip_name_setting("192.168.1.10", "").unwrap();
+        assert_eq!(removed.names.len(), 1);
+        let events = host
+            .connection_history(ConnectionHistoryQuery::default().normalized())
+            .unwrap();
+        assert_eq!(events[0].remote_ip_name, None);
+        let hosts = host
+            .host_history(HostHistoryQuery { days: 30, limit: 50 })
+            .unwrap();
+        assert_eq!(hosts[0].ip_name, None);
+        let loaded = load_ip_names(&dir.join("ip-names.json"));
+        assert_eq!(loaded.get("2001:db8::10").map(String::as_str), Some("NAS"));
+        assert!(!loaded.contains_key("192.168.1.10"));
+
         host.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

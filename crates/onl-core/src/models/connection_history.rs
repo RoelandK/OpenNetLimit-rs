@@ -45,6 +45,8 @@ pub struct ConnectionHistoryEvent {
     pub local_endpoint: String,
     pub remote_endpoint: String,
     pub remote_domain: Option<String>,
+    /// Friendly name the user gave the remote IP, when one is saved.
+    pub remote_ip_name: Option<String>,
     pub rule_name: Option<String>,
 }
 
@@ -60,6 +62,7 @@ impl Default for ConnectionHistoryEvent {
             local_endpoint: String::new(),
             remote_endpoint: String::new(),
             remote_domain: None,
+            remote_ip_name: None,
             rule_name: None,
         }
     }
@@ -184,6 +187,9 @@ pub struct HostAppUsage {
 #[serde(rename_all = "camelCase")]
 pub struct HostUsageEntry {
     pub host: String,
+    /// Friendly name when `host` is an IP address the user named.
+    #[serde(default)]
+    pub ip_name: Option<String>,
     pub bytes_received: i64,
     pub bytes_sent: i64,
     pub connections: i64,

@@ -5,6 +5,7 @@ pub mod alerts_shortcuts_ui;
 pub mod connection_log_tab;
 pub mod dialogs;
 pub mod history_tab;
+pub mod ip_names_ui;
 pub mod port_lookup_ui;
 pub mod power_watch_ui;
 pub mod profiles_ui;

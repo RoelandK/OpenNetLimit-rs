@@ -178,6 +178,9 @@ Commands:
                                   the ones on one local port
   hosts [--days N] [--limit N]    Hosts by bytes moved and their apps, from the
                                   persisted flow history (default 30 days, 50)
+  ip-names                        List named IP addresses
+  ip-names set <ip> <name...>     Give an IPv4 or IPv6 address a friendly name
+  ip-names remove <ip>            Remove the name for an IP address
 
   ask                             Ask mode: on or off, and what's waiting
   ask on | ask off                Hold programs no rule names off the network
@@ -386,6 +389,7 @@ impl<'a> App<'a> {
             "quotas" => self.get_json("/api/v1/quotas"),
             "connections" => self.handle_connections(&args[1..]),
             "hosts" | "host" => self.show_hosts(&args[1..]),
+            "ip-names" | "ip-name" => self.handle_ip_names(&args[1..]),
             "ports" | "port" => self.show_ports(&args[1..]),
             "ask" => self.handle_ask(&args[1..]),
             "alerts" => self.get_json("/api/v1/alerts/events"),
@@ -891,6 +895,57 @@ impl<'a> App<'a> {
         }
         let path = with_query("/api/v1/hosts", &params);
         self.get_json(&path)
+    }
+
+    fn handle_ip_names(&mut self, args: &[String]) -> CliResult {
+        if args.is_empty() || args[0].eq_ignore_ascii_case("list") {
+            let len = args.len();
+            if len > 1 {
+                self.error("Usage: onl ip-names [list]");
+                return Ok(1);
+            }
+            return self.get_json("/api/v1/ip-names");
+        }
+        match args[0].to_ascii_lowercase().as_str() {
+            "set" => {
+                if args.len() < 3 {
+                    self.error("Usage: onl ip-names set <ip> <name...>");
+                    return Ok(1);
+                }
+                let ip = match onl_core::models::normalize_ip_name_ip(&args[1]) {
+                    Ok(ip) => ip,
+                    Err(message) => {
+                        self.error(&format!("Error: {message}"));
+                        return Ok(1);
+                    }
+                };
+                let name = match onl_core::models::normalize_ip_name_label(&args[2..].join(" ")) {
+                    Ok(name) => name,
+                    Err(message) => {
+                        self.error(&format!("Error: {message}"));
+                        return Ok(1);
+                    }
+                };
+                let body = serde_json::json!({ "ip": ip, "name": name }).to_string();
+                self.put_json("/api/v1/ip-names", body)
+            }
+            "remove" | "delete" => {
+                if args.len() != 2 {
+                    self.error("Usage: onl ip-names remove <ip>");
+                    return Ok(1);
+                }
+                let ip = match onl_core::models::normalize_ip_name_ip(&args[1]) {
+                    Ok(ip) => ip,
+                    Err(message) => {
+                        self.error(&format!("Error: {message}"));
+                        return Ok(1);
+                    }
+                };
+                let body = serde_json::json!({ "ip": ip, "name": "" }).to_string();
+                self.put_json("/api/v1/ip-names", body)
+            }
+            _ => Ok(self.no_such_command(&format!("ip-names {}", args[0]))),
+        }
     }
 
     fn show_ports(&mut self, args: &[String]) -> CliResult {
@@ -4096,6 +4151,52 @@ mod tests {
             let r = run(&args, MockBackend::ok("[]"));
             assert_eq!(r.code, 1, "{args:?}");
             assert!(r.err.contains("whole number above 0"), "{args:?}: {}", r.err);
+            assert_eq!(r.backend.http_count(), 0, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn ip_names_commands_validate_and_build_the_change_body() {
+        let r = run(&["ip-names", "list"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert_eq!(
+            r.backend.http_calls.borrow()[0].1,
+            "http://127.0.0.1:47719/api/v1/ip-names"
+        );
+        let r = run(&["ip-names"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 0, "{}", r.err);
+
+        let r = run(&["ip-names", "set", "192.168.1.10", "Home", "server"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 0, "{}", r.err);
+        let calls = r.backend.http_calls.borrow();
+        assert_eq!(calls[0].0, HttpMethod::Put);
+        assert_eq!(calls[0].1, "http://127.0.0.1:47719/api/v1/ip-names");
+        let body: Value = serde_json::from_str(calls[0].3.as_deref().unwrap()).unwrap();
+        assert_eq!(body["ip"], "192.168.1.10");
+        assert_eq!(body["name"], "Home server");
+
+        let r = run(&["ip-names", "set", "2001:0DB8::0010", "NAS"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 0, "{}", r.err);
+        let body: Value = serde_json::from_str(r.backend.http_calls.borrow()[0].3.as_deref().unwrap()).unwrap();
+        assert_eq!(body["ip"], "2001:db8::10");
+
+        let r = run(&["ip-names", "remove", "192.168.1.10"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 0, "{}", r.err);
+        let body: Value = serde_json::from_str(r.backend.http_calls.borrow()[0].3.as_deref().unwrap()).unwrap();
+        assert_eq!(body["ip"], "192.168.1.10");
+        assert_eq!(body["name"], "");
+
+        for (args, expected) in [
+            (vec!["ip-names", "set", "router.local", "Router"], "Enter one IPv4 or IPv6 address"),
+            (vec!["ip-names", "set", "192.168.1.10", "  "], "Enter a name"),
+            (vec!["ip-names", "set", "192.168.1.10"], "ip-names set <ip> <name...>"),
+            (vec!["ip-names", "remove", "192.168.1.10:443"], "Enter one IPv4 or IPv6 address"),
+            (vec!["ip-names", "remove"], "ip-names remove <ip>"),
+            (vec!["ip-names", "list", "extra"], "Usage: onl ip-names"),
+        ] {
+            let r = run(&args, MockBackend::ok("{}"));
+            assert_eq!(r.code, 1, "{args:?}");
+            assert!(r.err.contains(expected), "{args:?}: {}", r.err);
             assert_eq!(r.backend.http_count(), 0, "{args:?}");
         }
     }

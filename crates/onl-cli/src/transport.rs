@@ -402,6 +402,9 @@ pub fn try_map_to_pipe_command(
             if eq_path(path, "/api/v1/alerts/new-apps") {
                 return Some("NEW_APP_ALERTS".into());
             }
+            if eq_path(path, "/api/v1/ip-names") {
+                return Some("IP_NAMES".into());
+            }
             if eq_path(path, "/api/v1/alerts/events") {
                 return Some("ALERT_EVENTS".into());
             }
@@ -598,6 +601,9 @@ pub fn try_map_to_pipe_command(
             }
             if eq_path(path, "/api/v1/alerts/new-apps") {
                 return Some(format!("SET_NEW_APP_ALERTS {}", compact_json(json_body)));
+            }
+            if eq_path(path, "/api/v1/ip-names") {
+                return Some(format!("SET_IP_NAME {}", compact_json(json_body)));
             }
             None
         }
@@ -1154,6 +1160,11 @@ mod tests {
         assert_eq!(
             map(HttpMethod::Put, "/api/v1/alerts/new-apps", Some(r#"{"enabled":false}"#)).as_deref(),
             Some(r#"SET_NEW_APP_ALERTS {"enabled":false}"#)
+        );
+        assert_eq!(map(HttpMethod::Get, "/api/v1/ip-names", None).as_deref(), Some("IP_NAMES"));
+        assert_eq!(
+            map(HttpMethod::Put, "/api/v1/ip-names", Some(r#"{"ip":"192.168.1.10","name":"Home server"}"#)).as_deref(),
+            Some(r#"SET_IP_NAME {"ip":"192.168.1.10","name":"Home server"}"#)
         );
         assert_eq!(map(HttpMethod::Get, "/api/v1/ports", None).as_deref(), Some("PORTS"));
         assert_eq!(map(HttpMethod::Get, "/api/v1/ports?port=443", None).as_deref(), Some("PORTS 443"));

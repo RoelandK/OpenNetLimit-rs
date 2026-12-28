@@ -400,6 +400,8 @@ pub struct OnlApp {
     pub hotkey_errors: Vec<String>,
     /// The "Which process is using a port?" lookup dialog.
     pub port_lookup: crate::port_lookup::PortLookupState,
+    /// Friendly names for IPv4/IPv6 addresses (`ip-names.json`).
+    pub ip_names: crate::ip_names::IpNamesState,
 
     // Settings
     pub diagnostics_message: Option<(String, bool)>,
@@ -639,6 +641,7 @@ impl OnlApp {
             hotkey_message: None,
             hotkey_errors: Vec::new(),
             port_lookup: crate::port_lookup::PortLookupState::default(),
+            ip_names: crate::ip_names::IpNamesState::default(),
             diagnostics_message: None,
             diagnostics_detail: None,
             diagnostics_working: false,
@@ -1052,6 +1055,32 @@ impl OnlApp {
         self.hotkey_errors.clear();
     }
 
+    pub fn open_ip_names(&mut self) {
+        self.ip_names.open = true;
+        self.request_ip_names();
+    }
+
+    pub fn request_ip_names(&mut self) {
+        if self.ip_names.pending {
+            return;
+        }
+        self.ip_names.pending = true;
+        self.ip_names.loading = true;
+        self.ip_names.error = None;
+        self.send(Job::IpNamesRead);
+    }
+
+    pub fn save_ip_name(&mut self, ip: String, name: String) {
+        if self.ip_names.pending {
+            return;
+        }
+        self.ip_names.pending = true;
+        self.ip_names.error = None;
+        self.ip_names.message = None;
+        self.ip_names.form_error = None;
+        self.send(Job::IpNamesSet { ip, name });
+    }
+
     pub fn request_connection_tab(&mut self) {
         if self.connection_log_view == crate::connection_log::ConnectionLogView::Hosts {
             self.request_host_history();
@@ -1445,6 +1474,7 @@ impl OnlApp {
                     self.new_app_message = None;
                     self.new_app_initialized = false;
                     self.seen_new_app_ids.clear();
+                    self.ip_names.reset();
                 } else {
                     // Switching between the real service and the demo backend (or changing which
                     // kind of demo mode is active) makes every list stale: drop it and reload.
@@ -1587,6 +1617,41 @@ impl OnlApp {
                             .unwrap_or_else(|| text(self.lang, "Settings_NewAppAlertsFailed").to_string());
                         self.new_app_message = Some((detail, true));
                         self.request_new_app_alerts();
+                    }
+                }
+            }
+            Event::IpNames { status, error } => {
+                self.ip_names.pending = false;
+                self.ip_names.loading = false;
+                match status {
+                    Some(status) => self.ip_names.apply_status(status),
+                    None => {
+                        self.ip_names.error = Some(
+                            error.unwrap_or_else(|| text(self.lang, "IpNames_Unavailable").to_string()),
+                        );
+                    }
+                }
+            }
+            Event::IpNamesSaved { reply } => {
+                match reply
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<IpNamesStatus>(raw).ok())
+                {
+                    Some(status) => {
+                        self.ip_names.apply_status(status);
+                        self.ip_names.message = Some((text(self.lang, "IpNames_Saved").to_string(), false));
+                        self.ip_names.ip_text.clear();
+                        self.ip_names.name_text.clear();
+                        self.ip_names.form_error = None;
+                    }
+                    None => {
+                        let detail = reply
+                            .as_deref()
+                            .and_then(|raw| crate::actions::error_msg(Some(raw)))
+                            .map(|msg| msg.resolve(self.lang))
+                            .unwrap_or_else(|| text(self.lang, "IpNames_Unavailable").to_string());
+                        self.ip_names.pending = false;
+                        self.ip_names.error = Some(detail);
                     }
                 }
             }
@@ -1845,6 +1910,7 @@ impl OnlApp {
         self.new_app_message = None;
         self.new_app_initialized = false;
         self.seen_new_app_ids.clear();
+        self.ip_names.reset();
         self.history_retention = None;
         self.history_retention_draft = None;
         self.history_retention_pending = false;

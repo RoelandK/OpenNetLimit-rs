@@ -22,6 +22,10 @@ impl HostHistoryState {
                 needle.is_empty()
                     || entry.host.to_lowercase().contains(&needle)
                     || entry
+                        .ip_name
+                        .as_deref()
+                        .is_some_and(|name| name.to_lowercase().contains(&needle))
+                    || entry
                         .apps
                         .iter()
                         .any(|app| app.process_name.to_lowercase().contains(&needle))
@@ -47,6 +51,7 @@ mod tests {
     fn host(name: &str, app: &str, down: i64) -> HostUsageEntry {
         HostUsageEntry {
             host: name.into(),
+            ip_name: None,
             bytes_received: down,
             bytes_sent: down / 2,
             connections: 2,
@@ -76,6 +81,10 @@ mod tests {
         state.search_text = "telemetry".into();
         assert_eq!(state.visible()[0].host, "192.0.2.10");
         state.search_text = "192.0.2".into();
+        assert_eq!(state.visible()[0].host, "192.0.2.10");
+        state.rows[1].ip_name = Some("Home server".into());
+        state.search_text = "home".into();
+        assert_eq!(state.visible().len(), 1);
         assert_eq!(state.visible()[0].host, "192.0.2.10");
         state.search_text = "firefox".into();
         assert!(state.visible().is_empty());

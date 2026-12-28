@@ -333,6 +333,25 @@ pub static EXTRA: &[(&str, &str, &str, &str)] = &[
     ("Settings_ShortcutsDefaults", "Reset to defaults", "Restablecer predeterminados", "恢复默认"),
     ("Alert_NewAppTitle", "New app online", "Nueva app en línea", "新应用已联网"),
     ("Alert_NewAppBody", "{0} connected to the internet for the first time.", "{0} se conectó a Internet por primera vez.", "{0} 首次连接到互联网。"),
+    // ----- Friendly IP names ----------------------------------------------------------------
+    ("ConnLog_IpNames", "IP names", "Nombres de IP", "IP 名称"),
+    ("ConnLog_IpNamesHint", "Give IP addresses friendly names shown in connections and history.", "Da nombres amigables a las direcciones IP para verlas en conexiones e historial.", "为 IP 地址设置友好名称，显示在连接和历史记录中。"),
+    ("IpNames_Title", "IP names", "Nombres de IP", "IP 名称"),
+    ("IpNames_Subtitle", "Friendly names for IPv4 and IPv6 addresses. They replace raw addresses in open connections, connection log events and host history.", "Nombres amigables para direcciones IPv4 e IPv6. Sustituyen a las direcciones en conexiones abiertas, eventos del registro de conexiones e historial de hosts.", "IPv4 和 IPv6 地址的友好名称。它们会替换打开的连接、连接日志事件和主机历史中的原始地址。"),
+    ("IpNames_Address", "IP address", "Dirección IP", "IP 地址"),
+    ("IpNames_Name", "Name", "Nombre", "名称"),
+    ("IpNames_AddressHint", "192.168.1.10 or 2001:db8::10", "192.168.1.10 o 2001:db8::10", "192.168.1.10 或 2001:db8::10"),
+    ("IpNames_NameHint", "Home server", "Servidor de casa", "家庭服务器"),
+    ("IpNames_Add", "Save name", "Guardar nombre", "保存名称"),
+    ("IpNames_Edit", "Edit", "Editar", "编辑"),
+    ("IpNames_Remove", "Remove", "Quitar", "移除"),
+    ("IpNames_Empty", "No named IP addresses yet.", "Todavía no hay direcciones IP con nombre.", "尚无已命名的 IP 地址。"),
+    ("IpNames_ColumnAddress", "IP address", "Dirección IP", "IP 地址"),
+    ("IpNames_ColumnName", "Name", "Nombre", "名称"),
+    ("IpNames_Saved", "IP names saved.", "Nombres de IP guardados.", "IP 名称已保存。"),
+    ("IpNames_Unavailable", "IP names are unavailable.", "Los nombres de IP no están disponibles.", "IP 名称不可用。"),
+    ("IpNames_InvalidAddress", "Enter one IPv4 or IPv6 address, like 192.168.1.10.", "Escribe una dirección IPv4 o IPv6, como 192.168.1.10.", "请输入一个 IPv4 或 IPv6 地址，例如 192.168.1.10。"),
+    ("IpNames_InvalidName", "Enter a name of 1 to 64 characters.", "Escribe un nombre de 1 a 64 caracteres.", "请输入 1 到 64 个字符的名称。"),
 ];
 
 fn lookup_in(entries: &'static [(&'static str, &'static str)], key: &str) -> Option<&'static str> {

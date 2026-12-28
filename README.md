@@ -82,6 +82,10 @@ on first run.
   `known-apps.json`, and the toggle is stored in `notifications.json`. Global shortcuts
   `Ctrl+Alt+P` (pause/resume), `Ctrl+Alt+O` (show window) and `Ctrl+Alt+S` (speeds on top) work
   while the app runs in the tray; they can be rebound or cleared in Settings (`hotkeys.json`).
+- **Named IP addresses**: give IPv4 or IPv6 addresses friendly names in the Connection log tab's
+  *IP names* dialog, with `onl ip-names set/remove` or `GET/PUT /api/v1/ip-names`. Names are stored
+  by the service in `ip-names.json` and replace raw addresses in open connections, connection log
+  events, host history and their CLI/REST output.
 - **Quotas and alerts**: daily, weekly or monthly data caps with a reset day, Throttle / Block /
   Warn only, active-hours counting and a forecast of whether the cap will last; speed-threshold
   alerts with cooldowns.
@@ -172,6 +176,10 @@ Unique to this Rust port (not in any C# OpenNetLimit version):
   and `NEW_APP_ALERTS` / `SET_NEW_APP_ALERTS` expose the toggle and recent events. Default
   shortcuts `Ctrl+Alt+P`, `Ctrl+Alt+O` and `Ctrl+Alt+S` work in the tray and are rebindable in
   Settings > Alerts & shortcuts, stored per user in `hotkeys.json`.
+- **Named IP addresses** - friendly labels stored in `%ProgramData%\OpenNetLimit\ip-names.json`,
+  edited from the Connection log tab or with `onl ip-names set <ip> <name>` / `onl ip-names remove
+  <ip>`, and served over `GET/PUT /api/v1/ip-names` (`IP_NAMES` / `SET_IP_NAME` on the pipe). Open
+  connections, connection log events and host history show the label with the address beside it.
 - **Port lookup** - *Port lookup* on the Connection log tab shows which process owns each local TCP
   or UDP socket, with search by port, process, PID or address. The CLI has `onl ports [PORT]` and
   the REST API has `GET /api/v1/ports?port=443`; `PORTS [PORT]` works over the local pipe too.
@@ -222,7 +230,7 @@ Requirements: Windows 10/11 x64, stable Rust and a C compiler for the bundled SQ
 MinGW-w64 gcc; the original port was developed with `x86_64-pc-windows-gnu` and MinGW in `PATH`).
 
 ```powershell
-cargo test --workspace          # 1154 tests
+cargo test --workspace          # 1163 tests
 cargo build --release --workspace
 ./scripts/build-release.ps1     # assembles .\dist and downloads WinDivert 2.2.2 x64
 ./scripts/build-installer.ps1   # optional: compiles OpenNetLimit-RS-<version>-setup.exe (Inno Setup 6.3+)
@@ -234,7 +242,8 @@ unless `-SkipInstaller` is passed. For development, `onl-service.exe --console` 
 host in a console window. Data lives in `%ProgramData%\OpenNetLimit` (`rules.json`,
 `alerts.json`, `quotas.json`, `pc-limit.json`, `ask-mode.json`, `profiles.json`,
 `auto-pause.json`, `metered-networks.json`, `history.json`, `quality.json`, `known-apps.json`,
-`notifications.json`, `traffic.db`, ...). Per-user UI settings such as `hotkeys.json` live in
+`notifications.json`, `ip-names.json`, `traffic.db`, ...). Per-user UI settings such as
+`hotkeys.json` live in
 `%LOCALAPPDATA%\OpenNetLimit`.
 
 The REST listener supports `https://` prefixes with a certificate from
@@ -254,13 +263,13 @@ It walks the tabs, saves `realtime.png`, `rules.png`, `history.png`, `settings.p
 | `crates/onl-core` | lib `onl_core` | Models, JSON enums, rule matching, whole-PC limit, helpers, IPC command names (no unsafe code) |
 | `crates/onl-engine` | lib `onl_engine` | Token buckets, fair share, per-process and shared app limiter, line follower, packet scheduler, rule engine with profiles/publisher filters/scopes, quotas with reset days and forecasts, alerts, Ask mode, process families, ETW DNS watcher, auto-pause watcher, flow tracking, DNS, socket owners, tunnels, WinDivert FFI and packet loop, driver lifecycle and signature expiry, ServiceHosts exit watching, NLM COM events |
 | `crates/onl-service` | lib + `onl-service.exe` | Windows service host and console mode, Event Log writer, state files, SQLite history with retention and scope split, persisted connection events and host flow history, named-pipe server with restart backoff, REST API (HTTP and HTTPS) with Host/Origin checks, API key and VirusTotal key storage, backup/restore, profiles, auto-pause, metered networks, plugins, GeoIP, VirusTotal |
-| `crates/onl-cli` | `onl.exe` | Full CLI (`status`, `snapshot`, `rules` (incl. `explain`, `missing`), `stats`, `pc-limit` (incl. `suggest`), `connections` (incl. `history`, `close`), `hosts`, `ports`, `ask` (incl. `metered`), `alerts`, `groups`, `quotas`, `history`, `profile`, `auto-pause`, `metered`, `backup`/`restore`, `data`, `update`, `plugins`, `pause`/`resume`, `selftest`, `diagnose`, `api-key`, `virustotal-key`) and the MCP stdio bridge |
+| `crates/onl-cli` | `onl.exe` | Full CLI (`status`, `snapshot`, `rules` (incl. `explain`, `missing`), `stats`, `pc-limit` (incl. `suggest`), `connections` (incl. `history`, `close`), `hosts`, `ports`, `ip-names`, `ask` (incl. `metered`), `alerts`, `groups`, `quotas`, `history`, `profile`, `auto-pause`, `metered`, `backup`/`restore`, `data`, `update`, `plugins`, `pause`/`resume`, `selftest`, `diagnose`, `api-key`, `virustotal-key`) and the MCP stdio bridge |
 | `crates/onl-mcp` | lib `onl_mcp` | MCP server: 28 tools, 5 resources, 4 prompts, legacy and 2026-07-28 protocol revisions, shared by `onl mcp` and `POST /mcp` |
 | `crates/onl-ui` | `onl-ui.exe` | eframe/egui desktop dashboard in English, Spanish and Simplified Chinese: real-time table, connection log tab with Events/Hosts history and port lookup, rules/alerts with profile toolbar, history charts, settings with in-app editors (profiles, auto-pause, metered networks, backup/restore, history retention, updates, power watch), zip diagnostics, first-run wizard, demo mode, notification-area icon |
 
 ## Tests
 
-1154 tests pass with `cargo test --workspace`: rule matching and validation, token buckets / fair
+1163 tests pass with `cargo test --workspace`: rule matching and validation, token buckets / fair
 share / shared app limits / whole-PC limits, scope-split traffic accounting, follow-line
 adaptation, quota periods, reset days, forecasts and persistence, Ask mode with publisher
 verification, process families, TLS ClientHello parsing, flow tracking with clock-rollback-safe
