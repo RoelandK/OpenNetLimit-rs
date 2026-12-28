@@ -875,6 +875,8 @@ impl DemoService {
                             remote_host: c.remote_host.clone(),
                             bytes_received: c.bytes_received,
                             bytes_sent: c.bytes_sent,
+                            current_download_bytes_per_second: 0,
+                            current_upload_bytes_per_second: 0,
                             established_at: established,
                         }
                     })

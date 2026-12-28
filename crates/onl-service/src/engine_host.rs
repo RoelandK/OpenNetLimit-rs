@@ -54,6 +54,7 @@ use uuid::Uuid;
 const ADMIN_REQUIRED_MESSAGE: &str =
     "The service isn't running as administrator, so it didn't load your rules and can't save changes to them.";
 const STATS_INTERVAL: Duration = Duration::from_secs(10);
+const CONNECTION_RATE_INTERVAL: Duration = Duration::from_secs(1);
 const ALERT_INTERVAL: Duration = Duration::from_secs(5);
 const FLOW_PURGE_INTERVAL: Duration = Duration::from_secs(300);
 const QUOTA_RESET_CHECK_INTERVAL: Duration = Duration::from_secs(60);
@@ -1238,6 +1239,7 @@ fn maintenance_loop(weak: Weak<EngineHost>, stats: Option<Arc<TrafficStatsDb>>) 
     let mut last_schedule = Instant::now();
     let mut last_reset_check = Instant::now();
     let mut last_alert = Instant::now();
+    let mut last_connection_rates = Instant::now();
     let mut last_stats = Instant::now();
     let mut last_purge = Instant::now();
     let mut last_service_refresh = Instant::now();
@@ -1280,6 +1282,10 @@ fn maintenance_loop(weak: Weak<EngineHost>, stats: Option<Arc<TrafficStatsDb>>) 
         if now.duration_since(last_alert) >= ALERT_INTERVAL {
             last_alert = now;
             host.alert_tracker.update();
+        }
+        if now.duration_since(last_connection_rates) >= CONNECTION_RATE_INTERVAL {
+            last_connection_rates = now;
+            host.flows.sample_connection_rates();
         }
         if now.duration_since(last_program_watch) >= PROGRAM_WATCH_INTERVAL {
             last_program_watch = now;

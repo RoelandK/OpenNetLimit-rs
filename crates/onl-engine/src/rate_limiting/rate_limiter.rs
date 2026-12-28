@@ -13,6 +13,26 @@ use uuid::Uuid;
 /// callers never start with this, so they are left alone when the app of a process changes.
 const APP_KEY_PREFIX: &str = "app|";
 
+/// A per-connection rule bucket with no traffic for this long is dropped on the next cleanup.
+const FLOW_BUCKET_IDLE_MS: i64 = 120_000;
+/// The most per-connection rule buckets kept at once; the stalest are evicted above it.
+const MAX_FLOW_BUCKETS: usize = 16_384;
+/// How many buckets may exist before idle ones are swept on the next new bucket.
+const FLOW_BUCKET_SWEEP_AT: usize = 1_024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FlowBucketKey {
+    rule_id: Uuid,
+    flow: i64,
+}
+
+#[derive(Default)]
+struct FlowBucket {
+    download: Option<Arc<TokenBucket>>,
+    upload: Option<Arc<TokenBucket>>,
+    last_used_ms: i64,
+}
+
 #[derive(Default)]
 struct RuleRates {
     download: Option<Arc<TokenBucket>>,
@@ -120,6 +140,8 @@ struct AppsState {
 struct Inner {
     buckets: Mutex<HashMap<u32, ProcessBuckets>>,
     rule_buckets: Mutex<HashMap<Uuid, RuleRates>>,
+    /// One bucket per rule and connection for rules that limit each connection separately.
+    flow_buckets: Mutex<HashMap<FlowBucketKey, FlowBucket>>,
     apps: Mutex<AppsState>,
     machine: RwLock<Option<Arc<MachineBuckets>>>,
     /// Limits change one at a time, so two processes of an app can't each make its budget.
@@ -151,6 +173,7 @@ impl ProcessRateLimiter {
             inner: Arc::new(Inner {
                 buckets: Mutex::new(HashMap::new()),
                 rule_buckets: Mutex::new(HashMap::new()),
+                flow_buckets: Mutex::new(HashMap::new()),
                 apps: Mutex::new(AppsState {
                     entries: HashMap::new(),
                     last_share_id: u32::MAX as u64,
@@ -577,23 +600,144 @@ impl ProcessRateLimiter {
         Some(delay.max(shared_delay))
     }
 
+    /// Finds or creates the bucket a `limit_each_connection` rule gives one connection in one
+    /// direction, dropping idle and then stalest buckets when the table has grown too far.
+    fn flow_bucket(&self, rule_id: Uuid, flow: i64, is_upload: bool, rate: i64) -> Option<Arc<TokenBucket>> {
+        if rate <= 0 {
+            return None;
+        }
+        let now_ms = (self.inner.clock_ms)();
+        let mut buckets = self.inner.flow_buckets.lock();
+        if buckets.len() >= FLOW_BUCKET_SWEEP_AT {
+            buckets.retain(|_, bucket| now_ms.saturating_sub(bucket.last_used_ms) < FLOW_BUCKET_IDLE_MS);
+        }
+        if buckets.len() >= MAX_FLOW_BUCKETS {
+            let mut ages: Vec<(i64, FlowBucketKey)> = buckets
+                .iter()
+                .map(|(key, bucket)| (bucket.last_used_ms, *key))
+                .collect();
+            ages.sort_by_key(|(last_used, _)| *last_used);
+            let remove = buckets.len() + 1 - MAX_FLOW_BUCKETS;
+            for (_, key) in ages.into_iter().take(remove) {
+                buckets.remove(&key);
+            }
+        }
+        let key = FlowBucketKey { rule_id, flow };
+        let entry = buckets.entry(key).or_default();
+        entry.last_used_ms = now_ms;
+        let clock = &self.inner.clock_ms;
+        let slot = if is_upload { &mut entry.upload } else { &mut entry.download };
+        let bucket = match slot {
+            Some(current) if current.refill_bytes_per_second() == rate => current.clone(),
+            Some(current) => {
+                let next = Arc::new(current.with_rate(rate));
+                *slot = Some(next.clone());
+                next
+            }
+            None => {
+                let next = Arc::new(TokenBucket::with_clock(rate, clock.clone()));
+                *slot = Some(next.clone());
+                next
+            }
+        };
+        Some(bucket)
+    }
+
+    fn clear_flow_buckets_for_rule(&self, rule_id: Uuid) {
+        self.inner.flow_buckets.lock().retain(|key, _| key.rule_id != rule_id);
+    }
+
+    /// Like [`try_reserve_rule`], but charges the connection's own bucket for a rule that limits
+    /// each connection separately. Any quota throttle and the whole-PC limit still apply.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_reserve_rule_flow(
+        &self,
+        rule_id: Uuid,
+        flow: i64,
+        process_id: u32,
+        byte_count: i32,
+        is_upload: bool,
+        whole_pc: bool,
+        max_delay: Duration,
+        header_bytes: i32,
+    ) -> Option<Duration> {
+        let mut delay = Duration::ZERO;
+        let (quota, rate) = {
+            let buckets = self.inner.buckets.lock();
+            let quota = match buckets.get(&process_id) {
+                Some(pb) => {
+                    if pb.blocked {
+                        return None;
+                    }
+                    pb.bucket(is_upload, true)
+                }
+                None => None,
+            };
+            let rate = if rule_id != Uuid::nil() {
+                let rule_buckets = self.inner.rule_buckets.lock();
+                rule_buckets
+                    .get(&rule_id)
+                    .and_then(|rb| rb.bucket(is_upload))
+                    .map_or(0, |bucket| bucket.refill_bytes_per_second())
+            } else {
+                0
+            };
+            (quota, rate)
+        };
+        let rule = self.flow_bucket(rule_id, flow, is_upload, rate);
+
+        if let Some(rule) = &rule {
+            delay = rule.try_reserve(byte_count, max_delay)?;
+        }
+        if let Some(quota) = &quota {
+            let Some(quota_delay) = quota.try_reserve(byte_count, max_delay) else {
+                if let Some(rule) = &rule {
+                    rule.refund(byte_count);
+                }
+                return None;
+            };
+            delay = delay.max(quota_delay);
+        }
+        if !whole_pc {
+            return Some(delay);
+        }
+        let Some(shared_delay) = self.try_reserve_shared(
+            process_id,
+            byte_count + header_bytes,
+            is_upload,
+            max_delay,
+        ) else {
+            if let Some(quota) = &quota {
+                quota.refund(byte_count);
+            }
+            if let Some(rule) = &rule {
+                rule.refund(byte_count);
+            }
+            return None;
+        };
+        Some(delay.max(shared_delay))
+    }
+
     pub fn set_rule_limit(&self, rule_id: Uuid, download_bytes_per_second: i64, upload_bytes_per_second: i64) {
         let download = download_bytes_per_second.max(0);
         let upload = upload_bytes_per_second.max(0);
         let mut rule_buckets = self.inner.rule_buckets.lock();
         if download == 0 && upload == 0 {
             rule_buckets.remove(&rule_id);
+            drop(rule_buckets);
+            self.clear_flow_buckets_for_rule(rule_id);
             return;
         }
         let clock = &self.inner.clock_ms;
-        match rule_buckets.get(&rule_id) {
-            Some(current) if current.has(download, upload) => {}
+        let changed = match rule_buckets.get(&rule_id) {
+            Some(current) if current.has(download, upload) => false,
             Some(current) => {
                 let next = RuleRates {
                     download: keep_bucket(current.download.as_ref(), download, clock),
                     upload: keep_bucket(current.upload.as_ref(), upload, clock),
                 };
                 rule_buckets.insert(rule_id, next);
+                true
             }
             None => {
                 rule_buckets.insert(
@@ -603,7 +747,14 @@ impl ProcessRateLimiter {
                         upload: (upload > 0).then(|| Arc::new(TokenBucket::with_clock(upload, clock.clone()))),
                     },
                 );
+                true
             }
+        };
+        drop(rule_buckets);
+        if changed {
+            // A changed rate starts each connection fresh at the new rate, like the shared rule
+            // bucket does for the rule as a whole.
+            self.clear_flow_buckets_for_rule(rule_id);
         }
     }
 
@@ -613,10 +764,16 @@ impl ProcessRateLimiter {
         }
         let mut rule_buckets = self.inner.rule_buckets.lock();
         let known: Vec<Uuid> = rule_buckets.keys().copied().collect();
+        let mut removed: Vec<Uuid> = Vec::new();
         for rule_id in known {
             if !active_limits.contains_key(&rule_id) {
                 rule_buckets.remove(&rule_id);
+                removed.push(rule_id);
             }
+        }
+        drop(rule_buckets);
+        for rule_id in removed {
+            self.clear_flow_buckets_for_rule(rule_id);
         }
     }
 
@@ -960,6 +1117,7 @@ impl ProcessRateLimiter {
             self.remove_limit(process_id);
         }
         self.inner.rule_buckets.lock().clear();
+        self.inner.flow_buckets.lock().clear();
     }
 
     pub fn has_limit(&self, process_id: u32) -> bool {
@@ -1359,6 +1517,113 @@ mod tests {
         assert!((d.as_secs_f64() - 0.025).abs() < 0.001);
         limiter.set_rule_limit(rule_id, 0, 0);
         assert!(!limiter.has_rule_rate_limit(rule_id, false));
+    }
+
+    #[test]
+    fn connection_limited_rule_gives_each_flow_its_own_bucket() {
+        let (clock, _now) = fake_clock(0);
+        let limiter = ProcessRateLimiter::with_clock(clock);
+        let rule_id = Uuid::new_v4();
+        limiter.set_rule_limit(rule_id, 100_000, 0);
+        // Each flow starts with its own full burst, even after the other one used all of its own.
+        assert_eq!(
+            limiter.try_reserve_rule_flow(rule_id, 11, 1, 5_000, false, false, Duration::from_secs(2), 0),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            limiter.try_reserve_rule_flow(rule_id, 22, 1, 5_000, false, false, Duration::from_secs(2), 0),
+            Some(Duration::ZERO)
+        );
+        let first = limiter
+            .try_reserve_rule_flow(rule_id, 11, 1, 2_500, false, false, Duration::from_secs(2), 0)
+            .unwrap();
+        let second = limiter
+            .try_reserve_rule_flow(rule_id, 22, 1, 2_500, false, false, Duration::from_secs(2), 0)
+            .unwrap();
+        assert!((first.as_secs_f64() - 0.025).abs() < 0.001, "first flow waits on its own debt");
+        assert!((second.as_secs_f64() - 0.025).abs() < 0.001, "second flow waits on its own debt");
+        // The same rule and flow in the other direction has its own bucket too.
+        assert_eq!(
+            limiter.try_reserve_rule_flow(rule_id, 11, 1, 5_000, true, false, Duration::from_secs(2), 0),
+            Some(Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn flow_buckets_clear_when_the_rule_rate_changes_or_is_removed() {
+        let (clock, _now) = fake_clock(0);
+        let limiter = ProcessRateLimiter::with_clock(clock);
+        let rule_id = Uuid::new_v4();
+        limiter.set_rule_limit(rule_id, 100_000, 0);
+        assert_eq!(
+            limiter.try_reserve_rule_flow(rule_id, 7, 1, 5_000, false, false, Duration::from_secs(2), 0),
+            Some(Duration::ZERO)
+        );
+        // Setting the same rate keeps the flow's debt.
+        limiter.set_rule_limit(rule_id, 100_000, 0);
+        let kept = limiter
+            .try_reserve_rule_flow(rule_id, 7, 1, 2_500, false, false, Duration::from_secs(2), 0)
+            .unwrap();
+        assert!((kept.as_secs_f64() - 0.025).abs() < 0.001);
+        // A new rate starts the connection with a fresh bucket at that rate.
+        limiter.set_rule_limit(rule_id, 200_000, 0);
+        assert_eq!(
+            limiter.try_reserve_rule_flow(rule_id, 7, 1, 5_000, false, false, Duration::from_secs(2), 0),
+            Some(Duration::ZERO)
+        );
+        // Removing the rule drops its flow buckets.
+        limiter.set_rule_limit(rule_id, 0, 0);
+        assert!(limiter.inner.flow_buckets.lock().is_empty());
+    }
+
+    #[test]
+    fn flow_rule_keeps_quota_throttle_in_force() {
+        let (clock, _now) = fake_clock(0);
+        let limiter = ProcessRateLimiter::with_clock(clock);
+        let rule_id = Uuid::new_v4();
+        limiter.set_rule_limit(rule_id, 1_000_000, 0);
+        limiter.set_quota_throttle(1, 100_000);
+        assert_eq!(
+            limiter.try_reserve_rule_flow(rule_id, 5, 1, 5_000, false, false, Duration::from_secs(2), 0),
+            Some(Duration::ZERO)
+        );
+        // The flow bucket has plenty left, but the used-up quota's shared throttle still waits.
+        let d = limiter
+            .try_reserve_rule_flow(rule_id, 5, 1, 2_500, false, false, Duration::from_secs(2), 0)
+            .unwrap();
+        assert!((d.as_secs_f64() - 0.025).abs() < 0.001);
+        // Even a fresh flow's own bucket waits for the exhausted shared quota throttle.
+        let other_flow = limiter
+            .try_reserve_rule_flow(rule_id, 6, 1, 5_000, false, false, Duration::from_secs(2), 0)
+            .unwrap();
+        assert!(other_flow >= Duration::from_millis(50), "waits on quota, got {other_flow:?}");
+    }
+
+    #[test]
+    fn idle_flow_buckets_are_swept_and_the_table_is_capped() {
+        let (clock, now) = fake_clock(0);
+        let limiter = ProcessRateLimiter::with_clock(clock);
+        let rule_id = Uuid::new_v4();
+        limiter.set_rule_limit(rule_id, 100_000, 0);
+        assert_eq!(
+            limiter.try_reserve_rule_flow(rule_id, 1, 1, 100, false, false, Duration::from_secs(2), 0),
+            Some(Duration::ZERO)
+        );
+        now.fetch_add(FLOW_BUCKET_IDLE_MS + 1, Ordering::SeqCst);
+        // Crossing the sweep threshold drops the idle flow's bucket.
+        for flow in 2..=(FLOW_BUCKET_SWEEP_AT as i64 + 2) {
+            let _ = limiter.try_reserve_rule_flow(rule_id, flow, 1, 100, false, false, Duration::from_secs(2), 0);
+        }
+        assert!(!limiter
+            .inner
+            .flow_buckets
+            .lock()
+            .contains_key(&FlowBucketKey { rule_id, flow: 1 }));
+        // Past the hard cap, buckets are evicted down to the cap.
+        for flow in 100_000..(100_000 + MAX_FLOW_BUCKETS as i64 + 10) {
+            let _ = limiter.try_reserve_rule_flow(rule_id, flow, 1, 100, false, false, Duration::from_secs(2), 0);
+            assert!(limiter.inner.flow_buckets.lock().len() <= MAX_FLOW_BUCKETS);
+        }
     }
 
     #[test]

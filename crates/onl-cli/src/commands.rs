@@ -523,7 +523,7 @@ pub fn add_rule_body_at(args: &[String], utc_now: Option<DateTime<Utc>>) -> Resu
         args,
         &ADD_RULE_OPTIONS,
         &["--network", "--hours"],
-        &["--metered-only", "--each-process", "--include-children", "--skip-pc-limit"],
+        &["--metered-only", "--each-process", "--each-connection", "--include-children", "--skip-pc-limit"],
         0,
     )?;
     let mut body = rule_target_from(&options)?;
@@ -543,6 +543,9 @@ pub fn add_rule_body_at(args: &[String], utc_now: Option<DateTime<Utc>>) -> Resu
     );
     if options.has("--each-process") {
         body.insert("limitEachProcess", Value::from(true));
+    }
+    if options.has("--each-connection") {
+        body.insert("limitEachConnection", Value::from(true));
     }
     if options.has("--include-children") {
         body.insert("includeChildren", Value::from(true));
@@ -1420,7 +1423,7 @@ mod tests {
     fn rules_add_builds_full_body_in_csharp_order() {
         let body = add_rule_body(&args(&[
             "--process", "steam", "--download", "512", "--upload", "20 Mbps", "--action", "Block",
-            "--each-process", "--include-children", "--skip-pc-limit", "--priority", "high",
+            "--each-process", "--each-connection", "--include-children", "--skip-pc-limit", "--priority", "high",
             "--group", "Games", "--profile", "gaming", "--name", "Steam games", "--note", "why",
             "--scope", "internet", "--protocol", "tcp", "--publisher", " Valve ",
             "--ip", "10.0.0.1/8", "--port", "27015-27050,443", "--domain", "*.example.com",
@@ -1429,7 +1432,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             body.compact(),
-            r#"{"processName":"steam","downloadBytesPerSecond":524288,"uploadBytesPerSecond":2500000,"action":"Block","limitEachProcess":true,"includeChildren":true,"skipPcLimit":true,"trafficPriority":"High","groupName":"Games","profileName":"gaming","name":"Steam games","note":"why","trafficScope":"Internet","protocolFilter":"tcp","publisherFilter":"Valve","remoteAddressFilter":"10.0.0.1/8","remotePortFilter":"27015-27050, 443","dnsDomainFilter":"*.example.com","countryFilter":["US","DE"],"meteredOnly":true,"networkNames":["Home WiFi","Office"]}"#
+            r#"{"processName":"steam","downloadBytesPerSecond":524288,"uploadBytesPerSecond":2500000,"action":"Block","limitEachProcess":true,"limitEachConnection":true,"includeChildren":true,"skipPcLimit":true,"trafficPriority":"High","groupName":"Games","profileName":"gaming","name":"Steam games","note":"why","trafficScope":"Internet","protocolFilter":"tcp","publisherFilter":"Valve","remoteAddressFilter":"10.0.0.1/8","remotePortFilter":"27015-27050, 443","dnsDomainFilter":"*.example.com","countryFilter":["US","DE"],"meteredOnly":true,"networkNames":["Home WiFi","Office"]}"#
         );
     }
 

@@ -59,6 +59,12 @@ pub struct ConnectionInfo {
     pub bytes_sent: i64,
     #[serde(default)]
     pub bytes_received: i64,
+    /// Download rate over the last sampling window, 0 until the first sample.
+    #[serde(default)]
+    pub current_download_bytes_per_second: i64,
+    /// Upload rate over the last sampling window, 0 until the first sample.
+    #[serde(default)]
+    pub current_upload_bytes_per_second: i64,
 }
 
 impl ConnectionInfo {

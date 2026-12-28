@@ -641,6 +641,20 @@ fn draw_rule_editor(app: &mut OnlApp, ctx: &egui::Context) {
                     });
                     ui.end_row();
 
+                    lbl(ui, "RuleEditor_LimitEachConnection");
+                    ui.vertical(|ui| {
+                        let mut each = state.draft.limit_each_connection;
+                        let resp = ui.add_enabled(
+                            state.draft.action == RuleAction::Limit,
+                            egui::Checkbox::new(&mut each, text(lang, "RuleEditor_LimitEachConnection")),
+                        );
+                        if resp.changed() {
+                            state.draft.limit_each_connection = each;
+                        }
+                        hint(ui, "RuleEditor_LimitEachConnectionHint");
+                    });
+                    ui.end_row();
+
                     lbl(ui, "RuleEditor_SkipPcLimit");
                     ui.checkbox(&mut state.draft.skip_pc_limit, text(lang, "RuleEditor_SkipPcLimit"));
                     ui.end_row();

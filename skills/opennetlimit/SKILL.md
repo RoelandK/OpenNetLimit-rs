@@ -43,7 +43,8 @@ argument `mcp`, or URL `http://127.0.0.1:47719/mcp`); host snippets per client a
 - Rule `action`: `Limit`, `Block` or `Allow`. Rules can target `processName`, `processPath`
   (wildcards allowed) or `serviceName`; optional `direction` (`Both`, `Download`, `Upload`),
   `trafficPriority`, port/IP/domain/country/protocol filters, `schedule`, `quota`, `groupName`,
-  `note`, `trafficScope`, `limitEachProcess`, `includeChildren`, `skipPcLimit`.
+  `note`, `trafficScope`, `limitEachProcess`, `limitEachConnection`, `includeChildren`,
+  `skipPcLimit`.
 - `add_rule` returns the new rule `id`; `import_rules` takes an array (`replace: true` replaces
   everything).
 - Each tool returns readable JSON in `content[0].text` and the same value in

@@ -32,7 +32,7 @@ cargo build --release --workspace
 | `crates/onl-ui` | `OpenNetLimit.UI` | Desktop app on eframe/egui 0.38 + egui_plot + rfd: speed units (bytes or bits per second, KB/MB or KiB/MiB caps), redesigned Settings with section list and Display card, real-time table with inline limits/Block/priority, per-app icons and Windows file descriptions, grouped app rows, pinned rows + "Pin list" freeze, persisted sort column, rule form sections with the 1.3.1 fields, Rules tab with profile toolbar and dialogs (profiles, triggers, profile whole-PC limit), alerts, History tab (ranges, internet/local split, Top apps, CSV hourly/daily/monthly), Connection log tab (search, All/Blocked/Waiting filters, refresh, copy, clear-local), Ask mode, whole-PC limit card, over-limit notices, undo toasts, in-app editors for auto-pause, metered networks, backup/restore (preview + undo), history retention, software update (release notes + install), power watch dialog, zip diagnostics bundle, notification-area icon with live tooltips and balloons, single-instance guard, topmost speeds window, first-run wizard, demo fallback, crash log, EN/ES/ZH strings. Not exposed in the UI: follow-line toggle (CLI only), tray profile submenu |
 | `crates/onl-mcp` | (new) | MCP server for AI agents: 26 tools, 5 resources, 4 prompts; legacy handshake revisions `2024-11-05`..`2025-11-25` and stateless `2026-07-28` (`server/discover`, per-request `_meta`, `resultType`, HTTP header validation `-32020`/`-32022`). Served over stdio by `onl mcp` (proxies to the service's `/mcp`, falling back to the CLI's REST/pipe transport for services without `/mcp`) and over Streamable HTTP by the service's `POST /mcp`. See `docs/mcp.md` |
 
-Tests: **1121 passing** (`cargo test --workspace`).
+Tests: **1128 passing** (`cargo test --workspace`).
 
 ## Additions over the original C# app
 
@@ -43,6 +43,9 @@ Tests: **1121 passing** (`cargo test --workspace`).
   sort column).
 - Port lookup: the Connection log tab's *Port lookup* dialog, `onl ports [PORT]`, `GET /api/v1/ports`
   and the `PORTS [PORT]` pipe command show which process owns each local TCP or UDP socket.
+- Per-connection limits: `limitEachConnection` on a rule (CLI `--each-connection`, rule editor
+  checkbox) gives each matching connection the rule's rate to itself, and open connections include
+  live per-connection download and upload rates.
 - Pause / Resume quick button in the bottom status bar.
 - Version info section at the end of Settings: build details and links back to the project page,
   source, releases, issues, MCP guide, notices, license and the original project.
@@ -73,7 +76,7 @@ Tests: **1121 passing** (`cargo test --workspace`).
 Landed in full or close to upstream:
 
 - Rule model and enforcement: `PortFilter` lists and ranges, `TrafficScope`, notes,
-  multi-stretch schedules, `limitEachProcess`, `includeChildren`, `skipPcLimit`, `resetDay`,
+  multi-stretch schedules, `limitEachProcess`, `limitEachConnection`, `includeChildren`, `skipPcLimit`, `resetDay`,
   publisher filters, TLS-SNI and ETW DNS names, match counters, over-limit tracking, alert
   validation.
 - Data plane: shared per-app limits across processes, fair packet scheduling, wire-size

@@ -112,6 +112,7 @@ pub struct RuleDraft {
     pub traffic_scope: TrafficScope,
     pub skip_pc_limit: bool,
     pub limit_each_process: bool,
+    pub limit_each_connection: bool,
     pub include_children: bool,
     pub port_filter: String,
     pub enabled: bool,
@@ -145,6 +146,7 @@ impl Default for RuleDraft {
             traffic_scope: TrafficScope::All,
             skip_pc_limit: false,
             limit_each_process: false,
+            limit_each_connection: false,
             include_children: false,
             port_filter: String::new(),
             enabled: true,
@@ -211,6 +213,7 @@ impl RuleDraft {
             traffic_scope: rule.traffic_scope,
             skip_pc_limit: rule.skip_pc_limit,
             limit_each_process: rule.limit_each_process,
+            limit_each_connection: rule.limit_each_connection,
             include_children: rule.include_children,
             port_filter: rule.remote_port_filter.as_ref().map(|p| p.text().to_string()).unwrap_or_default(),
             enabled: rule.enabled,
@@ -297,7 +300,9 @@ impl RuleDraft {
         rule.traffic_scope = self.traffic_scope;
         rule.skip_pc_limit = self.skip_pc_limit && self.action != RuleAction::Block;
         let each_process = self.limit_each_process || self.forces_each_process();
-        rule.limit_each_process = each_process && (self.action == RuleAction::Limit || original.is_some_and(|o| o.action == RuleAction::Limit));
+        let limit_action = self.action == RuleAction::Limit || original.is_some_and(|o| o.action == RuleAction::Limit);
+        rule.limit_each_process = each_process && limit_action;
+        rule.limit_each_connection = self.limit_each_connection && limit_action;
         rule.include_children = self.include_children && rule.can_include_children();
         let networks = network_lines(&self.network_names);
         rule.network_names = if networks.is_empty() { None } else { Some(networks) };
@@ -729,6 +734,9 @@ pub fn rule_hints(lang: Lang, rule: &BandwidthRule) -> Vec<String> {
     }
     if rule.limit_each_process || rule.action == RuleAction::Limit && rule_in_host(rule) {
         hints.push(text(lang, "Rules_EachProcessHintShort"));
+    }
+    if rule.limit_each_connection {
+        hints.push(text(lang, "Rules_EachConnectionHintShort"));
     }
     if rule.include_children {
         hints.push(text(lang, "Rules_IncludeChildrenHintShort"));
@@ -1479,6 +1487,7 @@ mod tests {
         rule.traffic_scope = TrafficScope::Internet;
         rule.skip_pc_limit = true;
         rule.limit_each_process = true;
+        rule.limit_each_connection = true;
         rule.include_children = true;
         rule.remote_port_filter = Some(PortFilter::parse("80, 443, 8000-8100"));
         rule.schedule = Some(RuleSchedule {
@@ -1494,14 +1503,14 @@ mod tests {
         let draft = RuleDraft::from_rule(&rule);
         assert_eq!(draft.note, "Keep downloads after five");
         assert_eq!(draft.traffic_scope, TrafficScope::Internet);
-        assert!(draft.skip_pc_limit && draft.limit_each_process && draft.include_children);
+        assert!(draft.skip_pc_limit && draft.limit_each_process && draft.limit_each_connection && draft.include_children);
         assert_eq!(draft.port_filter, "80, 443, 8000-8100");
         assert_eq!(draft.more_hours, vec![("13:00".to_string(), "17:00".to_string())]);
         assert_eq!(draft.quota_megabytes, "2 GB");
         let built = draft.build(Some(&rule)).unwrap();
         assert_eq!(built.note.as_deref(), Some("Keep downloads after five"));
         assert_eq!(built.traffic_scope, TrafficScope::Internet);
-        assert!(built.skip_pc_limit && built.limit_each_process && built.include_children);
+        assert!(built.skip_pc_limit && built.limit_each_process && built.limit_each_connection && built.include_children);
         assert_eq!(built.remote_port_filter.as_ref().unwrap().text(), "80, 443, 8000-8100");
         let sched = built.schedule.clone().unwrap();
         assert_eq!(sched.more_hours.as_ref().unwrap().len(), 1);

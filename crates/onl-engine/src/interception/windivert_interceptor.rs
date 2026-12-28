@@ -652,6 +652,8 @@ where
             remote_host: dns_cache.lookup_domain(c.flow_key.remote_address),
             bytes_received: c.bytes_received,
             bytes_sent: c.bytes_sent,
+            current_download_bytes_per_second: c.current_download_bytes_per_second,
+            current_upload_bytes_per_second: c.current_upload_bytes_per_second,
             established_at: c.established_at,
         })
         .collect()
@@ -1646,7 +1648,10 @@ pub fn line_of(
     is_outbound: bool,
     flow: i64,
 ) -> PacketLine {
-    let Some(rule) = matching_rule.filter(|rule| rule.has_connection_filters()) else {
+    let Some(rule) = matching_rule.filter(|rule| {
+        rule.has_connection_filters()
+            || (rule.limit_each_connection && caps_direction(rule, is_outbound))
+    }) else {
         return PacketLine {
             owner: limiter.share_of(process_id),
             rule_id: Uuid::nil(),
@@ -1717,6 +1722,7 @@ pub fn charge_unowned(
         header_bytes,
         line,
         None,
+        false,
     )
 }
 
@@ -1822,8 +1828,11 @@ pub fn charge(
         );
 
     let mut rule_limit_id: Option<Uuid> = None;
+    let mut rule_each_connection = false;
     let has_app_limit;
-    if let Some(rule) = matching_rule.filter(|rule| rule.has_connection_filters()) {
+    if let Some(rule) = matching_rule.filter(|rule| {
+        rule.has_connection_filters() || (rule.action == RuleAction::Limit && rule.limit_each_connection)
+    }) {
         if rule.action == RuleAction::Limit {
             if caps_direction(rule, is_outbound) {
                 let mut has_rule_limit = limiter.has_rule_rate_limit(rule.id, is_outbound);
@@ -1846,6 +1855,7 @@ pub fn charge(
                     has_rule_limit = limiter.has_rule_rate_limit(rule.id, is_outbound);
                 }
                 rule_limit_id = Some(rule.id);
+                rule_each_connection = rule.limit_each_connection;
                 has_app_limit = has_rule_limit || limiter.has_quota_throttle(process_id);
             } else {
                 // This direction isn't capped by the rule; don't touch any stale per-rule bucket.
@@ -1884,6 +1894,7 @@ pub fn charge(
         header_bytes,
         line,
         rule_limit_id,
+        rule_each_connection,
     )
 }
 
@@ -1897,6 +1908,7 @@ fn reserve(
     header_bytes: i32,
     line: PacketLine,
     rule_limit_id: Option<Uuid>,
+    rule_each_connection: bool,
 ) -> (PacketFate, Duration) {
     if !limits.any() {
         if limits.uses_whole_pc {
@@ -1914,15 +1926,28 @@ fn reserve(
     let is_outbound = line.is_outbound;
     let reserved = if limits.app {
         if let Some(rule_id) = rule_limit_id {
-            limiter.try_reserve_rule(
-                rule_id,
-                process_id,
-                payload_length,
-                is_outbound,
-                limits.whole_pc,
-                max_delay,
-                header_bytes,
-            )
+            if rule_each_connection {
+                limiter.try_reserve_rule_flow(
+                    rule_id,
+                    line.flow,
+                    process_id,
+                    payload_length,
+                    is_outbound,
+                    limits.whole_pc,
+                    max_delay,
+                    header_bytes,
+                )
+            } else {
+                limiter.try_reserve_rule(
+                    rule_id,
+                    process_id,
+                    payload_length,
+                    is_outbound,
+                    limits.whole_pc,
+                    max_delay,
+                    header_bytes,
+                )
+            }
         } else {
             limiter.try_reserve_with_pc_headers(
                 process_id,
@@ -3366,12 +3391,16 @@ mod tests {
         cache.record_mapping(ip("93.184.216.34"), "example.com", None);
         let mut connections = flows.get_active_connections();
         connections[0].add_bytes_sent(123);
+        connections[0].current_download_bytes_per_second = 4_000;
+        connections[0].current_upload_bytes_per_second = 600;
         let list = open_connections(connections, &cache);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].process_id, 42);
         assert_eq!(list[0].protocol, "Tcp");
         assert_eq!(list[0].remote_host.as_deref(), Some("example.com"));
         assert_eq!(list[0].bytes_sent, 123);
+        assert_eq!(list[0].current_download_bytes_per_second, 4_000);
+        assert_eq!(list[0].current_upload_bytes_per_second, 600);
         assert_eq!(list[0].remote_port, 443);
     }
 
@@ -3728,6 +3757,116 @@ mod tests {
         // Port 80 doesn't match the filtered rule and goes straight out.
         assert!(interceptor.process_network_packet(
             &ipv4_tcp(server(), 80, pc(), 50001, 4000),
+            &network_addr(false)
+        ));
+    }
+
+    #[test]
+    fn connection_limited_rule_gives_each_connection_its_own_burst() {
+        let clock: Arc<AtomicI64> = Arc::new(AtomicI64::new(0));
+        let limiter = ProcessRateLimiter::with_clock(Arc::new(move || clock.load(Ordering::SeqCst)));
+        let flows = Arc::new(FlowTracker::new());
+        for local_port in [50001u16, 50002u16] {
+            flows.register_flow(
+                flow_key_tcp(pc(), local_port, server(), 443),
+                42,
+                "chrome",
+                Some(r"C:\Program Files\Chrome\chrome.exe"),
+                None,
+                None,
+            );
+        }
+        let rules = Arc::new(RuleEngine::new());
+        rules
+            .add_rule(BandwidthRule {
+                process_name: Some("chrome".to_string()),
+                action: RuleAction::Limit,
+                direction: RuleDirection::Download,
+                download_bytes_per_second: 100_000,
+                limit_each_connection: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let interceptor = WinDivertInterceptor::with_tunnel_adapters(
+            flows,
+            limiter,
+            rules,
+            new_monitor(),
+            Arc::new(NoopDriverService),
+            Arc::new(FakeServiceHosts::new()),
+            empty_adapters(),
+            None,
+            None,
+        );
+        // Each connection gets its own 5000-byte burst, so the first 4000 bytes of both go now.
+        assert!(interceptor.process_network_packet(
+            &ipv4_tcp(server(), 443, pc(), 50001, 4000),
+            &network_addr(false)
+        ));
+        assert!(interceptor.process_network_packet(
+            &ipv4_tcp(server(), 443, pc(), 50002, 4000),
+            &network_addr(false)
+        ));
+        // The second packet of the first connection waits behind that connection's own debt.
+        assert!(!interceptor.process_network_packet(
+            &ipv4_tcp(server(), 443, pc(), 50001, 4000),
+            &network_addr(false)
+        ));
+        // The other connection still has its own burst intact and does not wait behind flow 1.
+        assert!(interceptor.process_network_packet(
+            &ipv4_tcp(server(), 443, pc(), 50002, 1000),
+            &network_addr(false)
+        ));
+    }
+
+    #[test]
+    fn connection_filtered_rule_can_limit_each_connection_separately() {
+        let clock: Arc<AtomicI64> = Arc::new(AtomicI64::new(0));
+        let limiter = ProcessRateLimiter::with_clock(Arc::new(move || clock.load(Ordering::SeqCst)));
+        let flows = Arc::new(FlowTracker::new());
+        for local_port in [50001u16, 50002u16] {
+            flows.register_flow(
+                flow_key_tcp(pc(), local_port, server(), 443),
+                42,
+                "chrome",
+                Some(r"C:\Program Files\Chrome\chrome.exe"),
+                None,
+                None,
+            );
+        }
+        let rules = Arc::new(RuleEngine::new());
+        let mut rule = BandwidthRule {
+            process_name: Some("chrome".to_string()),
+            action: RuleAction::Limit,
+            direction: RuleDirection::Download,
+            download_bytes_per_second: 100_000,
+            limit_each_connection: true,
+            remote_port_filter: Some(onl_core::models::PortFilter::parse("443")),
+            ..Default::default()
+        };
+        rule.id = uuid::Uuid::new_v4();
+        rules.add_rule(rule).unwrap();
+        let interceptor = WinDivertInterceptor::with_tunnel_adapters(
+            flows,
+            limiter,
+            rules,
+            new_monitor(),
+            Arc::new(NoopDriverService),
+            Arc::new(FakeServiceHosts::new()),
+            empty_adapters(),
+            None,
+            None,
+        );
+        assert!(interceptor.process_network_packet(
+            &ipv4_tcp(server(), 443, pc(), 50001, 4000),
+            &network_addr(false)
+        ));
+        assert!(interceptor.process_network_packet(
+            &ipv4_tcp(server(), 443, pc(), 50002, 4000),
+            &network_addr(false)
+        ));
+        assert!(!interceptor.process_network_packet(
+            &ipv4_tcp(server(), 443, pc(), 50001, 4000),
             &network_addr(false)
         ));
     }

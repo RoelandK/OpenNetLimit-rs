@@ -353,8 +353,11 @@ impl RuleReconciler {
         {
             return None;
         }
-        // An Allow rule sets no rates, only how the app shares the whole-PC limit.
-        let limits = rule.action == RuleAction::Limit;
+        // An Allow rule sets no rates, only how the app shares the whole-PC limit. A rule that
+        // limits each connection has no process-wide rate either; the packet path charges each
+        // connection's own bucket from the rule, so leaving the process rate at zero keeps it
+        // from also sharing one app-wide bucket.
+        let limits = rule.action == RuleAction::Limit && !rule.limit_each_connection;
         let download = if limits && matches!(rule.direction, RuleDirection::Both | RuleDirection::Download) {
             rule.download_bytes_per_second
         } else {

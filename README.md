@@ -51,7 +51,8 @@ on first run.
   Low / Normal / High priority, or block the app. Rules support wildcard paths, Windows service
   names (`BITS`, `DoSvc`), schedules and active days, protocol / port / IP / CIDR / domain
   (DNS and TLS SNI) / country filters, notes, metered-only mode, named networks, groups,
-  per-process limits for host programs, skipping the whole-PC limit, and including the programs
+  per-process limits for host programs, per-connection limits (`--each-connection`) that give each
+  connection the full rate on its own, skipping the whole-PC limit, and including the programs
   a program starts.
 - **Shared app limits and fair pacing**: processes of one program share a rate limit and a
   whole-PC share, packet queues take turns fairly, and the whole-PC limit counts wire size.
@@ -118,6 +119,10 @@ Compared with the original OpenNetLimit 1.1.0 (the upstream 1.3.1 additions port
   ranges and lists, multiple schedule stretches, per-process limits for host programs, *Leave out
   of the whole-PC limit*, shared per-app limits, fair packet pacing and wire-size/scope-split
   accounting.
+- **Per-connection limits** - a rule can give each connection the full rate on its own instead of
+  sharing one bucket across its connections (`limitEachConnection`, CLI `--each-connection`, or the
+  rule editor checkbox). Open connections over REST, pipe, CLI and MCP also report live
+  per-connection download and upload rates.
 - **Domain rules and publisher checks** - DNS, TLS SNI and Windows ETW DNS names; Authenticode
   publisher verification in Ask mode with updater wildcard suggestions.
 - **Feedback and polish** - undo toasts, over-limit notices, speed units/sizes everywhere, text
@@ -189,7 +194,7 @@ Requirements: Windows 10/11 x64, stable Rust and a C compiler for the bundled SQ
 MinGW-w64 gcc; the original port was developed with `x86_64-pc-windows-gnu` and MinGW in `PATH`).
 
 ```powershell
-cargo test --workspace          # 1121 tests
+cargo test --workspace          # 1128 tests
 cargo build --release --workspace
 ./scripts/build-release.ps1     # assembles .\dist and downloads WinDivert 2.2.2 x64
 ./scripts/build-installer.ps1   # optional: compiles OpenNetLimit-RS-<version>-setup.exe (Inno Setup 6.3+)
@@ -225,7 +230,7 @@ It walks the tabs, saves `realtime.png`, `rules.png`, `history.png`, `settings.p
 
 ## Tests
 
-1121 tests pass with `cargo test --workspace`: rule matching and validation, token buckets / fair
+1128 tests pass with `cargo test --workspace`: rule matching and validation, token buckets / fair
 share / shared app limits / whole-PC limits, scope-split traffic accounting, follow-line
 adaptation, quota periods, reset days, forecasts and persistence, Ask mode with publisher
 verification, process families, TLS ClientHello parsing, flow tracking with clock-rollback-safe

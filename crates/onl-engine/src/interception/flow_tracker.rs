@@ -62,6 +62,10 @@ struct Tracked {
     /// The engine saw the connection open (a SYN), so with no name once names settle it's
     /// counted against the domain rules it fits apart from the name.
     name_unchecked: bool,
+    /// The tick count and byte counts at the last live-rate sample.
+    rate_sample_ms: i64,
+    rate_sample_sent: i64,
+    rate_sample_received: i64,
 }
 
 impl Tracked {
@@ -430,6 +434,8 @@ impl FlowTracker {
                     closed_at,
                     bytes_sent,
                     bytes_received,
+                    current_download_bytes_per_second: 0,
+                    current_upload_bytes_per_second: 0,
                 },
                 identified_at_ms: named_at_ms,
                 serial,
@@ -439,6 +445,9 @@ impl FlowTracker {
                 tls_hello,
                 counted_for,
                 name_unchecked,
+                rate_sample_ms: now.tick_ms,
+                rate_sample_sent: bytes_sent,
+                rate_sample_received: bytes_received,
             };
             flows.insert(flow_key, tracked.clone());
             tracked
@@ -497,6 +506,8 @@ impl FlowTracker {
         let mut flows = self.flows.lock();
         if let Some(existing) = flows.get_mut(&flow_key) {
             existing.conn.closed_at = Some((self.utc_now)());
+            existing.conn.current_download_bytes_per_second = 0;
+            existing.conn.current_upload_bytes_per_second = 0;
             // What it moved stays with it.
         }
     }
@@ -613,6 +624,26 @@ impl FlowTracker {
         if let Some(tracked) = flows.get_mut(&key) {
             tracked.conn.add_bytes_sent(sent);
             tracked.conn.add_bytes_received(received);
+        }
+    }
+
+    /// Updates each tracked connection's live download and upload rate from the bytes it moved
+    /// since the last sample. Meant to be called about once a second.
+    pub fn sample_connection_rates(&self) {
+        let now_ms = (self.tick_ms)();
+        let mut flows = self.flows.lock();
+        for tracked in flows.values_mut() {
+            let elapsed_ms = now_ms.saturating_sub(tracked.rate_sample_ms);
+            if elapsed_ms < 1_000 {
+                continue;
+            }
+            let received = tracked.conn.bytes_received.saturating_sub(tracked.rate_sample_received).max(0);
+            let sent = tracked.conn.bytes_sent.saturating_sub(tracked.rate_sample_sent).max(0);
+            tracked.conn.current_download_bytes_per_second = received.saturating_mul(1_000) / elapsed_ms;
+            tracked.conn.current_upload_bytes_per_second = sent.saturating_mul(1_000) / elapsed_ms;
+            tracked.rate_sample_ms = now_ms;
+            tracked.rate_sample_received = tracked.conn.bytes_received;
+            tracked.rate_sample_sent = tracked.conn.bytes_sent;
         }
     }
 
@@ -1040,5 +1071,56 @@ mod tests {
         flows.register_flow(key(1, 443), 7, "steam", Some(r"C:\steam.exe"), None, None);
         assert_eq!(seen.lock().len(), 1);
         assert_eq!(seen.lock()[0], (7, "steam".to_string(), Some(r"C:\steam.exe".to_string())));
+    }
+
+    #[test]
+    fn connection_rates_come_from_bytes_between_samples() {
+        let clock = Clock::new();
+        let flows = clock.tracker();
+        flows.register_flow(key(50000, 443), 7, "steam", None, None, None);
+        flows.add_connection_bytes(key(50000, 443), 300, 700);
+        clock.advance_ms(500);
+        flows.sample_connection_rates();
+        let conn = flows.lookup_connection(key(50000, 443)).unwrap();
+        assert_eq!(
+            (conn.current_download_bytes_per_second, conn.current_upload_bytes_per_second),
+            (0, 0),
+            "less than a full sample window leaves the last rate"
+        );
+        clock.advance_ms(500);
+        flows.sample_connection_rates();
+        let conn = flows.lookup_connection(key(50000, 443)).unwrap();
+        assert_eq!(conn.current_download_bytes_per_second, 700);
+        assert_eq!(conn.current_upload_bytes_per_second, 300);
+
+        // No new bytes in the next window: the rate drops back to zero.
+        clock.advance_ms(1_000);
+        flows.sample_connection_rates();
+        let conn = flows.lookup_connection(key(50000, 443)).unwrap();
+        assert_eq!(conn.current_download_bytes_per_second, 0);
+        assert_eq!(conn.current_upload_bytes_per_second, 0);
+
+        // A longer gap averages over the whole gap.
+        flows.add_connection_bytes(key(50000, 443), 0, 500);
+        clock.advance_ms(2_000);
+        flows.sample_connection_rates();
+        assert_eq!(
+            flows.lookup_connection(key(50000, 443)).unwrap().current_download_bytes_per_second,
+            250
+        );
+
+        // Re-registering the same flow resets the sample baseline, and closing clears the rates.
+        flows.add_connection_bytes(key(50000, 443), 0, 900);
+        clock.advance_ms(1_000);
+        flows.register_flow(key(50000, 443), 7, "steam", None, None, None);
+        flows.sample_connection_rates();
+        let conn = flows.lookup_connection(key(50000, 443)).unwrap();
+        assert_eq!(conn.current_download_bytes_per_second, 0);
+        flows.add_connection_bytes(key(50000, 443), 0, 600);
+        clock.advance_ms(1_000);
+        flows.sample_connection_rates();
+        flows.unregister_flow(key(50000, 443));
+        let conn = flows.lookup_connection(key(50000, 443)).unwrap();
+        assert_eq!(conn.current_download_bytes_per_second, 0);
     }
 }

@@ -64,6 +64,7 @@ fn rule_properties() -> Value {
         "uploadBytesPerSecond": {"type": "integer", "minimum": 0, "description": "Upload cap in bytes per second (0 or omitted means uncapped)."},
         "downloadKBps": {"type": "number", "minimum": 0, "description": "Convenience alias for downloadBytesPerSecond, in KB/s (multiplied by 1024)."},
         "uploadKBps": {"type": "number", "minimum": 0, "description": "Convenience alias for uploadBytesPerSecond, in KB/s (multiplied by 1024)."},
+        "limitEachConnection": {"type": "boolean", "description": "Give each connection the rule matches the rule's rates on its own instead of sharing one bucket across them."},
         "trafficPriority": {"type": "string", "enum": ["Low", "Normal", "High"], "description": "Share of the whole-PC limit when it is full: High is 4x Normal, Normal is 4x Low."},
         "priority": {"type": "integer", "description": "Rule match order: higher-priority rules are checked first (default 0)."},
         "remoteAddressFilter": {"type": "string", "description": "Only match connections to this IP address or CIDR, e.g. 10.0.0.0/8."},
@@ -291,7 +292,7 @@ pub fn tool_definitions() -> Value {
 
     let mut t = readonly(
         "Open connections",
-        "List currently open TCP/UDP connections with their owning process, remote endpoint and byte counts, for one process or all processes.",
+        "List currently open TCP/UDP connections with their owning process, remote endpoint, byte counts and live download/upload rates, for one process or all processes.",
         json!({"processId": {"type": "integer", "minimum": 0, "description": "Only connections of this process ID. Omit for all processes."}}),
     );
     t["name"] = json!("get_connections");

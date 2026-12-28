@@ -149,6 +149,10 @@ pub struct OpenConnection {
     pub remote_host: Option<String>,
     pub bytes_received: i64,
     pub bytes_sent: i64,
+    /// Download rate over the service's last sampling window, 0 when it hasn't sampled yet.
+    pub current_download_bytes_per_second: i64,
+    /// Upload rate over the service's last sampling window, 0 when it hasn't sampled yet.
+    pub current_upload_bytes_per_second: i64,
     pub established_at: DateTime<Utc>,
 }
 
@@ -164,6 +168,8 @@ impl Default for OpenConnection {
             remote_host: None,
             bytes_received: 0,
             bytes_sent: 0,
+            current_download_bytes_per_second: 0,
+            current_upload_bytes_per_second: 0,
             established_at: Utc::now(),
         }
     }

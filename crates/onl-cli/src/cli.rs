@@ -98,6 +98,8 @@ Commands:
                                     except under dotnet, java, node, python,
                                     powershell and msedgewebview2, which run
                                     other apps
+    [--each-connection]             Give each connection the whole limit instead
+                                    of sharing it across the rule's connections
     [--include-children]            Cover the programs it starts too, like the
                                     helpers a launcher downloads with
     [--action Limit|Block|Allow]     Rule action (default: Limit)
@@ -3156,7 +3158,7 @@ mod tests {
             &[
                 "rules", "add", "--process", "steam", "--download", "20 Mbps", "--upload", "2.5 MB/s",
                 "--note", "why", "--scope", "local", "--profile", "default", "--skip-pc-limit",
-                "--each-process", "--include-children", "--publisher", " Valve ",
+                "--each-process", "--each-connection", "--include-children", "--publisher", " Valve ",
                 "--port", "80,443,8000-8100", "--hours", "08:00-12:00", "--hours", "13:00-17:00",
                 "--days", "Mon,Wed", "--duration", "4h",
             ],
@@ -3172,6 +3174,7 @@ mod tests {
         assert_eq!(body["profileName"], "Default");
         assert_eq!(body["skipPcLimit"], true);
         assert_eq!(body["limitEachProcess"], true);
+        assert_eq!(body["limitEachConnection"], true);
         assert_eq!(body["includeChildren"], true);
         assert_eq!(body["publisherFilter"], "Valve");
         assert_eq!(body["remotePortFilter"], "80, 443, 8000-8100");

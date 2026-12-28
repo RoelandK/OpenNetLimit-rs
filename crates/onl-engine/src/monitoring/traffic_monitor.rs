@@ -596,7 +596,7 @@ impl TrafficMonitor {
                 return None;
             }
         }
-        let sets = rule.is_some_and(|r| r.action == RuleAction::Limit);
+        let sets = rule.is_some_and(|r| r.action == RuleAction::Limit && !r.limit_each_connection);
         let rate = |way: RuleDirection| -> i64 {
             let Some(rule) = rule.filter(|_| sets) else { return 0 };
             let applies = match way {

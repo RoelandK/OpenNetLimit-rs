@@ -71,7 +71,7 @@
         </div>
         <div class="fact">
           <dt>Tests &amp; languages</dt>
-          <dd>1121 automated tests; UI in English, Español and 简体中文</dd>
+          <dd>1128 automated tests; UI in English, Español and 简体中文</dd>
         </div>
       </dl>
     </div>
@@ -143,6 +143,7 @@
           <li><strong>Connection log tab</strong> - recent allowed, blocked and Ask-mode waiting connections with search, All/Blocked/Waiting filters, copy and clear-local.</li>
           <li><strong>Rule profiles and automation</strong> - profiles with automatic program/network triggers and their own whole-PC limit, anti-cheat auto-pause watchlist, user-marked metered networks, Ask-on-metered, backup/restore with preview and undo, PC-limit suggestion/check/follow-line, quota reset day, forecast and active hours, and <strong>Include programs it starts</strong> family rules.</li>
           <li><strong>More rule controls</strong> - sectioned rule form, notes, traffic scope (all / internet / local), port ranges and lists, multiple schedule stretches per day, per-process limits for host programs, <em>Leave out of the whole-PC limit</em>, and shared per-app limits with fair packet pacing and wire-size/scope-split accounting.</li>
+          <li><strong>Per-connection limits</strong> - a rule can give each matching connection the rule's full rate on its own instead of sharing one limit (<code>limitEachConnection</code>, CLI <code>--each-connection</code>, or the rule editor checkbox). Open connections over REST, pipe, CLI and MCP include live per-connection download and upload rates.</li>
           <li><strong>Domain rules that keep working</strong> - DNS lookups, TLS SNI host names and Windows ETW DNS events when running as Administrator; Ask mode verifies Authenticode publishers and can suggest updater wildcard rules.</li>
           <li><strong>Feedback and polish</strong> - undo toasts, over-limit notices, row icons, speed units/sizes everywhere, text size, light/dark themes, tray tooltips and balloons, single-instance guard, crash log, connection close, rule explain/missing, zip diagnostics.</li>
           <li><strong>Service and CLI</strong> - ACL-locked data folder, Program Files install with Inno Setup setup executable, Event Log output, pipe restart backoff, Host/Origin checks, HTTPS REST listener prefixes, HTTPS-only webhooks, driver signature status, and new CLI commands (<code>rules explain/missing</code>, <code>profile</code>, <code>auto-pause</code>, <code>metered</code>, <code>backup</code>/<code>restore</code>, <code>history</code>, <code>data remove</code>, <code>update [install]</code>, <code>virustotal-key</code>, <code>pc-limit suggest/check</code>, <code>ask metered</code>, <code>pause --for</code>, <code>connections close</code>).</li>

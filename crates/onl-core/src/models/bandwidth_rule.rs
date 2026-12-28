@@ -210,10 +210,15 @@ pub struct BandwidthRule {
     pub upload_bytes_per_second: i64,
 
     /// Every process of the program gets the rates (and a used-up data cap's slowdown) to
-    /// itself. Off: the program's processes share them. A rule with a connection filter always
-    /// has one limit for all it matches, and so do the processes of a program that runs other
-    /// apps.
+    /// itself. Off: the program's processes share them. A rule with a connection filter shares
+    /// one limit for all it matches unless `limit_each_connection` is set, and so do the
+    /// processes of a program that runs other apps.
     pub limit_each_process: bool,
+
+    /// Every connection the rule matches gets the rule's rates to itself, instead of sharing
+    /// one bucket with the other connections. Whole-PC share, priority and quota throttling
+    /// still apply on top. Off unless set.
+    pub limit_each_connection: bool,
 
     /// The programs it starts follow the rule with it and share its limit for as long as they
     /// run, and so do the ones those start. Off unless set.
@@ -284,6 +289,7 @@ impl Default for BandwidthRule {
             download_bytes_per_second: 0,
             upload_bytes_per_second: 0,
             limit_each_process: false,
+            limit_each_connection: false,
             include_children: false,
             traffic_priority: TrafficPriority::Normal,
             skip_pc_limit: false,
@@ -1319,18 +1325,20 @@ mod tests {
         let mut r = rule();
         r.process_name = Some("steam".into());
         r.limit_each_process = true;
+        r.limit_each_connection = true;
         r.include_children = true;
         r.skip_pc_limit = true;
         r.traffic_scope = TrafficScope::Local;
         r.note = Some("why it exists".into());
         let json = serde_json::to_value(&r).unwrap();
         assert_eq!(json["limitEachProcess"], true);
+        assert_eq!(json["limitEachConnection"], true);
         assert_eq!(json["includeChildren"], true);
         assert_eq!(json["skipPcLimit"], true);
         assert_eq!(json["trafficScope"], 2);
         assert_eq!(json["note"], "why it exists");
         let back: BandwidthRule = serde_json::from_value(json).unwrap();
-        assert!(back.limit_each_process && back.include_children && back.skip_pc_limit);
+        assert!(back.limit_each_process && back.limit_each_connection && back.include_children && back.skip_pc_limit);
         assert_eq!(back.traffic_scope, TrafficScope::Local);
         assert_eq!(back.note.as_deref(), Some("why it exists"));
 
@@ -1340,7 +1348,7 @@ mod tests {
         let old: BandwidthRule =
             serde_json::from_str(r#"{"processName":"zoom","remotePortFilter":443}"#).unwrap();
         assert_eq!(old.traffic_scope, TrafficScope::All);
-        assert!(!old.limit_each_process && !old.include_children && !old.skip_pc_limit);
+        assert!(!old.limit_each_process && !old.limit_each_connection && !old.include_children && !old.skip_pc_limit);
         assert_eq!(old.note, None);
         assert!(old.matches_connection(None, Some(443), None));
         assert!(old.remote_port_filter.as_ref().unwrap().contains(443));
