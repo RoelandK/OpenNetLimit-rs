@@ -15,7 +15,7 @@ use crate::worker::{Job, Mode};
 use eframe::egui::{self, Align, Color32, Layout, RichText, ScrollArea, Stroke, Ui};
 use std::time::Duration;
 
-pub const SECTION_COUNT: usize = 9;
+pub const SECTION_COUNT: usize = 10;
 
 fn section_key(index: usize) -> &'static str {
     match index {
@@ -27,7 +27,8 @@ fn section_key(index: usize) -> &'static str {
         5 => "Settings_Diagnostics",
         6 => "Settings_SectionAutoPause",
         7 => "Settings_SectionMetered",
-        _ => "Settings_SectionBackup",
+        8 => "Settings_SectionBackup",
+        _ => "Settings_SectionVersion",
     }
 }
 
@@ -155,7 +156,8 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                             ),
                             6 => crate::ui::service_settings_ui::auto_pause_card(app, ui, &p, lang),
                             7 => crate::ui::service_settings_ui::metered_card(app, ui, &p, lang),
-                            _ => crate::ui::service_settings_ui::backup_card(app, ui, &p, lang),
+                            8 => crate::ui::service_settings_ui::backup_card(app, ui, &p, lang),
+                            _ => version_info_card(ui, &p, lang),
                         });
                     }
                     // The last cards couldn't scroll up to the top of the viewport before: the
@@ -316,6 +318,96 @@ fn display_card(app: &mut OnlApp, ui: &mut Ui, p: &ui::Palette, lang: Lang) {
         ui.checkbox(&mut app.settings_draft.speed_window_open, text(lang, "Settings_SpeedOnTop"))
             .on_hover_text(text(lang, "Settings_SpeedOnTopHint"));
         ui.add_space(2.0);
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Version info
+// ---------------------------------------------------------------------------------------------
+
+/// High-level build information and links back to the project, its releases and issues.
+fn version_info_card(ui: &mut Ui, p: &ui::Palette, lang: Lang) {
+    let version = env!("CARGO_PKG_VERSION");
+    let build = if cfg!(debug_assertions) { "Debug" } else { "Release" };
+    let arch = std::env::consts::ARCH;
+    const PROJECT: &str = "https://github.com/RoelandK/OpenNetLimit-rs";
+    const RELEASES: &str = "https://github.com/RoelandK/OpenNetLimit-rs/releases/latest";
+    const ISSUES: &str = "https://github.com/RoelandK/OpenNetLimit-rs/issues";
+    const PAGE: &str = "https://roelandk.github.io/OpenNetLimit-rs/";
+    const MCP: &str = "https://github.com/RoelandK/OpenNetLimit-rs/blob/master/docs/mcp.md";
+    const NOTICES: &str =
+        "https://github.com/RoelandK/OpenNetLimit-rs/blob/master/THIRD-PARTY-NOTICES.txt";
+    const LICENSE: &str = "https://github.com/RoelandK/OpenNetLimit-rs/blob/master/LICENSE";
+    const ORIGINAL: &str = "https://github.com/SysAdminDoc/OpenNetLimit";
+
+    ui::card(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        section_title(ui, p, &text(lang, "Settings_SectionVersion"));
+        subtitle_wrapped(ui, p, &text(lang, "Settings_VersionHint"));
+        ui.add_space(6.0);
+
+        egui::Grid::new("settings_version_grid")
+            .num_columns(2)
+            .spacing([14.0, 6.0])
+            .show(ui, |ui| {
+                let mut row = |label: String, value: String, strong: bool| {
+                    ui.label(RichText::new(label).size(12.0).color(p.muted));
+                    let mut rich = RichText::new(value).size(12.5).color(p.text);
+                    if strong {
+                        rich = rich.strong();
+                    }
+                    ui.add(egui::Label::new(rich).wrap());
+                    ui.end_row();
+                };
+                row(
+                    text(lang, "Settings_VersionVersion"),
+                    format!("OpenNetLimit-rs {version}"),
+                    true,
+                );
+                row(
+                    text(lang, "Settings_VersionBasedOn"),
+                    text(lang, "Settings_VersionBasedOnValue"),
+                    false,
+                );
+                row(
+                    text(lang, "Settings_VersionBuild"),
+                    format!("{build} · {arch} · {}", std::env::consts::OS),
+                    false,
+                );
+                row(text(lang, "Settings_VersionLicense"), text(lang, "Settings_VersionLicenseValue"), false);
+                row(
+                    text(lang, "Settings_VersionEngine"),
+                    text(lang, "Settings_VersionEngineValue"),
+                    false,
+                );
+            });
+
+        ui.add_space(10.0);
+        ui::hline(ui, p);
+        ui.add_space(8.0);
+        ui.label(RichText::new(text(lang, "Settings_VersionLinks")).size(12.0).strong().color(p.text));
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            let mut link = |label: &str, url: &'static str| {
+                if ui
+                    .add(compact_button(text(lang, label)))
+                    .on_hover_text(url)
+                    .clicked()
+                {
+                    win_ffi::open_url(url);
+                }
+            };
+            link("Settings_LinkProjectPage", PAGE);
+            link("Settings_LinkSource", PROJECT);
+            link("Settings_LinkReleases", RELEASES);
+            link("Settings_LinkIssues", ISSUES);
+            link("Settings_LinkMcp", MCP);
+            link("Settings_LinkNotices", NOTICES);
+            link("Settings_LinkLicense", LICENSE);
+            link("Settings_LinkOriginal", ORIGINAL);
+        });
+        ui.add_space(6.0);
+        subtitle_wrapped(ui, p, &text(lang, "Settings_VersionFooter"));
     });
 }
 

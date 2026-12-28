@@ -134,6 +134,9 @@ Unique to this Rust port (not in any C# OpenNetLimit version):
   remembered per user in `process-list-pin.txt`.
 - **Status-bar Pause / Resume button** — one click beside *Diagnostics file* to stop all limits
   and filtering (unloads WinDivert) or re-enable them, with tooltips explaining each.
+- **Version info section in Settings** — build details (version, upstream base, build type,
+  architecture, engine, license) and links back to the project page, source code, releases,
+  issue tracker, MCP guide, third-party notices, license and the original OpenNetLimit.
 - **Own logo and app icon** — the OpenNetLimit-rs gear, circuit and flow-arrow emblem with "RS",
   used in the app, tray, installer, favicon and docs; a single self-contained Rust build with no
   .NET runtime needed.

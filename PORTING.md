@@ -41,6 +41,8 @@ Tests: **1110 passing** (`cargo test --workspace`).
 - *Pin list* overview freeze (the upstream 1.3.1 only has per-app *Pin to top* and remembered
   sort column).
 - Pause / Resume quick button in the bottom status bar.
+- Version info section at the end of Settings: build details and links back to the project page,
+  source, releases, issues, MCP guide, notices, license and the original project.
 - Original OpenNetLimit-rs logo and app icon (gear, circuit and flow-arrow emblem with "RS").
 
 ## Compatibility notes
