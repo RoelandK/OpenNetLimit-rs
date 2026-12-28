@@ -93,6 +93,8 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                 if ui.add(button).clicked() {
                     scroll_target = Some(index);
                     app.settings_active_section = index;
+                    // Keep the clicked entry highlighted while the cards scroll to it.
+                    app.settings_scroll_until = Some(std::time::Instant::now() + Duration::from_millis(700));
                 }
             }
         });
@@ -156,7 +158,22 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                             _ => crate::ui::service_settings_ui::backup_card(app, ui, &p, lang),
                         });
                     }
-                    if scroll_target.is_none() {
+                    // The last cards couldn't scroll up to the top of the viewport before: the
+                    // scroll area ended right after the backup card, so clicking "Metered
+                    // networks" or "Back up and restore" stopped at the anti-cheat card, which
+                    // then took the highlight. Leave enough room below the last card for every
+                    // section to reach the top.
+                    let card_bottom = ui.cursor().top();
+                    let last_top = tops[SECTION_COUNT - 1];
+                    let trailing = (body_h - (card_bottom - last_top) + 12.0).max(0.0);
+                    ui.add_space(trailing);
+                    let scroll_latched = app
+                        .settings_scroll_until
+                        .is_some_and(|until| std::time::Instant::now() < until);
+                    if !scroll_latched {
+                        app.settings_scroll_until = None;
+                    }
+                    if scroll_target.is_none() && !scroll_latched {
                         app.settings_active_section = active;
                     }
                     app.settings_tops = tops;

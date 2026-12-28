@@ -2,6 +2,36 @@
 //! in-app updater, taken from the OpenNetLimit 1.3.1 resource files plus the few labels this port adds.
 
 pub static FEATURE_STRINGS: &[(&str, &str, &str, &str)] = &[
+    (
+        "Settings_UnsavedTitle",
+        "Save settings?",
+        "¿Guardar la configuración?",
+        "保存设置？",
+    ),
+    (
+        "Settings_UnsavedText",
+        "You have unsaved changes in Settings. Save them before leaving this tab? Choose No to discard the changes.",
+        "Tienes cambios sin guardar en Configuración. ¿Guardarlos antes de salir de esta pestaña? Elige No para descartarlos.",
+        "设置中有未保存的更改。离开此页签前要保存吗？选择“否”将放弃更改。",
+    ),
+    (
+        "Settings_UnsavedSave",
+        "Yes",
+        "Sí",
+        "是",
+    ),
+    (
+        "Settings_UnsavedDiscard",
+        "No",
+        "No guardar",
+        "否",
+    ),
+    (
+        "Service_Outdated",
+        "This feature needs the OpenNetLimit 1.3.1 service. The installed service is older; install the current version to use it.",
+        "Esta función necesita el servicio OpenNetLimit 1.3.1. El servicio instalado es anterior; instala la versión actual para usarla.",
+        "此功能需要 OpenNetLimit 1.3.1 服务。当前安装的服务版本较旧，请安装最新版本以使用此功能。",
+    ),
     ("Action_Add", "Add", "Agregar", "添加"),
     ("Action_Remove", "Remove", "Quitar", "移除"),
     ("AutoPause_PausedDetail", "Auto-paused while {0} is running.", "Pausado automáticamente mientras se ejecuta {0}.", "检测到 {0} 运行，已自动暂停。"),

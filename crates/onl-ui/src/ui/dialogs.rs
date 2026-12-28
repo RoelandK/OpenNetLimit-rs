@@ -25,6 +25,49 @@ pub fn show(app: &mut OnlApp, ctx: &egui::Context) {
     crate::ui::power_watch_ui::show_dialogs(app, ctx);
     crate::ui::update_ui::show_dialogs(app, ctx);
     crate::ui::service_settings_ui::draw_restore_preview(app, ctx);
+    draw_unsaved_settings(app, ctx);
+}
+
+/// Asks whether to save the Settings tab's edits before leaving for another tab: Yes saves them,
+/// No throws them away, Escape / clicking outside stays on Settings and keeps editing.
+fn draw_unsaved_settings(app: &mut OnlApp, ctx: &egui::Context) {
+    let Some(target) = app.pending_tab else { return };
+    let p = app.palette();
+    let lang = app.lang;
+    let mut choice: Option<bool> = None;
+    let mut dismiss = false;
+    let modal = egui::Modal::new(egui::Id::new("unsaved_settings"))
+        .frame(ui::card(&p).inner_margin(Margin::same(16)))
+        .show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(text(lang, "Settings_UnsavedTitle")).size(14.0).strong().color(p.text),
+                )
+                .wrap(),
+            );
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(RichText::new(text(lang, "Settings_UnsavedText")).size(13.0).color(p.text)).wrap(),
+            );
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.add(primary_button(&p, text(lang, "Settings_UnsavedSave"))).clicked() {
+                    choice = Some(true);
+                }
+                if ui.add(compact_button(text(lang, "Settings_UnsavedDiscard"))).clicked() {
+                    choice = Some(false);
+                }
+            });
+        });
+    if modal.should_close() {
+        dismiss = true;
+    }
+    if let Some(save) = choice {
+        app.leave_settings_to(target, save);
+    } else if dismiss {
+        app.pending_tab = None;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

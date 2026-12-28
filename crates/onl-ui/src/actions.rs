@@ -40,7 +40,14 @@ pub fn error_msg(reply: Option<&str>) -> Option<Msg> {
     let Some(reply) = reply else {
         return Some(Msg::new("Rules_NoService", &[]));
     };
-    error_of(Some(reply)).map(|e| Msg::owned("Rules_ServiceError", &[e]))
+    error_of(Some(reply)).map(|e| {
+        if e.trim().eq_ignore_ascii_case("unknown command") {
+            // A 1.3.1 app talking to an older service (the original .NET service, for one).
+            Msg::new("Service_Outdated", &[])
+        } else {
+            Msg::owned("Rules_ServiceError", &[e])
+        }
+    })
 }
 
 /// What went wrong with a change: `None` only for `{"ok":true}`.
@@ -1165,6 +1172,15 @@ mod tests {
         assert!(sink.sent.contains(&format!("REMOVE_RULE {service_id}")));
         assert!(!outcome.is_error);
         assert!(outcome.resolve(Lang::En).starts_with("Removed the limits on "));
+    }
+
+    #[test]
+    fn unknown_command_points_at_an_outdated_service() {
+        let msg = error_msg(Some(r#"{"error":"unknown command"}"#)).unwrap();
+        assert_eq!(msg.key, "Service_Outdated");
+        assert!(msg.resolve(Lang::En).contains("1.3.1 service"));
+        let other = error_msg(Some(r#"{"error":"rule not found"}"#)).unwrap();
+        assert_eq!(other.key, "Rules_ServiceError");
     }
 
     #[test]

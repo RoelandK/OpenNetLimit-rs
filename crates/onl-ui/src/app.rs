@@ -386,6 +386,11 @@ pub struct OnlApp {
     /// Section list on the left of Settings: the active section and the last drawn top of each card.
     pub settings_active_section: usize,
     pub settings_tops: [f32; crate::ui::settings_tab::SECTION_COUNT],
+    /// While a click on the section list is scrolling to its card, the clicked section stays
+    /// highlighted instead of the one passing by under the scroll spy.
+    pub settings_scroll_until: Option<Instant>,
+    /// A tab chosen while Settings had unsaved changes; the modal asks whether to save them.
+    pub pending_tab: Option<Tab>,
     /// The chosen speed unit (bytes/s or bits/s), used everywhere speeds show.
     pub speed_unit: RateDisplayUnit,
     /// The saved text size pick (None follows Windows' Accessibility text size).
@@ -584,6 +589,8 @@ impl OnlApp {
             settings_saved_message: None,
             settings_active_section: 0,
             settings_tops: [0.0; crate::ui::settings_tab::SECTION_COUNT],
+            settings_scroll_until: None,
+            pending_tab: None,
             speed_unit,
             text_size_choice,
             text_size_percent,
@@ -980,10 +987,53 @@ impl OnlApp {
         self.send(Job::SetDemo(enabled));
     }
 
+    /// Whether the Settings tab has edits that would be lost by leaving without saving.
+    pub fn has_unsaved_settings(&self) -> bool {
+        let applied = SettingsDraft {
+            theme: self.theme,
+            lang: self.lang,
+            speed_unit: self.speed_unit,
+            text_size: self.text_size_choice,
+            speed_window_open: self.speed_window_open,
+        };
+        let display_dirty = self.settings_draft != applied;
+        let retention_dirty = !self.history_retention_pending
+            && match (self.history_retention_draft, self.history_retention_current()) {
+                (Some(draft), Some(current)) => draft != current,
+                _ => false,
+            };
+        display_dirty || retention_dirty
+    }
+
+    /// Leaves Settings for another tab after the unsaved-changes prompt: saving the draft first
+    /// (Yes) or throwing the edits away (No).
+    pub fn leave_settings_to(&mut self, tab: Tab, save: bool) {
+        self.pending_tab = None;
+        if save {
+            self.apply_settings_draft();
+        } else {
+            self.reset_settings_draft();
+        }
+        self.perform_tab_switch(tab);
+    }
+
     pub fn switch_tab(&mut self, tab: Tab) {
         if self.tab == tab {
             return;
         }
+        if self.tab == Tab::Settings
+            && self.has_unsaved_settings()
+            && self.screenshot.is_none()
+            && self.pending_tab.is_none()
+        {
+            self.pending_tab = Some(tab);
+            return;
+        }
+        self.pending_tab = None;
+        self.perform_tab_switch(tab);
+    }
+
+    fn perform_tab_switch(&mut self, tab: Tab) {
         self.tab = tab;
         match tab {
             Tab::Rules => {
