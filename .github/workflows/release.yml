@@ -94,6 +94,21 @@ jobs:
           Compress-Archive -Path $name -DestinationPath "$name.zip"
           "ZIP=$name.zip" | Out-File -FilePath $env:GITHUB_ENV -Append
 
+      - name: Remove old release assets
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $release = gh api "repos/${{ github.repository }}/releases/tags/${{ github.ref_name }}" --jq '.id' 2>$null
+          if ($LASTEXITCODE -ne 0 -or -not $release) { exit 0 }
+          $assets = gh api "repos/${{ github.repository }}/releases/$release/assets?per_page=100" --jq '.[] | "\(.id)"'
+          foreach ($id in $assets) {
+            if (-not $id) { continue }
+            Write-Host "Deleting old release asset $id"
+            gh api --method DELETE "repos/${{ github.repository }}/releases/assets/$id" | Out-Null
+          }
+
       - name: Publish GitHub Release
         if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
