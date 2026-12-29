@@ -69,6 +69,17 @@
       </div>
       <p>Agents can use OpenNetLimit-RS to inspect what is using bandwidth, add/change/remove per-app rules, manage quotas and alerts, read traffic history, answer Ask mode prompts, set the whole-PC limit, and pause/resume limiting for games.</p>
 
+      <h2 id="self-limiting">Models capping their own downloads</h2>
+      <p>Coding agents such as OpenCode, Claude Code and Codex routinely download models, package caches, toolchains and repository archives at full line speed. When the OpenNetLimit-RS MCP server is available to the agent, the model can cap that traffic itself instead of waiting for the user to click something in the UI:</p>
+      <ol>
+        <li><code>get_traffic_snapshot</code> (or <code>get_connections</code>) finds the downloading process, such as <code>opencode.exe</code>, <code>claude.exe</code>, <code>codex.exe</code>, or the <code>node.exe</code> child that runs the agent.</li>
+        <li><code>add_rule</code> adds a limit for that process: <code>processName</code> or <code>processPath</code>, <code>action: "Limit"</code>, <code>downloadKBps</code> (for example <code>5120</code> for 5 MB/s) and optionally <code>uploadKBps</code>. Use <code>note</code> or <code>groupName</code> such as <code>"agent-temp"</code> if the model wants an easy label to recognize later.</li>
+        <li><code>get_status</code> or <code>get_traffic_snapshot</code> confirms the rule is active.</li>
+        <li><code>update_rule</code> changes the cap while the transfer runs; <code>remove_rule</code> removes the temporary rule once the download finishes.</li>
+        <li>If other apps must stay responsive during a call or game, the agent can use <code>set_pc_limit</code> for a whole-PC cap instead of a per-app rule.</li>
+      </ol>
+      <p>The speed cap is enforced by the OpenNetLimit-RS service and WinDivert driver, not by the model; the agent only chooses and applies the rule. Example user prompts: <em>"Cap your own download to 5 MB/s while you fetch this model, then remove the limit"</em>, <em>"I am on a video call: keep the whole PC under 10 MB/s down while you download dependencies"</em>, or <em>"Check what is using my connection before adding any limit."</em> The bundled skill in <code>skills/opennetlimit/SKILL.md</code> tells agents to look up the right process first and to clean up temporary rules.</p>
+
       <h2 id="security">Security: token unless 127.0.0.1</h2>
       <p>The <code>/mcp</code> endpoint applies one rule:</p>
       <ul>

@@ -227,6 +227,17 @@ server speaks the handshake-based MCP revisions (2024-11-05 through 2025-11-25) 
 stateless 2026-07-28 revision. Setup, curl examples and protocol details are in
 [`docs/mcp.md`](docs/mcp.md).
 
+Coding agents such as OpenCode, Claude Code and Codex can also pace their own downloads over
+MCP. While fetching a model, package cache, toolchain or repository archive, the model can call
+`get_traffic_snapshot` or `get_connections` to identify the downloading process, add a rule with
+`add_rule` (`processName` or `processPath`, `action: "Limit"`, `downloadKBps`, optional
+`uploadKBps`), adjust it with `update_rule`, and remove it with `remove_rule` when the transfer
+finishes. For a PC-wide pause it can use `set_pc_limit` instead. The limit is enforced by the
+Windows service and WinDivert driver, not by the model; the agent only applies and cleans up the
+rule. Example prompts: "Cap your own download to 5 MB/s while you fetch this model, then remove
+the limit" or "I am on a video call: keep the whole PC under 10 MB/s down while you download
+dependencies."
+
 REST API and CLI notes: read-only commands work from any local account; changes go over the
 named pipe (needs an elevated prompt) or the REST API with an API key. The REST listener is
 disabled unless `OPENNETLIMIT_API_URLS` / options enable it; remote listening needs a saved API

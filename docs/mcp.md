@@ -13,6 +13,31 @@ Agents can use OpenNetLimit-RS to inspect what is using bandwidth, add/change/re
 rules, manage quotas and alerts, read traffic history, answer Ask mode prompts, set the
 whole-PC limit, and pause/resume limiting for games.
 
+## Models capping their own downloads
+
+Coding agents such as OpenCode, Claude Code and Codex routinely download models, package caches,
+toolchains and repository archives at full line speed. When the OpenNetLimit-RS MCP server is
+available to the agent, the model can cap that traffic itself instead of waiting for the user to
+click something in the UI:
+
+1. `get_traffic_snapshot` (or `get_connections`) finds the downloading process, such as
+   `opencode.exe`, `claude.exe`, `codex.exe`, or the `node.exe` child that runs the agent.
+2. `add_rule` adds a limit for that process: `processName` or `processPath`, `action: "Limit"`,
+   `downloadKBps` (for example `5120` for 5 MB/s) and optionally `uploadKBps`. Use `note` or
+   `groupName` such as `"agent-temp"` if the model wants an easy label to recognize later.
+3. `get_status` or `get_traffic_snapshot` confirms the rule is active.
+4. `update_rule` changes the cap while the transfer runs; `remove_rule` removes the temporary
+   rule once the download finishes.
+5. If other apps must stay responsive during a call or game, the agent can use `set_pc_limit` for
+   a whole-PC cap instead of a per-app rule.
+
+The speed cap is enforced by the OpenNetLimit-RS service and WinDivert driver, not by the model;
+the agent only chooses and applies the rule. Example user prompts: "Cap your own download to
+5 MB/s while you fetch this model, then remove the limit", "I am on a video call: keep the whole
+PC under 10 MB/s down while you download dependencies", or "Check what is using my connection
+before adding any limit." The bundled skill in `skills/opennetlimit/SKILL.md` tells agents to
+look up the right process first and to clean up temporary rules.
+
 ## Security: token unless 127.0.0.1
 
 The `/mcp` endpoint applies one rule:

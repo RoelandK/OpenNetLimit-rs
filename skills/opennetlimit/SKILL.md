@@ -56,6 +56,14 @@ argument `mcp`, or URL `http://127.0.0.1:47719/mcp`); host snippets per client a
 
 ## Common requests
 
+- **"Cap your own download to 5 MB/s while you fetch this model, then remove the limit"** ->
+  call `get_traffic_snapshot` or `get_connections` to find the agent host's downloading process
+  (for example `opencode.exe`, `claude.exe`, `codex.exe`, or its `node.exe` child), call
+  `add_rule` with `processName` or `processPath`, `action: "Limit"`, `downloadKBps: 5120` and
+  optionally `groupName: "agent-temp"`, confirm with `get_status`, and call `list_rules` then
+  `remove_rule` when the download finishes. If the whole PC must stay responsive, use
+  `set_pc_limit` instead. Never assume your own process name without checking the snapshot.
+
 - **"Limit steam to 2 MB/s download and 256 KB/s upload"** → `add_rule` with
   `{"processName":"steam","action":"Limit","direction":"Both","downloadKBps":2048,"uploadKBps":256}`.
 - **"Block discord"** → `add_rule` with `{"processName":"discord","action":"Block"}`.
