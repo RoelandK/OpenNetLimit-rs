@@ -352,6 +352,26 @@ pub static EXTRA: &[(&str, &str, &str, &str)] = &[
     ("IpNames_Unavailable", "IP names are unavailable.", "Los nombres de IP no están disponibles.", "IP 名称不可用。"),
     ("IpNames_InvalidAddress", "Enter one IPv4 or IPv6 address, like 192.168.1.10.", "Escribe una dirección IPv4 o IPv6, como 192.168.1.10.", "请输入一个 IPv4 或 IPv6 地址，例如 192.168.1.10。"),
     ("IpNames_InvalidName", "Enter a name of 1 to 64 characters.", "Escribe un nombre de 1 a 64 caracteres.", "请输入 1 到 64 个字符的名称。"),
+    // ----- Advanced URL logging -------------------------------------------------------------
+    ("Settings_SectionAdvanced", "Advanced", "Avanzado", "高级"),
+    ("UrlLog_Hint", "Advanced mode records hostnames seen in TLS and DNS, plus full URLs for unencrypted HTTP requests, in both directions. HTTPS paths and queries stay encrypted and are not logged. Entries stay in traffic.db for 7 days.", "El modo avanzado registra los nombres de host vistos en TLS y DNS, y las URL completas de solicitudes HTTP sin cifrar, en ambas direcciones. Las rutas y consultas HTTPS siguen cifradas y no se registran. Las entradas se guardan en traffic.db durante 7 días.", "高级模式会记录 TLS 和 DNS 中出现的主机名，以及双方未加密 HTTP 请求的完整 URL。HTTPS 路径和查询仍保持加密，不会被记录。条目在 traffic.db 中保留 7 天。"),
+    ("UrlLog_Toggle", "Log URLs (advanced)", "Registrar URL (avanzado)", "记录 URL（高级）"),
+    ("UrlLog_Unavailable", "The URL log is unavailable.", "El registro de URL no está disponible.", "URL 日志不可用。"),
+    ("UrlLog_Saved", "URL logging setting saved.", "Ajuste de registro de URL guardado.", "URL 记录设置已保存。"),
+    ("UrlLog_Cleared", "URL log cleared.", "Registro de URL borrado.", "URL 日志已清空。"),
+    ("UrlLog_Clear", "Clear URL log", "Borrar registro de URL", "清空 URL 日志"),
+    ("UrlLog_Off", "URL logging is off. Turn it on to record hostnames and plaintext HTTP URLs.", "El registro de URL está desactivado. Actívalo para registrar nombres de host y URL HTTP sin cifrar.", "URL 记录已关闭。开启后会记录主机名和明文 HTTP URL。"),
+    ("UrlLog_Empty", "No URLs recorded yet.", "Todavía no hay URL registradas.", "尚未记录 URL。"),
+    ("UrlLog_NoMatch", "No URL matches the filter.", "Ninguna URL coincide con el filtro.", "没有匹配的 URL。"),
+    ("UrlLog_SearchPlaceholder", "Filter by URL, host or app.", "Filtrar por URL, host o app.", "按 URL、主机或应用筛选。"),
+    ("UrlLog_ColumnTime", "Time", "Hora", "时间"),
+    ("UrlLog_ColumnDirection", "Direction", "Dirección", "方向"),
+    ("UrlLog_ColumnProcess", "Process", "Proceso", "进程"),
+    ("UrlLog_ColumnHost", "Host", "Host", "主机"),
+    ("UrlLog_ColumnUrl", "URL", "URL", "URL"),
+    ("UrlLog_DirectionOut", "Out", "Salida", "出站"),
+    ("UrlLog_DirectionIn", "In", "Entrada", "入站"),
+    ("ConnLog_ViewUrls", "URLs", "URL", "URL"),
 ];
 
 fn lookup_in(entries: &'static [(&'static str, &'static str)], key: &str) -> Option<&'static str> {

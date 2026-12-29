@@ -402,6 +402,8 @@ pub struct OnlApp {
     pub port_lookup: crate::port_lookup::PortLookupState,
     /// Friendly names for IPv4/IPv6 addresses (`ip-names.json`).
     pub ip_names: crate::ip_names::IpNamesState,
+    /// Advanced mode URL log toggle and entries (`advanced.json`, `traffic.db`).
+    pub url_log: crate::url_log::UrlLogState,
 
     // Settings
     pub diagnostics_message: Option<(String, bool)>,
@@ -642,6 +644,7 @@ impl OnlApp {
             hotkey_errors: Vec::new(),
             port_lookup: crate::port_lookup::PortLookupState::default(),
             ip_names: crate::ip_names::IpNamesState::default(),
+            url_log: crate::url_log::UrlLogState::default(),
             diagnostics_message: None,
             diagnostics_detail: None,
             diagnostics_working: false,
@@ -1082,11 +1085,34 @@ impl OnlApp {
     }
 
     pub fn request_connection_tab(&mut self) {
-        if self.connection_log_view == crate::connection_log::ConnectionLogView::Hosts {
-            self.request_host_history();
-        } else {
-            self.request_connection_log();
+        match self.connection_log_view {
+            crate::connection_log::ConnectionLogView::Hosts => self.request_host_history(),
+            crate::connection_log::ConnectionLogView::Urls => self.request_url_log(),
+            crate::connection_log::ConnectionLogView::Events => self.request_connection_log(),
         }
+    }
+
+    pub fn request_url_log(&mut self) {
+        if self.url_log.pending {
+            return;
+        }
+        self.url_log.pending = true;
+        self.url_log.loading = true;
+        self.url_log.req_id = self.url_log.req_id.wrapping_add(1);
+        self.url_log.error = None;
+        self.send(Job::UrlLogRead { id: self.url_log.req_id });
+    }
+
+    pub fn set_url_logging(&mut self, enabled: bool) {
+        self.url_log.enabled = enabled;
+        self.url_log.message = None;
+        self.url_log.error = None;
+        self.send(Job::UrlLogSettingsSave { enabled });
+    }
+
+    pub fn clear_url_log(&mut self) {
+        self.url_log.message = None;
+        self.send(Job::UrlLogClear);
     }
 
     /// Empties the connection log list only; the service keeps its own log.
@@ -1325,6 +1351,7 @@ impl OnlApp {
                 self.request_profiles();
                 self.request_quality();
                 self.request_new_app_alerts();
+                self.request_url_log();
             }
             Tab::ConnectionLog => self.request_connection_tab(),
             _ => {}
@@ -1475,6 +1502,8 @@ impl OnlApp {
                     self.new_app_initialized = false;
                     self.seen_new_app_ids.clear();
                     self.ip_names.reset();
+                    self.url_log.reset();
+                    self.url_log.req_id = self.url_log.req_id.wrapping_add(1);
                 } else {
                     // Switching between the real service and the demo backend (or changing which
                     // kind of demo mode is active) makes every list stale: drop it and reload.
@@ -1653,6 +1682,60 @@ impl OnlApp {
                         self.ip_names.pending = false;
                         self.ip_names.error = Some(detail);
                     }
+                }
+            }
+            Event::UrlLog { id, status, error } => {
+                if id != self.url_log.req_id {
+                    return;
+                }
+                self.url_log.pending = false;
+                self.url_log.loading = false;
+                match status {
+                    Some(status) => self.url_log.apply_status(status),
+                    None => {
+                        self.url_log.error = Some(
+                            error.unwrap_or_else(|| text(self.lang, "UrlLog_Unavailable").to_string()),
+                        );
+                    }
+                }
+            }
+            Event::UrlLogSettingsSaved { reply } => {
+                match reply
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<UrlLogSettings>(raw).ok())
+                {
+                    Some(settings) => {
+                        self.url_log.enabled = settings.url_logging;
+                        self.url_log.message = Some((text(self.lang, "UrlLog_Saved").to_string(), false));
+                        self.url_log.error = None;
+                    }
+                    None => {
+                        let detail = reply
+                            .as_deref()
+                            .and_then(|raw| crate::actions::error_msg(Some(raw)))
+                            .map(|msg| msg.resolve(self.lang))
+                            .unwrap_or_else(|| text(self.lang, "UrlLog_Unavailable").to_string());
+                        self.url_log.message = Some((detail, true));
+                    }
+                }
+            }
+            Event::UrlLogCleared { reply } => {
+                let cleared = reply
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                    .and_then(|value| value.get("cleared").and_then(|v| v.as_bool()))
+                    .unwrap_or(false);
+                if cleared {
+                    self.url_log.entries.clear();
+                    self.url_log.message = Some((text(self.lang, "UrlLog_Cleared").to_string(), false));
+                    self.url_log.error = None;
+                } else {
+                    let detail = reply
+                        .as_deref()
+                        .and_then(|raw| crate::actions::error_msg(Some(raw)))
+                        .map(|msg| msg.resolve(self.lang))
+                        .unwrap_or_else(|| text(self.lang, "UrlLog_Unavailable").to_string());
+                    self.url_log.message = Some((detail, true));
                 }
             }
             Event::Ports { rows, error } => {
@@ -1911,6 +1994,8 @@ impl OnlApp {
         self.new_app_initialized = false;
         self.seen_new_app_ids.clear();
         self.ip_names.reset();
+        self.url_log.reset();
+        self.url_log.req_id = self.url_log.req_id.wrapping_add(1);
         self.history_retention = None;
         self.history_retention_draft = None;
         self.history_retention_pending = false;
@@ -1935,6 +2020,7 @@ impl OnlApp {
             self.request_history_retention();
             self.request_quality();
             self.request_new_app_alerts();
+            self.request_url_log();
         }
         if self.tab == Tab::Settings {
             self.request_service_management();

@@ -48,6 +48,8 @@ pub struct DemoService {
     pub metered: MeteredNetworks,
     pub new_app_alerts_enabled: bool,
     pub ip_names: BTreeMap<String, String>,
+    pub url_logging_enabled: bool,
+    pub url_log_entries: Vec<UrlLogEntry>,
     started_at: DateTime<Utc>,
     tick: u64,
     processes: Vec<DemoProcess>,
@@ -250,6 +252,48 @@ impl DemoService {
                 ("203.0.113.9".to_string(), "Metrics server".to_string()),
                 ("192.168.1.50".to_string(), "Home server".to_string()),
             ]),
+            url_logging_enabled: false,
+            url_log_entries: vec![
+                UrlLogEntry {
+                    sequence: 4,
+                    timestamp: now - Duration::seconds(12),
+                    direction: "Outbound".into(),
+                    process_id: 18432,
+                    process_name: "msedge".into(),
+                    protocol: "TCP".into(),
+                    local_endpoint: "192.168.1.20:52444".into(),
+                    remote_endpoint: "142.250.72.14:443".into(),
+                    host: "www.google.com".into(),
+                    url: "https://www.google.com/".into(),
+                    source: "tls".into(),
+                },
+                UrlLogEntry {
+                    sequence: 3,
+                    timestamp: now - Duration::seconds(31),
+                    direction: "Outbound".into(),
+                    process_id: 10288,
+                    process_name: "steam".into(),
+                    protocol: "TCP".into(),
+                    local_endpoint: "192.168.1.20:52610".into(),
+                    remote_endpoint: "23.45.72.10:80".into(),
+                    host: "cdn.steamstatic.com".into(),
+                    url: "http://cdn.steamstatic.com/client/steam_cmd_install.html?v=1".into(),
+                    source: "http".into(),
+                },
+                UrlLogEntry {
+                    sequence: 2,
+                    timestamp: now - Duration::seconds(54),
+                    direction: "Inbound".into(),
+                    process_id: 9,
+                    process_name: "nginx".into(),
+                    protocol: "TCP".into(),
+                    local_endpoint: "192.168.1.20:8080".into(),
+                    remote_endpoint: "192.168.1.5:44444".into(),
+                    host: "home.local".into(),
+                    url: "http://home.local:8080/status".into(),
+                    source: "http".into(),
+                },
+            ],
             started_at: now - Duration::hours(2),
             tick: 0,
             processes,
@@ -1026,6 +1070,62 @@ impl DemoService {
                 self.enrich_log_entries(&mut entries);
                 entries.reverse();
                 serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into())
+            }
+            "URL_LOG" => {
+                let query: UrlLogQuery = serde_json::from_str(payload).unwrap_or_default();
+                let query = query.normalized();
+                let needle = query.search.as_deref().map(str::to_lowercase);
+                let entries: Vec<UrlLogEntry> = self
+                    .url_log_entries
+                    .iter()
+                    .filter(|entry| {
+                        query
+                            .direction
+                            .as_deref()
+                            .is_none_or(|direction| entry.direction.eq_ignore_ascii_case(direction))
+                    })
+                    .filter(|entry| {
+                        query
+                            .process
+                            .as_deref()
+                            .is_none_or(|process| entry.process_name.eq_ignore_ascii_case(process))
+                    })
+                    .filter(|entry| {
+                        needle.as_deref().is_none_or(|needle| {
+                            entry.url.to_lowercase().contains(needle)
+                                || entry.host.to_lowercase().contains(needle)
+                                || entry.process_name.to_lowercase().contains(needle)
+                        })
+                    })
+                    .take(query.limit)
+                    .cloned()
+                    .collect();
+                serde_json::to_string(&UrlLogStatus {
+                    enabled: self.url_logging_enabled,
+                    entries,
+                })
+                .unwrap_or_else(|_| "{}".into())
+            }
+            "SET_URL_LOGGING" => {
+                let value: Option<Value> = serde_json::from_str(payload).ok();
+                let enabled = value
+                    .as_ref()
+                    .and_then(|v| v.get("urlLogging").or_else(|| v.get("enabled")))
+                    .and_then(|v| v.as_bool());
+                match enabled {
+                    Some(enabled) => {
+                        self.url_logging_enabled = enabled;
+                        serde_json::to_string(&UrlLogSettings {
+                            url_logging: enabled,
+                        })
+                        .unwrap_or_else(|_| "{}".into())
+                    }
+                    None => error_reply("give {\"urlLogging\": true} or {\"urlLogging\": false}"),
+                }
+            }
+            "CLEAR_URL_LOG" => {
+                self.url_log_entries.clear();
+                r#"{"cleared":true}"#.to_string()
             }
             "IP_NAMES" => serde_json::to_string(&self.ip_names_status()).unwrap_or_else(|_| "{}".into()),
             "SET_IP_NAME" => {

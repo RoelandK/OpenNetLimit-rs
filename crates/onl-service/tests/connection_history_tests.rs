@@ -245,6 +245,81 @@ fn latency_samples_aggregate_into_minutes_and_speed_tests_round_trip() {
 }
 
 #[test]
+fn url_log_rows_round_trip_filter_clear_and_purge() {
+    let tmp = TempDir::new("url_log_db");
+    let clock = Arc::new(Mutex::new(now()));
+    let clock_for_db = clock.clone();
+    let db = TrafficStatsDb::with_clock(tmp.0.join("traffic.db"), Box::new(move || *clock_for_db.lock())).unwrap();
+    let base = now();
+    let entries = vec![
+        onl_core::models::UrlLogEntry {
+            timestamp: base - Duration::seconds(10),
+            direction: "Inbound".into(),
+            process_id: 9,
+            process_name: "nginx".into(),
+            protocol: "TCP".into(),
+            local_endpoint: "192.168.1.20:8080".into(),
+            remote_endpoint: "192.168.1.5:44444".into(),
+            host: "home.local".into(),
+            url: "http://home.local:8080/status".into(),
+            source: "http".into(),
+            ..Default::default()
+        },
+        onl_core::models::UrlLogEntry {
+            timestamp: base - Duration::seconds(5),
+            direction: "Outbound".into(),
+            process_id: 7,
+            process_name: "browser".into(),
+            protocol: "TCP".into(),
+            local_endpoint: "192.168.1.20:50000".into(),
+            remote_endpoint: "93.184.216.34:443".into(),
+            host: "example.com".into(),
+            url: "https://example.com/".into(),
+            source: "tls".into(),
+            ..Default::default()
+        },
+    ];
+    assert_eq!(db.record_url_events(&entries).unwrap(), 2);
+    let all = db.get_url_events(&onl_core::models::UrlLogQuery::default()).unwrap();
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].url, "https://example.com/");
+    assert_eq!(all[1].direction, "Inbound");
+    assert!(all[0].sequence > all[1].sequence);
+
+    let out = db
+        .get_url_events(&onl_core::models::UrlLogQuery {
+            direction: Some("out".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].host, "example.com");
+    let searched = db
+        .get_url_events(&onl_core::models::UrlLogQuery {
+            search: Some("status".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(searched.len(), 1);
+    assert_eq!(searched[0].process_name, "nginx");
+    let limited = db
+        .get_url_events(&onl_core::models::UrlLogQuery {
+            limit: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0].host, "example.com");
+
+    db.clear_url_events().unwrap();
+    assert!(db.get_url_events(&onl_core::models::UrlLogQuery::default()).unwrap().is_empty());
+    db.record_url_events(&entries).unwrap();
+    *clock.lock() = now() + Duration::days(8);
+    db.purge_with_retention(30, 90).unwrap();
+    assert!(db.get_url_events(&onl_core::models::UrlLogQuery::default()).unwrap().is_empty());
+}
+
+#[test]
 fn connection_history_and_host_routes_and_pipe_commands_respond() {
     let backend = Arc::new(InMemoryBackend::new());
     assert_eq!(backend.execute_command("CONNECTION_HISTORY", "", false).unwrap(), "[]");
@@ -275,6 +350,25 @@ fn connection_history_and_host_routes_and_pipe_commands_respond() {
     let reply = router.handle(req);
     assert_eq!(reply.status_code, 200, "{}", reply.body);
     assert!(reply.body.contains("\"enabled\":true"), "{}", reply.body);
+
+    let req = RestApiRequest::new("GET", "/api/v1/url-log", "", "", true, None);
+    let reply = router.handle(req);
+    assert_eq!(reply.status_code, 200, "{}", reply.body);
+    assert!(reply.body.contains("\"enabled\":false"), "{}", reply.body);
+    assert!(reply.body.contains("\"entries\":[]"), "{}", reply.body);
+    assert_eq!(backend.execute_command("URL_LOG", "", false).unwrap(), reply.body);
+    let toggled = backend
+        .execute_command("SET_URL_LOGGING", r#"{"urlLogging":true}"#, true)
+        .unwrap();
+    assert_eq!(toggled, r#"{"urlLogging":true}"#);
+    assert!(backend
+        .execute_command("SET_URL_LOGGING", r#"{"urlLogging":true}"#, false)
+        .is_err());
+    assert!(backend.execute_command("SET_URL_LOGGING", "{}", true).is_err());
+    assert_eq!(
+        backend.execute_command("CLEAR_URL_LOG", "", true).unwrap(),
+        r#"{"cleared":true}"#
+    );
 
     let req = RestApiRequest::new("GET", "/api/v1/ip-names", "", "", true, None);
     let reply = router.handle(req);

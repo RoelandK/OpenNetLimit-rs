@@ -86,6 +86,11 @@ on first run.
   *IP names* dialog, with `onl ip-names set/remove` or `GET/PUT /api/v1/ip-names`. Names are stored
   by the service in `ip-names.json` and replace raw addresses in open connections, connection log
   events, host history and their CLI/REST output.
+- **Advanced URL logging (off by default)**: opt-in advanced mode records TLS/SNI host names
+  (`https://host/`) and full URLs for plaintext HTTP requests in both directions, stored for 7 days
+  in `traffic.db` and shown in the Connection log tab's *URLs* view, `onl urls`, and
+  `GET/PUT/DELETE /api/v1/url-log`. HTTPS paths and queries stay encrypted and are not logged. The
+  toggle lives in Settings > Advanced and `advanced.json`.
 - **Quotas and alerts**: daily, weekly or monthly data caps with a reset day, Throttle / Block /
   Warn only, active-hours counting and a forecast of whether the cap will last; speed-threshold
   alerts with cooldowns.
@@ -180,6 +185,10 @@ Unique to this Rust port (not in any C# OpenNetLimit version):
   edited from the Connection log tab or with `onl ip-names set <ip> <name>` / `onl ip-names remove
   <ip>`, and served over `GET/PUT /api/v1/ip-names` (`IP_NAMES` / `SET_IP_NAME` on the pipe). Open
   connections, connection log events and host history show the label with the address beside it.
+- **Advanced URL logging** - off by default; when enabled it logs TLS SNI hostnames and plaintext
+  HTTP request URLs in both directions to SQLite for 7 days (Connection log tab *URLs* view,
+  `onl urls`, `GET/PUT/DELETE /api/v1/url-log`, `URL_LOG` / `SET_URL_LOGGING` / `CLEAR_URL_LOG`).
+  HTTPS paths and queries require TLS interception and are intentionally not captured.
 - **Port lookup** - *Port lookup* on the Connection log tab shows which process owns each local TCP
   or UDP socket, with search by port, process, PID or address. The CLI has `onl ports [PORT]` and
   the REST API has `GET /api/v1/ports?port=443`; `PORTS [PORT]` works over the local pipe too.
@@ -252,10 +261,12 @@ saved as their JSON replacements and then removed.
 | `known-apps.json` | Apps already seen online (`apps` with `key`, `name`, `path`, `firstSeenAt`) so each new app is announced only once. |
 | `notifications.json` | New-app alert toggle (`newAppAlerts`). |
 | `ip-names.json` | Friendly IP labels: `{ "names": [{ "ip": "192.168.1.10", "name": "Home server" }] }`, written through the IP names dialog, CLI or REST API. |
+| `advanced.json` | Advanced mode toggle: `{ "urlLogging": false }` by default; true enables TLS/SNI and plaintext HTTP URL logging into `traffic.db`. |
 
 `traffic.db` is the SQLite database next to these files and holds time-series traffic history,
-connection events, host flow aggregates, latency buckets and speed test results. `paused` and
-`last-error.txt` are a stay-paused marker and the service error log.
+connection events, host flow aggregates, latency buckets, speed test results and (when advanced
+mode is on) URL log rows. `paused` and `last-error.txt` are a stay-paused marker and the service
+error log.
 
 ### Per-user UI settings (`%LOCALAPPDATA%\OpenNetLimit`)
 
@@ -280,7 +291,7 @@ Requirements: Windows 10/11 x64, stable Rust and a C compiler for the bundled SQ
 MinGW-w64 gcc; the original port was developed with `x86_64-pc-windows-gnu` and MinGW in `PATH`).
 
 ```powershell
-cargo test --workspace          # 1164 tests
+cargo test --workspace          # 1175 tests
 cargo build --release --workspace
 ./scripts/build-release.ps1     # assembles .\dist and downloads WinDivert 2.2.2 x64
 ./scripts/build-installer.ps1   # optional: compiles OpenNetLimit-RS-<version>-setup.exe (Inno Setup 6.3+)
@@ -292,7 +303,7 @@ unless `-SkipInstaller` is passed. For development, `onl-service.exe --console` 
 host in a console window. Data lives in `%ProgramData%\OpenNetLimit` (`rules.json`,
 `alerts.json`, `quotas.json`, `pc-limit.json`, `ask-mode.json`, `profiles.json`,
 `auto-pause.json`, `metered-networks.json`, `history.json`, `quality.json`, `known-apps.json`,
-`notifications.json`, `ip-names.json`, `traffic.db`, ...). Per-user UI settings such as
+`notifications.json`, `ip-names.json`, `advanced.json`, `traffic.db`, ...). Per-user UI settings such as
 `hotkeys.json` live in
 `%LOCALAPPDATA%\OpenNetLimit`.
 
@@ -314,13 +325,13 @@ It walks the tabs, saves `realtime.png`, `rules.png`, `history.png`, `settings.p
 | `crates/onl-core` | lib `onl_core` | Models, JSON enums, rule matching, whole-PC limit, helpers, IPC command names (no unsafe code) |
 | `crates/onl-engine` | lib `onl_engine` | Token buckets, fair share, per-process and shared app limiter, line follower, packet scheduler, rule engine with profiles/publisher filters/scopes, quotas with reset days and forecasts, alerts, Ask mode, process families, ETW DNS watcher, auto-pause watcher, flow tracking, DNS, socket owners, tunnels, WinDivert FFI and packet loop, driver lifecycle and signature expiry, ServiceHosts exit watching, NLM COM events |
 | `crates/onl-service` | lib + `onl-service.exe` | Windows service host and console mode, Event Log writer, state files, SQLite history with retention and scope split, persisted connection events and host flow history, named-pipe server with restart backoff, REST API (HTTP and HTTPS) with Host/Origin checks, API key and VirusTotal key storage, backup/restore, profiles, auto-pause, metered networks, plugins, GeoIP, VirusTotal |
-| `crates/onl-cli` | `onl.exe` | Full CLI (`status`, `snapshot`, `rules` (incl. `explain`, `missing`), `stats`, `pc-limit` (incl. `suggest`), `connections` (incl. `history`, `close`), `hosts`, `ports`, `ip-names`, `ask` (incl. `metered`), `alerts`, `groups`, `quotas`, `history`, `profile`, `auto-pause`, `metered`, `backup`/`restore`, `data`, `update`, `plugins`, `pause`/`resume`, `selftest`, `diagnose`, `api-key`, `virustotal-key`) and the MCP stdio bridge |
+| `crates/onl-cli` | `onl.exe` | Full CLI (`status`, `snapshot`, `rules` (incl. `explain`, `missing`), `stats`, `pc-limit` (incl. `suggest`), `connections` (incl. `history`, `close`), `hosts`, `ports`, `ip-names`, `urls`, `ask` (incl. `metered`), `alerts`, `groups`, `quotas`, `history`, `profile`, `auto-pause`, `metered`, `backup`/`restore`, `data`, `update`, `plugins`, `pause`/`resume`, `selftest`, `diagnose`, `api-key`, `virustotal-key`) and the MCP stdio bridge |
 | `crates/onl-mcp` | lib `onl_mcp` | MCP server: 28 tools, 5 resources, 4 prompts, legacy and 2026-07-28 protocol revisions, shared by `onl mcp` and `POST /mcp` |
 | `crates/onl-ui` | `onl-ui.exe` | eframe/egui desktop dashboard in English, Spanish and Simplified Chinese: real-time table, connection log tab with Events/Hosts history and port lookup, rules/alerts with profile toolbar, history charts, settings with in-app editors (profiles, auto-pause, metered networks, backup/restore, history retention, updates, power watch), zip diagnostics, first-run wizard, demo mode, notification-area icon |
 
 ## Tests
 
-1164 tests pass with `cargo test --workspace`: rule matching and validation, token buckets / fair
+1175 tests pass with `cargo test --workspace`: rule matching and validation, token buckets / fair
 share / shared app limits / whole-PC limits, scope-split traffic accounting, follow-line
 adaptation, quota periods, reset days, forecasts and persistence, Ask mode with publisher
 verification, process families, TLS ClientHello parsing, flow tracking with clock-rollback-safe

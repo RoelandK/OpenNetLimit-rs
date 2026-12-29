@@ -15,6 +15,7 @@ pub mod rules_tab;
 pub mod service_settings_ui;
 pub mod settings_tab;
 pub mod update_ui;
+pub mod url_log_ui;
 
 use crate::localization::text;
 use crate::settings::Theme;

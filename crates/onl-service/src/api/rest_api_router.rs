@@ -14,7 +14,7 @@ use crate::util::{
 use onl_core::ipc::{CONNECTION_NOT_OPEN, RULE_NOT_FOUND};
 use onl_core::models::{
     AutoPauseConfig, BandwidthAlertRule, BandwidthRule, ConnectionHistoryQuery, HistoryRetentionChange,
-    HostHistoryQuery, MeteredNetworks, OpenConnection, QualitySettingsChange,
+    HostHistoryQuery, MeteredNetworks, OpenConnection, QualitySettingsChange, UrlLogQuery,
     WholePcLimit, WholePcLimitChange,
 };
 use onl_core::normalize_process_name;
@@ -224,6 +224,14 @@ impl RestApiRouter {
                 return RestApiResponse::json(200, &self.backend.ip_names());
             }
             ("PUT", "/api/v1/ip-names") => return self.set_ip_name(&request.body),
+            ("GET", "/api/v1/url-log") => return self.get_url_log(&query),
+            ("PUT", "/api/v1/url-log") => return self.set_url_logging(&request.body),
+            ("DELETE", "/api/v1/url-log") => {
+                return match self.backend.clear_url_log() {
+                    Ok(cleared) => RestApiResponse::json(200, &serde_json::json!({ "cleared": cleared })),
+                    Err(e) => error_response(e),
+                };
+            }
             ("PUT", "/api/v1/quality") => return self.set_quality(&request.body),
             ("GET", "/api/v1/quality/latency") => return self.get_latency_history(&query),
             ("POST", "/api/v1/speedtest") => {
@@ -556,6 +564,32 @@ impl RestApiRouter {
         };
         match self.backend.set_ip_name(&ip, &name) {
             Ok(status) => RestApiResponse::json(200, &status),
+            Err(e) => error_response(e),
+        }
+    }
+
+    fn get_url_log(&self, query: &HashMap<String, String>) -> RestApiResponse {
+        let request = UrlLogQuery {
+            days: query_int(query, "days", 7, 1, 3650),
+            limit: query_int(query, "limit", 500, 1, 5_000) as usize,
+            direction: query.get("direction").cloned(),
+            process: query.get("process").cloned(),
+            search: query.get("search").cloned(),
+        }
+        .normalized();
+        match self.backend.url_log(request) {
+            Ok(status) => RestApiResponse::json(200, &status),
+            Err(e) => error_response(e),
+        }
+    }
+
+    fn set_url_logging(&self, body: &str) -> RestApiResponse {
+        let change = match crate::backend::parse_url_log_settings_change(body) {
+            Ok(change) => change,
+            Err(error) => return RestApiResponse::error(400, error),
+        };
+        match self.backend.set_url_logging(change) {
+            Ok(settings) => RestApiResponse::json(200, &settings),
             Err(e) => error_response(e),
         }
     }

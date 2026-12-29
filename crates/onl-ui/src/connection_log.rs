@@ -13,15 +13,21 @@ pub enum ConnectionLogView {
     #[default]
     Events,
     Hosts,
+    Urls,
 }
 
 impl ConnectionLogView {
-    pub const ALL: [ConnectionLogView; 2] = [ConnectionLogView::Events, ConnectionLogView::Hosts];
+    pub const ALL: [ConnectionLogView; 3] = [
+        ConnectionLogView::Events,
+        ConnectionLogView::Hosts,
+        ConnectionLogView::Urls,
+    ];
 
     pub fn label_key(self) -> &'static str {
         match self {
             ConnectionLogView::Events => "ConnLog_ViewEvents",
             ConnectionLogView::Hosts => "ConnLog_ViewHosts",
+            ConnectionLogView::Urls => "ConnLog_ViewUrls",
         }
     }
 }

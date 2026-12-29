@@ -7,7 +7,7 @@ use chrono::{DateTime, Duration, NaiveDateTime, SecondsFormat, TimeZone, Utc};
 use onl_core::models::{
     ConnectionEventRecord, ConnectionFlowRecord, ConnectionHistoryEvent, ConnectionHistoryQuery,
     HostAppUsage, HostUsageEntry, LatencyBucket, PcLimitSuggestion, SpeedTestResult, TrafficScope,
-    TrafficUsageDelta,
+    TrafficUsageDelta, UrlLogEntry, UrlLogQuery,
 };
 use parking_lot::Mutex;
 use rusqlite::types::Value as SqlValue;
@@ -249,6 +249,19 @@ impl TrafficStatsDb {
                 server TEXT NOT NULL DEFAULT '',
                 error TEXT
             );
+            CREATE TABLE IF NOT EXISTS url_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                direction TEXT NOT NULL DEFAULT '',
+                process_id INTEGER NOT NULL DEFAULT 0,
+                process_name TEXT NOT NULL DEFAULT '',
+                protocol TEXT NOT NULL DEFAULT '',
+                local_endpoint TEXT NOT NULL DEFAULT '',
+                remote_endpoint TEXT NOT NULL DEFAULT '',
+                host TEXT NOT NULL DEFAULT '',
+                url TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT ''
+            );
             CREATE INDEX IF NOT EXISTS idx_hourly_hour ON traffic_hourly(hour_utc);
             CREATE INDEX IF NOT EXISTS idx_daily_date ON traffic_daily(date_utc);
             CREATE INDEX IF NOT EXISTS idx_conn_events_ts ON connection_events(timestamp);
@@ -256,6 +269,7 @@ impl TrafficStatsDb {
             CREATE INDEX IF NOT EXISTS idx_flows_host ON connection_flows(host);
             CREATE INDEX IF NOT EXISTS idx_flows_process ON connection_flows(process_name);
             CREATE INDEX IF NOT EXISTS idx_speed_tests_finished ON speed_tests(finished_at);
+            CREATE INDEX IF NOT EXISTS idx_url_events_ts ON url_events(timestamp);
             "#,
         )?;
         Self::add_missing_columns(connection)?;
@@ -544,6 +558,108 @@ impl TrafficStatsDb {
             })?;
             rows.collect()
         })
+    }
+
+    /// Writes a batch of observed URLs/hostnames and returns how many were inserted.
+    pub fn record_url_events(&self, events: &[UrlLogEntry]) -> TrafficStatsResult<usize> {
+        if events.is_empty() {
+            return Ok(0);
+        }
+        let mut guard = self.connection.lock();
+        let Some(conn) = guard.as_mut() else {
+            return Ok(0);
+        };
+        let transaction = conn.transaction()?;
+        let mut written = 0usize;
+        {
+            let mut stmt = transaction.prepare(
+                r#"
+                INSERT INTO url_events
+                    (timestamp, direction, process_id, process_name, protocol,
+                     local_endpoint, remote_endpoint, host, url, source)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                "#,
+            )?;
+            for event in events {
+                stmt.execute(params![
+                    rfc3339_utc(event.timestamp),
+                    event.direction,
+                    event.process_id,
+                    event.process_name,
+                    event.protocol,
+                    event.local_endpoint,
+                    event.remote_endpoint,
+                    event.host,
+                    event.url,
+                    event.source
+                ])?;
+                written += 1;
+            }
+        }
+        transaction.commit()?;
+        Ok(written)
+    }
+
+    /// Observed URLs/hostnames, newest first, filtered by the query.
+    pub fn get_url_events(&self, query: &UrlLogQuery) -> TrafficStatsResult<Vec<UrlLogEntry>> {
+        let query = query.clone().normalized();
+        let cutoff = rfc3339_utc((self.clock)() - Duration::days(query.days as i64));
+        let mut sql = String::from(
+            "SELECT id, timestamp, direction, process_id, process_name, protocol, \
+             local_endpoint, remote_endpoint, host, url, source \
+             FROM url_events WHERE timestamp >= ?",
+        );
+        let mut values: Vec<SqlValue> = vec![SqlValue::Text(cutoff)];
+        if let Some(direction) = query.direction {
+            sql.push_str(" AND direction = ?");
+            values.push(SqlValue::Text(direction));
+        }
+        if let Some(process) = query.process {
+            sql.push_str(" AND lower(process_name) = lower(?)");
+            values.push(SqlValue::Text(process));
+        }
+        if let Some(search) = query.search {
+            let pattern = format!("%{}%", search.to_lowercase());
+            sql.push_str(
+                " AND (lower(host) LIKE ? OR lower(url) LIKE ? OR lower(process_name) LIKE ? \
+                 OR lower(remote_endpoint) LIKE ?)",
+            );
+            for _ in 0..4 {
+                values.push(SqlValue::Text(pattern.clone()));
+            }
+        }
+        sql.push_str(" ORDER BY timestamp DESC, id DESC LIMIT ?");
+        values.push(SqlValue::Integer(query.limit as i64));
+        self.read(Vec::new(), |conn| {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(values.iter()), |row| {
+                let timestamp: String = row.get(1)?;
+                Ok(UrlLogEntry {
+                    sequence: row.get(0)?,
+                    timestamp: parse_rfc3339_utc(&timestamp),
+                    direction: row.get(2)?,
+                    process_id: row.get(3)?,
+                    process_name: row.get(4)?,
+                    protocol: row.get(5)?,
+                    local_endpoint: row.get(6)?,
+                    remote_endpoint: row.get(7)?,
+                    host: row.get(8)?,
+                    url: row.get(9)?,
+                    source: row.get(10)?,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
+    /// Removes every row from the URL log.
+    pub fn clear_url_events(&self) -> TrafficStatsResult<()> {
+        let mut guard = self.connection.lock();
+        let Some(conn) = guard.as_mut() else {
+            return Ok(());
+        };
+        conn.execute("DELETE FROM url_events", [])?;
+        Ok(())
     }
 
     /// Hosts by bytes moved during the last `days`, with each app's share underneath.
@@ -993,6 +1109,10 @@ impl TrafficStatsDb {
         let event_cutoff = rfc3339_utc(now - Duration::days(CONNECTION_EVENT_RETENTION_DAYS as i64));
         transaction.execute(
             "DELETE FROM connection_events WHERE timestamp < ?1",
+            params![event_cutoff],
+        )?;
+        transaction.execute(
+            "DELETE FROM url_events WHERE timestamp < ?1",
             params![event_cutoff],
         )?;
         if hourly_days > 0 {

@@ -23,6 +23,7 @@ pub mod quality;
 pub mod restore;
 pub mod snapshot;
 pub mod traffic_priority;
+pub mod url_log;
 pub mod whole_pc_limit;
 
 pub use ask_mode::*;
@@ -50,6 +51,7 @@ pub use quality::*;
 pub use restore::*;
 pub use snapshot::*;
 pub use traffic_priority::*;
+pub use url_log::*;
 pub use whole_pc_limit::*;
 
 use chrono::{DateTime, Utc};

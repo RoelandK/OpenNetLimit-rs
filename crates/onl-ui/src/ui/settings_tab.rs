@@ -15,7 +15,7 @@ use crate::worker::{Job, Mode};
 use eframe::egui::{self, Align, Color32, Layout, RichText, ScrollArea, Stroke, Ui};
 use std::time::Duration;
 
-pub const SECTION_COUNT: usize = 12;
+pub const SECTION_COUNT: usize = 13;
 
 fn section_key(index: usize) -> &'static str {
     match index {
@@ -30,6 +30,7 @@ fn section_key(index: usize) -> &'static str {
         8 => "Settings_SectionBackup",
         9 => "Settings_SectionQuality",
         10 => "Settings_SectionAlertsShortcuts",
+        11 => "Settings_SectionAdvanced",
         _ => "Settings_SectionVersion",
     }
 }
@@ -161,6 +162,7 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                             8 => crate::ui::service_settings_ui::backup_card(app, ui, &p, lang),
                             9 => crate::ui::quality_ui::quality_card(app, ui, &p, lang),
                             10 => crate::ui::alerts_shortcuts_ui::settings_card(app, ui, &p, lang),
+                            11 => crate::ui::url_log_ui::advanced_card(app, ui, &p, lang),
                             _ => version_info_card(ui, &p, lang),
                         });
                     }

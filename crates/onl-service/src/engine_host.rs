@@ -31,8 +31,9 @@ use onl_core::models::{
     NetworkState, NewAppAlertsStatus, NewAppEvent, OpenConnection, PcLimitSuggestion,
     ProcessTrafficInfo, ProcessVerificationInfo, ProfileChoice, ProfileChooser, ProfileTriggers,
     ProfilesSnapshot, ProfilesState, QualitySettings, QualitySettingsChange, QualityStatus,
-    RestoreResult, SpeedTestResult, TrafficSnapshot, WholePcLimit, WholePcLimitChange,
-    MAX_IP_NAME_CHARS, MAX_IP_NAMES, ip_from_endpoint, normalize_ip_name_ip, normalize_ip_name_label,
+    RestoreResult, SpeedTestResult, TrafficSnapshot, UrlLogEntry, UrlLogQuery, UrlLogSettings,
+    UrlLogSettingsChange, UrlLogStatus, WholePcLimit, WholePcLimitChange, MAX_IP_NAME_CHARS,
+    MAX_IP_NAMES, ip_from_endpoint, normalize_ip_name_ip, normalize_ip_name_label,
 };
 use onl_engine::interception::cancel_token::CancelToken;
 use onl_engine::interception::driver_signature::DriverSignatureStatus;
@@ -66,6 +67,7 @@ const CONNECTION_EVENT_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
 const FLOW_HISTORY_INTERVAL: Duration = Duration::from_secs(10);
 const REVERSE_DNS_PRUNE_INTERVAL: Duration = Duration::from_secs(300);
 const MAX_PENDING_CONNECTION_EVENTS: usize = 5_000;
+const MAX_PENDING_URL_EVENTS: usize = 5_000;
 const ALERT_INTERVAL: Duration = Duration::from_secs(5);
 const FLOW_PURGE_INTERVAL: Duration = Duration::from_secs(300);
 const QUOTA_RESET_CHECK_INTERVAL: Duration = Duration::from_secs(60);
@@ -97,6 +99,9 @@ pub struct EngineHost {
     stats: Mutex<Option<Arc<TrafficStatsDb>>>,
     /// Connection decisions waiting for the maintenance loop to write them to SQLite.
     pending_connection_events: Arc<Mutex<Vec<ConnectionEventRecord>>>,
+    /// Advanced mode URL observations waiting for the maintenance loop to write them to SQLite.
+    pending_url_events: Arc<Mutex<VecDeque<UrlLogEntry>>>,
+    url_logging: RwLock<bool>,
     /// Reverse-DNS names for flows whose remote address had no observed domain.
     reverse_dns: Arc<DnsResolver>,
     reverse_dns_queue: Mutex<Option<std::sync::mpsc::SyncSender<IpAddr>>>,
@@ -282,6 +287,19 @@ impl EngineHost {
                 queue.push(record);
             }));
         }
+        let url_log_settings = load_url_log_settings(&data_dir.join("advanced.json"));
+        interceptor.url_capture().set_enabled(url_log_settings.url_logging);
+        let pending_url_events: Arc<Mutex<VecDeque<UrlLogEntry>>> = Arc::new(Mutex::new(VecDeque::new()));
+        {
+            let pending = pending_url_events.clone();
+            interceptor.url_capture().on_entry(Arc::new(move |entry| {
+                let mut queue = pending.lock();
+                if queue.len() >= MAX_PENDING_URL_EVENTS {
+                    queue.pop_front();
+                }
+                queue.push_back(entry);
+            }));
+        }
         let etw_dns = EtwDnsWatcher::new(interceptor.shared_dns_cache());
         let quality = load_quality_settings(&data_dir.join("quality.json"));
         let ping_target = Arc::new(PingTargetState::new());
@@ -322,6 +340,8 @@ impl EngineHost {
             state_store,
             stats: Mutex::new(None),
             pending_connection_events,
+            pending_url_events,
+            url_logging: RwLock::new(url_log_settings.url_logging),
             reverse_dns: Arc::new(DnsResolver::new()),
             reverse_dns_queue: Mutex::new(None),
             quality: RwLock::new(quality),
@@ -1333,6 +1353,71 @@ impl EngineHost {
         }
     }
 
+    /// Writes queued URLs/hostnames from advanced mode to SQLite.
+    fn flush_url_events(&self, stats: Option<&TrafficStatsDb>) {
+        let events: Vec<UrlLogEntry> = {
+            let mut pending = self.pending_url_events.lock();
+            if pending.is_empty() {
+                return;
+            }
+            pending.drain(..).collect()
+        };
+        let Some(db) = stats else { return };
+        if let Err(error) = db.record_url_events(&events) {
+            logging::warn(format!("Recording the URL log failed: {error}"));
+        }
+    }
+
+    fn url_log_status(&self, query: UrlLogQuery) -> Result<UrlLogStatus, BackendError> {
+        let stats = self
+            .stats
+            .lock()
+            .clone()
+            .ok_or_else(|| BackendError::unavailable("history unavailable"))?;
+        self.flush_url_events(Some(&stats));
+        let entries = stats
+            .get_url_events(&query.normalized())
+            .map_err(|e| BackendError::internal(e.to_string()))?;
+        Ok(UrlLogStatus {
+            enabled: *self.url_logging.read(),
+            entries,
+        })
+    }
+
+    fn set_url_logging_setting(
+        &self,
+        change: UrlLogSettingsChange,
+    ) -> Result<UrlLogSettings, BackendError> {
+        if change.is_empty() {
+            return Err(BackendError::invalid(
+                "give {\"urlLogging\": true} or {\"urlLogging\": false}",
+            ));
+        }
+        let current = UrlLogSettings {
+            url_logging: *self.url_logging.read(),
+        };
+        let next = change.apply_to(current);
+        save_url_log_settings(&self.data_dir.join("advanced.json"), &next).map_err(|error| {
+            BackendError::unavailable(format!("couldn't save URL logging settings: {error}"))
+        })?;
+        *self.url_logging.write() = next.url_logging;
+        self.interceptor.url_capture().set_enabled(next.url_logging);
+        Ok(next)
+    }
+
+    fn clear_url_log_setting(&self) -> Result<bool, BackendError> {
+        let stats = self
+            .stats
+            .lock()
+            .clone()
+            .ok_or_else(|| BackendError::unavailable("history unavailable"))?;
+        self.pending_url_events.lock().clear();
+        stats
+            .clear_url_events()
+            .map_err(|e| BackendError::internal(e.to_string()))?;
+        Ok(true)
+    }
+
     /// Snapshots the open flows into the history database. Host labels use an observed DNS/SNI
     /// name first, then a cached reverse-DNS name, else the IP itself.
     fn record_flow_history(&self, stats: Option<&TrafficStatsDb>) {
@@ -1388,6 +1473,7 @@ impl EngineHost {
         let stats = self.stats.lock().take();
         if let Some(db) = stats {
             self.flush_connection_events(Some(&db));
+            self.flush_url_events(Some(&db));
             self.record_flow_history(Some(&db));
             db.dispose();
         }
@@ -1844,6 +1930,22 @@ fn save_new_app_alerts(path: &std::path::Path, enabled: bool) -> Result<(), Stri
     std::fs::write(path, json).map_err(|e| e.to_string())
 }
 
+fn load_url_log_settings(path: &std::path::Path) -> UrlLogSettings {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<UrlLogSettings>(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_url_log_settings(path: &std::path::Path, settings: &UrlLogSettings) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    json.push('\n');
+    std::fs::write(path, json).map_err(|e| e.to_string())
+}
+
 fn load_quality_settings(path: &std::path::Path) -> QualitySettings {
     match std::fs::read_to_string(path) {
         Ok(text) => match serde_json::from_str::<QualitySettings>(&text) {
@@ -1923,6 +2025,7 @@ fn maintenance_loop(weak: Weak<EngineHost>, stats: Option<Arc<TrafficStatsDb>>) 
         if now.duration_since(last_connection_events) >= CONNECTION_EVENT_FLUSH_INTERVAL {
             last_connection_events = now;
             host.flush_connection_events(stats.as_deref());
+            host.flush_url_events(stats.as_deref());
         }
         if now.duration_since(last_flow_history) >= FLOW_HISTORY_INTERVAL {
             last_flow_history = now;
@@ -2207,6 +2310,21 @@ impl ServiceBackend for EngineHost {
 
     fn set_ip_name(&self, ip: &str, name: &str) -> Result<IpNamesStatus, BackendError> {
         self.set_ip_name_setting(ip, name)
+    }
+
+    fn url_log(&self, query: UrlLogQuery) -> Result<UrlLogStatus, BackendError> {
+        self.url_log_status(query)
+    }
+
+    fn set_url_logging(
+        &self,
+        change: UrlLogSettingsChange,
+    ) -> Result<UrlLogSettings, BackendError> {
+        self.set_url_logging_setting(change)
+    }
+
+    fn clear_url_log(&self) -> Result<bool, BackendError> {
+        self.clear_url_log_setting()
     }
 
     fn open_connections(&self, process_id: Option<u32>) -> Vec<OpenConnection> {
@@ -3657,6 +3775,59 @@ repeated_bytes_sent: 0,
         assert_eq!(loaded.get("2001:db8::10").map(String::as_str), Some("NAS"));
         assert!(!loaded.contains_key("192.168.1.10"));
 
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advanced_url_logging_persists_toggles_capture_and_flushes_events() {
+        let dir = temp_dir("url_logging");
+        let host = EngineHost::with_admin(dir.clone(), true);
+        assert!(!host.interceptor.url_capture().is_enabled());
+        let stats = Arc::new(TrafficStatsDb::new(dir.join("traffic.db")).unwrap());
+        *host.stats.lock() = Some(stats);
+
+        let on = host
+            .set_url_logging_setting(UrlLogSettingsChange {
+                url_logging: Some(true),
+            })
+            .unwrap();
+        assert!(on.url_logging);
+        assert!(host.interceptor.url_capture().is_enabled());
+        let saved = std::fs::read_to_string(dir.join("advanced.json")).unwrap();
+        assert!(saved.contains("\"urlLogging\": true"), "{saved}");
+
+        host.interceptor.url_capture().log_tls(
+            true,
+            42,
+            "browser",
+            "192.168.1.20:50000",
+            "93.184.216.34:443",
+            "example.com",
+        );
+        assert_eq!(host.pending_url_events.lock().len(), 1);
+        let status = host.url_log(UrlLogQuery::default()).unwrap();
+        assert!(status.enabled);
+        assert_eq!(status.entries.len(), 1);
+        assert_eq!(status.entries[0].url, "https://example.com/");
+        assert_eq!(status.entries[0].process_name, "browser");
+        assert!(host.pending_url_events.lock().is_empty());
+
+        assert!(host.clear_url_log().unwrap());
+        assert!(host.url_log(UrlLogQuery::default()).unwrap().entries.is_empty());
+        let off = host
+            .set_url_logging_setting(UrlLogSettingsChange {
+                url_logging: Some(false),
+            })
+            .unwrap();
+        assert!(!off.url_logging);
+        assert!(!host.interceptor.url_capture().is_enabled());
+        assert!(host
+            .set_url_logging_setting(UrlLogSettingsChange::default())
+            .is_err());
+
+        let loaded = load_url_log_settings(&dir.join("advanced.json"));
+        assert!(!loaded.url_logging);
         host.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

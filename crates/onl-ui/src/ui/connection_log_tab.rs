@@ -32,8 +32,11 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
     let mut toggle_host: Option<String> = None;
     let mut view_switch: Option<ConnectionLogView> = None;
     let mut days_switch: Option<i32> = None;
+    let mut toggle_url_logging: Option<bool> = None;
     let view = app.connection_log_view;
     let events_view = view == ConnectionLogView::Events;
+    let hosts_view = view == ConnectionLogView::Hosts;
+    let urls_view = view == ConnectionLogView::Urls;
 
     // ----- Header card: title, view/range switch, search, filters, actions ---------------------
     ui::card(&p).show(ui, |ui| {
@@ -47,8 +50,31 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                         let color = if app.connection_log.status_message_is_error { p.danger } else { p.muted };
                         ui.add(egui::Label::new(RichText::new(message).size(12.0).color(color)).wrap());
                     }
-                } else if let Some(message) = &app.host_history.error {
-                    ui.add(egui::Label::new(RichText::new(message).size(12.0).color(p.danger)).wrap());
+                } else if hosts_view {
+                    if let Some(message) = &app.host_history.error {
+                        ui.add(egui::Label::new(RichText::new(message).size(12.0).color(p.danger)).wrap());
+                    }
+                } else if urls_view {
+                    let mut enabled = app.url_log.enabled;
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(&mut enabled, text(lang, "UrlLog_Toggle"))
+                            .on_hover_text(text(lang, "UrlLog_Hint"))
+                            .changed()
+                        {
+                            toggle_url_logging = Some(enabled);
+                        }
+                        if let Some((message, is_error)) = &app.url_log.message {
+                            ui.label(
+                                RichText::new(message)
+                                    .size(12.0)
+                                    .color(if *is_error { p.danger } else { p.muted }),
+                            );
+                        }
+                    });
+                    if let Some(error) = &app.url_log.error {
+                        ui.add(egui::Label::new(RichText::new(error).size(12.0).color(p.danger)).wrap());
+                    }
                 }
                 ui.horizontal(|ui| {
                     for candidate in ConnectionLogView::ALL {
@@ -76,8 +102,10 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let busy = if events_view {
                     app.connection_log_pending
-                } else {
+                } else if hosts_view {
                     app.host_history_pending
+                } else {
+                    app.url_log.loading || app.url_log.pending
                 };
                 let refresh = ui.add_enabled(!busy, compact_button(text(lang, "History_Refresh")));
                 if refresh.clicked() {
@@ -99,6 +127,14 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                         .on_disabled_hover_text(text(lang, "ConnLog_CopyHint"));
                     if copy.clicked() {
                         copy_clicked = true;
+                    }
+                } else if urls_view {
+                    let can_clear = !app.url_log.entries.is_empty();
+                    if ui
+                        .add_enabled(can_clear, compact_button(text(lang, "UrlLog_Clear")))
+                        .clicked()
+                    {
+                        clear_clicked = true;
                     }
                 }
                 if ui
@@ -135,10 +171,16 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
                             .hint_text(text(lang, "ConnLog_SearchPlaceholder"))
                             .desired_width(184.0),
                     );
-                } else {
+                } else if hosts_view {
                     ui.add(
                         egui::TextEdit::singleline(&mut app.host_history.search_text)
                             .hint_text(text(lang, "Hosts_SearchPlaceholder"))
+                            .desired_width(220.0),
+                    );
+                } else {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.url_log.search_text)
+                            .hint_text(text(lang, "UrlLog_SearchPlaceholder"))
                             .desired_width(220.0),
                     );
                 }
@@ -158,8 +200,10 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
             ui.set_width(ui.available_width());
             if events_view {
                 show_events_table(app, ui, &p, lang, connected, &mut toggle_index);
-            } else {
+            } else if hosts_view {
                 show_hosts_table(app, ui, &p, lang, connected, &mut toggle_host);
+            } else {
+                show_urls_table(app, ui, &p, lang, connected);
             }
         });
 
@@ -185,8 +229,10 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
     if refresh_clicked {
         if events_view {
             app.request_connection_log();
-        } else {
+        } else if hosts_view {
             app.request_host_history();
+        } else {
+            app.request_url_log();
         }
     }
     if open_ports {
@@ -200,7 +246,14 @@ pub fn show(app: &mut OnlApp, ui: &mut Ui) {
         app.copy_connection_log(ui.ctx(), &selected);
     }
     if clear_clicked {
-        app.clear_connection_log();
+        if urls_view {
+            app.clear_url_log();
+        } else {
+            app.clear_connection_log();
+        }
+    }
+    if let Some(enabled) = toggle_url_logging {
+        app.set_url_logging(enabled);
     }
 }
 
@@ -476,6 +529,108 @@ fn show_hosts_table(
                             }
                         });
                 }
+            }
+        });
+}
+
+fn show_urls_table(app: &OnlApp, ui: &mut Ui, p: &ui::Palette, lang: Lang, connected: bool) {
+    let total_w = (ui.available_width() - 16.0).max(520.0);
+    let time_w = 96.0_f32;
+    let dir_w = 64.0_f32;
+    let proc_w = 140.0_f32;
+    let host_w = 170.0_f32;
+    let url_w = (total_w - time_w - dir_w - proc_w - host_w - 24.0).max(200.0);
+    let row_w = time_w + dir_w + proc_w + host_w + url_w;
+
+    Frame::new()
+        .fill(p.grid_header)
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                header_label(ui, p, time_w, text(lang, "UrlLog_ColumnTime"));
+                header_label(ui, p, dir_w, text(lang, "UrlLog_ColumnDirection"));
+                header_label(ui, p, proc_w, text(lang, "UrlLog_ColumnProcess"));
+                header_label(ui, p, host_w, text(lang, "UrlLog_ColumnHost"));
+                header_label(ui, p, url_w, text(lang, "UrlLog_ColumnUrl"));
+            });
+        });
+
+    let avail_h = (ui.available_height() - 4.0).max(120.0);
+    ScrollArea::vertical()
+        .id_salt("url_log_scroll")
+        .auto_shrink([false, false])
+        .max_height(avail_h)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if app.url_log.loading && !app.url_log.loaded {
+                ui.add_space(48.0);
+                ui.vertical_centered(|ui| {
+                    subtitle_wrapped(ui, p, &text(lang, "History_Loading"));
+                });
+                return;
+            }
+            let visible = app.url_log.visible();
+            if visible.is_empty() {
+                let message = if !app.url_log.loaded {
+                    text(lang, if connected { "History_Loading" } else { "UrlLog_Unavailable" })
+                } else if app.url_log.entries.is_empty() {
+                    if app.url_log.enabled {
+                        text(lang, "UrlLog_Empty")
+                    } else {
+                        text(lang, "UrlLog_Off")
+                    }
+                } else {
+                    text(lang, "UrlLog_NoMatch")
+                };
+                ui.add_space(48.0);
+                ui.vertical_centered(|ui| {
+                    subtitle_wrapped(ui, p, &message);
+                });
+                return;
+            }
+            for (index, entry) in visible.iter().enumerate() {
+                let alt = index % 2 == 1;
+                let fill = if alt { p.grid_alt } else { p.grid_bg };
+                Frame::new()
+                    .fill(fill)
+                    .inner_margin(Margin::symmetric(12, 4))
+                    .show(ui, |ui| {
+                        ui.set_width(row_w);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            cell(ui, time_w, |ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new(local_seen(entry.timestamp)).size(12.0).color(p.muted))
+                                        .truncate(),
+                                );
+                            });
+                            cell(ui, dir_w, |ui| {
+                                let (key, color) = if entry.direction.eq_ignore_ascii_case("Inbound") {
+                                    ("UrlLog_DirectionIn", p.warning)
+                                } else {
+                                    ("UrlLog_DirectionOut", p.accent)
+                                };
+                                ui.label(RichText::new(text(lang, key)).size(11.5).color(color));
+                            });
+                            cell(ui, proc_w, |ui| {
+                                ui::ellipsis_label(ui, &entry.process_name, p.text, 12.0);
+                            });
+                            cell(ui, host_w, |ui| {
+                                ui::ellipsis_label(ui, &entry.host, p.text, 12.0);
+                            });
+                            cell(ui, url_w, |ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new(&entry.url).size(12.0).color(p.text))
+                                        .truncate(),
+                                )
+                                .on_hover_text(format!(
+                                    "{}\n{} -> {} ({})",
+                                    entry.url, entry.local_endpoint, entry.remote_endpoint, entry.source
+                                ));
+                            });
+                        });
+                    });
             }
         });
 }

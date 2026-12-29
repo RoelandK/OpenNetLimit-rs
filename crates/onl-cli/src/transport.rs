@@ -441,6 +441,25 @@ pub fn try_map_to_pipe_command(
                 }
                 return Some(format!("CONNECTION_HISTORY {}", serde_json::Value::Object(body)));
             }
+            if eq_path(path, "/api/v1/url-log") {
+                let mut body = serde_json::Map::new();
+                if let Some(days) = query.get("days").and_then(|v| v.parse::<i32>().ok()) {
+                    body.insert("days".into(), serde_json::Value::from(days));
+                }
+                if let Some(limit) = query.get("limit").and_then(|v| v.parse::<usize>().ok()) {
+                    body.insert("limit".into(), serde_json::Value::from(limit));
+                }
+                for key in ["direction", "process", "search"] {
+                    if let Some(value) = query.get(key).filter(|v| !v.trim().is_empty()) {
+                        body.insert(key.into(), serde_json::Value::from(value.clone()));
+                    }
+                }
+                return if body.is_empty() {
+                    Some("URL_LOG".into())
+                } else {
+                    Some(format!("URL_LOG {}", serde_json::Value::Object(body)))
+                };
+            }
             if eq_path(path, "/api/v1/hosts") {
                 let mut body = serde_json::Map::new();
                 if let Some(days) = query.get("days").and_then(|v| v.parse::<i32>().ok()) {
@@ -605,6 +624,9 @@ pub fn try_map_to_pipe_command(
             if eq_path(path, "/api/v1/ip-names") {
                 return Some(format!("SET_IP_NAME {}", compact_json(json_body)));
             }
+            if eq_path(path, "/api/v1/url-log") {
+                return Some(format!("SET_URL_LOGGING {}", compact_json(json_body)));
+            }
             None
         }
         HttpMethod::Delete => {
@@ -637,6 +659,9 @@ pub fn try_map_to_pipe_command(
                 return Some(
                     "CHANGE_PC_LIMIT {\"downloadBytesPerSecond\":0,\"uploadBytesPerSecond\":0}".into(),
                 );
+            }
+            if eq_path(path, "/api/v1/url-log") {
+                return Some("CLEAR_URL_LOG".into());
             }
             None
         }
@@ -1166,6 +1191,16 @@ mod tests {
             map(HttpMethod::Put, "/api/v1/ip-names", Some(r#"{"ip":"192.168.1.10","name":"Home server"}"#)).as_deref(),
             Some(r#"SET_IP_NAME {"ip":"192.168.1.10","name":"Home server"}"#)
         );
+        assert_eq!(map(HttpMethod::Get, "/api/v1/url-log", None).as_deref(), Some("URL_LOG"));
+        assert_eq!(
+            map(HttpMethod::Get, "/api/v1/url-log?days=3&direction=out&process=msedge&search=example", None).as_deref(),
+            Some(r#"URL_LOG {"days":3,"direction":"out","process":"msedge","search":"example"}"#)
+        );
+        assert_eq!(
+            map(HttpMethod::Put, "/api/v1/url-log", Some(r#"{"urlLogging":true}"#)).as_deref(),
+            Some(r#"SET_URL_LOGGING {"urlLogging":true}"#)
+        );
+        assert_eq!(map(HttpMethod::Delete, "/api/v1/url-log", None).as_deref(), Some("CLEAR_URL_LOG"));
         assert_eq!(map(HttpMethod::Get, "/api/v1/ports", None).as_deref(), Some("PORTS"));
         assert_eq!(map(HttpMethod::Get, "/api/v1/ports?port=443", None).as_deref(), Some("PORTS 443"));
         assert_eq!(map(HttpMethod::Get, "/api/v1/ports?port=", None).as_deref(), Some("PORTS"));

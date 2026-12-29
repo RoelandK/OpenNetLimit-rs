@@ -19,6 +19,7 @@ mod history_retention;
 mod host_history;
 mod hotkeys;
 mod ip_names;
+mod url_log;
 mod i18n;
 mod localization;
 mod overrun;

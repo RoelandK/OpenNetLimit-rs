@@ -181,6 +181,11 @@ Commands:
   ip-names                        List named IP addresses
   ip-names set <ip> <name...>     Give an IPv4 or IPv6 address a friendly name
   ip-names remove <ip>            Remove the name for an IP address
+  urls [--days N] [--limit N]     Advanced mode URL log (off by default): TLS/SNI host
+    [--direction in|out]            names and plaintext HTTP URLs, both directions
+    [--process <name>] [--search <text>]
+  urls on | urls off              Turn advanced URL logging on or off (Administrator)
+  urls clear                      Remove saved URL log entries (Administrator)
 
   ask                             Ask mode: on or off, and what's waiting
   ask on | ask off                Hold programs no rule names off the network
@@ -390,6 +395,7 @@ impl<'a> App<'a> {
             "connections" => self.handle_connections(&args[1..]),
             "hosts" | "host" => self.show_hosts(&args[1..]),
             "ip-names" | "ip-name" => self.handle_ip_names(&args[1..]),
+            "urls" | "url-log" => self.handle_url_log(&args[1..]),
             "ports" | "port" => self.show_ports(&args[1..]),
             "ask" => self.handle_ask(&args[1..]),
             "alerts" => self.get_json("/api/v1/alerts/events"),
@@ -946,6 +952,72 @@ impl<'a> App<'a> {
             }
             _ => Ok(self.no_such_command(&format!("ip-names {}", args[0]))),
         }
+    }
+
+    fn handle_url_log(&mut self, args: &[String]) -> CliResult {
+        if let Some(first) = args.first() {
+            if first.eq_ignore_ascii_case("on") || first.eq_ignore_ascii_case("off") {
+                if let Err(message) = commands::parse_options(&args[1..], &[], &[], &[], 0) {
+                    self.error(&message);
+                    return Ok(1);
+                }
+                let enabled = first.eq_ignore_ascii_case("on");
+                let body = serde_json::json!({ "urlLogging": enabled }).to_string();
+                return self.put_json("/api/v1/url-log", body);
+            }
+            if first.eq_ignore_ascii_case("clear") {
+                if let Err(message) = commands::parse_options(&args[1..], &[], &[], &[], 0) {
+                    self.error(&message);
+                    return Ok(1);
+                }
+                return self.delete_json("/api/v1/url-log");
+            }
+        }
+        let options = match commands::parse_options(
+            args,
+            &["--days", "--limit", "--direction", "--process", "--search"],
+            &[],
+            &[],
+            0,
+        ) {
+            Ok(options) => options,
+            Err(message) => {
+                self.error(&message);
+                return Ok(1);
+            }
+        };
+        let mut params: Vec<(&str, String)> = Vec::new();
+        for (option, key) in [("--days", "days"), ("--limit", "limit")] {
+            if let Some(value) = options.value(option) {
+                match value.trim().parse::<u32>() {
+                    Ok(number) if number > 0 => params.push((key, number.to_string())),
+                    _ => {
+                        self.error(&format!(
+                            "Error: {option} value '{value}' is not a whole number above 0"
+                        ));
+                        return Ok(1);
+                    }
+                }
+            }
+        }
+        if let Some(value) = options.value("--direction") {
+            let direction = match value.trim().to_ascii_lowercase().as_str() {
+                "in" | "inbound" | "incoming" => "in",
+                "out" | "outbound" | "outgoing" => "out",
+                _ => {
+                    self.error("Error: --direction takes in or out");
+                    return Ok(1);
+                }
+            };
+            params.push(("direction", direction.to_string()));
+        }
+        for (option, key) in [("--process", "process"), ("--search", "search")] {
+            if let Some(value) = options.value(option).filter(|v| !v.trim().is_empty()) {
+                params.push((key, transport::escape_data_string(value.trim())));
+            }
+        }
+        let path = with_query("/api/v1/url-log", &params);
+        self.get_json(&path)
     }
 
     fn show_ports(&mut self, args: &[String]) -> CliResult {
@@ -4197,6 +4269,48 @@ mod tests {
             let r = run(&args, MockBackend::ok("{}"));
             assert_eq!(r.code, 1, "{args:?}");
             assert!(r.err.contains(expected), "{args:?}: {}", r.err);
+            assert_eq!(r.backend.http_count(), 0, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn url_log_commands_build_queries_and_validate_direction() {
+        let r = run(&["urls"], MockBackend::ok(r#"{"enabled":false,"entries":[]}"#));
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert_eq!(r.backend.http_calls.borrow()[0].1, "http://127.0.0.1:47719/api/v1/url-log");
+        let r = run(
+            &["urls", "--days", "3", "--limit", "25", "--direction", "in", "--process", "my app", "--search", "example q"],
+            MockBackend::ok("{}"),
+        );
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert_eq!(
+            r.backend.http_calls.borrow()[0].1,
+            "http://127.0.0.1:47719/api/v1/url-log?days=3&limit=25&direction=in&process=my%20app&search=example%20q"
+        );
+        let r = run(&["urls", "on"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 0, "{}", r.err);
+        let calls = r.backend.http_calls.borrow();
+        assert_eq!(calls[0].0, HttpMethod::Put);
+        assert_eq!(calls[0].1, "http://127.0.0.1:47719/api/v1/url-log");
+        let body: Value = serde_json::from_str(calls[0].3.as_deref().unwrap()).unwrap();
+        assert_eq!(body["urlLogging"], true);
+        let r = run(&["urls", "off"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 0, "{}", r.err);
+        let body: Value = serde_json::from_str(r.backend.http_calls.borrow()[0].3.as_deref().unwrap()).unwrap();
+        assert_eq!(body["urlLogging"], false);
+        let r = run(&["urls", "clear"], MockBackend::ok("{}"));
+        assert_eq!(r.code, 0, "{}", r.err);
+        assert_eq!(r.backend.http_calls.borrow()[0].0, HttpMethod::Delete);
+
+        for (args, expected) in [
+            (vec!["urls", "--days", "0"], "whole number above 0"),
+            (vec!["urls", "--limit", "x"], "whole number above 0"),
+            (vec!["urls", "--direction", "sideways"], "--direction takes in or out"),
+            (vec!["urls", "on", "extra"], "isn't expected here"),
+        ] {
+            let r = run(&args, MockBackend::ok("{}"));
+            assert_eq!(r.code, 1, "{args:?}");
+            assert!(r.err.to_lowercase().contains(&expected.to_lowercase()), "{args:?}: {}", r.err);
             assert_eq!(r.backend.http_count(), 0, "{args:?}");
         }
     }

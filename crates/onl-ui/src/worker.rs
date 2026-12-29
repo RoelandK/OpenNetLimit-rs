@@ -122,6 +122,9 @@ pub enum Job {
     NewAppAlertsSave { enabled: bool },
     IpNamesRead,
     IpNamesSet { ip: String, name: String },
+    UrlLogRead { id: u64 },
+    UrlLogSettingsSave { enabled: bool },
+    UrlLogClear,
     Ports,
     HistoryRetentionRead { id: u64 },
     SaveHistoryRetention { id: u64, change: HistoryRetentionChange },
@@ -184,6 +187,9 @@ pub enum Event {
     NewAppAlertsSaved { reply: Option<String> },
     IpNames { status: Option<IpNamesStatus>, error: Option<String> },
     IpNamesSaved { reply: Option<String> },
+    UrlLog { id: u64, status: Option<UrlLogStatus>, error: Option<String> },
+    UrlLogSettingsSaved { reply: Option<String> },
+    UrlLogCleared { reply: Option<String> },
     Ports { rows: Option<Vec<crate::port_lookup::PortRow>>, error: Option<String> },
     HistoryRetentionRead { id: u64, reply: Option<String> },
     HistoryRetentionSaved { id: u64, reply: Option<String> },
@@ -451,6 +457,9 @@ impl Worker {
             Job::NewAppAlertsSave { enabled } => self.handle_new_app_alerts_save(enabled),
             Job::IpNamesRead => self.handle_ip_names_read(),
             Job::IpNamesSet { ip, name } => self.handle_ip_names_set(ip, name),
+            Job::UrlLogRead { id } => self.handle_url_log_read(id),
+            Job::UrlLogSettingsSave { enabled } => self.handle_url_log_settings_save(enabled),
+            Job::UrlLogClear => self.handle_url_log_clear(),
             Job::Ports => self.handle_ports(),
             Job::HistoryRetentionRead { id } => self.handle_history_retention_read(id),
             Job::SaveHistoryRetention { id, change } => self.handle_history_retention_save(id, change),
@@ -1170,6 +1179,38 @@ impl Worker {
         let payload = serde_json::json!({ "ip": ip, "name": name }).to_string();
         let reply = self.command(&format!("SET_IP_NAME {payload}"));
         self.emit(Event::IpNamesSaved { reply });
+    }
+
+    fn handle_url_log_read(&mut self, id: u64) {
+        let query = UrlLogQuery {
+            limit: 500,
+            ..Default::default()
+        };
+        let payload = serde_json::to_string(&query).unwrap_or_else(|_| "{}".into());
+        let (status, error) = match self.command(&format!("URL_LOG {payload}")) {
+            None => (None, Some(text(self.lang, "UrlLog_Unavailable").to_string())),
+            Some(raw) => match serde_json::from_str::<UrlLogStatus>(&raw) {
+                Ok(status) => (Some(status), None),
+                Err(_) => {
+                    let detail = actions::error_msg(Some(&raw))
+                        .map(|msg| msg.resolve(self.lang))
+                        .unwrap_or_else(|| text(self.lang, "UrlLog_Unavailable").to_string());
+                    (None, Some(detail))
+                }
+            },
+        };
+        self.emit(Event::UrlLog { id, status, error });
+    }
+
+    fn handle_url_log_settings_save(&mut self, enabled: bool) {
+        let payload = serde_json::json!({ "urlLogging": enabled }).to_string();
+        let reply = self.command(&format!("SET_URL_LOGGING {payload}"));
+        self.emit(Event::UrlLogSettingsSaved { reply });
+    }
+
+    fn handle_url_log_clear(&mut self) {
+        let reply = self.command("CLEAR_URL_LOG");
+        self.emit(Event::UrlLogCleared { reply });
     }
 
     fn handle_ports(&mut self) {

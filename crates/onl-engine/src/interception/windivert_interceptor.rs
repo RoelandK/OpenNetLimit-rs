@@ -29,7 +29,7 @@ use crate::monitoring::connection_logger::{ConnectionLogEntry, ConnectionLogger}
 use crate::monitoring::dns_domain_cache::DnsDomainCache;
 use crate::monitoring::process_token;
 use crate::monitoring::protected_processes::{ProcessProtection, ProtectedProcesses, TokenCheck};
-use crate::monitoring::{ServiceHostsSource, TrafficMonitor};
+use crate::monitoring::{ServiceHostsSource, TrafficMonitor, UrlCapture};
 use crate::rate_limiting::pc_limit_scope::PcLimitScope;
 use crate::rate_limiting::{HostPrograms, ProcessRateLimiter};
 use crate::rules::{AskGate, RuleEngine, Verdict};
@@ -210,6 +210,7 @@ struct Inner {
     udp_fragments: Mutex<UdpFragments>,
     dns_cache: Arc<DnsDomainCache>,
     connection_log: ConnectionLogger,
+    url_capture: UrlCapture,
     scheduler: Arc<PacketScheduler>,
     forward_scheduler: Arc<PacketScheduler>,
     driver_service: Arc<dyn DriverService>,
@@ -398,6 +399,7 @@ impl WinDivertInterceptor {
             udp_fragments: Mutex::new(UdpFragments::new()),
             dns_cache: Arc::new(DnsDomainCache::new()),
             connection_log: ConnectionLogger::new(),
+            url_capture: UrlCapture::new(),
             scheduler: PacketScheduler::new(),
             forward_scheduler: PacketScheduler::new(),
             driver_service: driver_service.clone(),
@@ -546,6 +548,10 @@ impl WinDivertInterceptor {
 
     pub fn connection_log(&self) -> &ConnectionLogger {
         &self.inner.connection_log
+    }
+
+    pub fn url_capture(&self) -> &UrlCapture {
+        &self.inner.url_capture
     }
 
     pub fn dns_cache(&self) -> &DnsDomainCache {
@@ -1148,9 +1154,10 @@ impl Inner {
         let past_a_link = side == Side::PastALink;
         // The first data from the app may be a TLS ClientHello; read its host name before
         // attribution so a domain rule covers the packet that says the name (1.3.1).
+        let mut tls_name: Option<String> = None;
         if is_outbound && payload_length > 0 {
             if let Some(sequence) = parsed.tcp_sequence {
-                self.flows.read_tls_hello(&flow_key, sequence, parsed.payload(packet));
+                tls_name = self.flows.read_tls_hello(&flow_key, sequence, parsed.payload(packet));
             }
         }
         // Names the flow keeps from when it opened, plus what DNS knows now; a TLS name is
@@ -1162,6 +1169,34 @@ impl Inner {
             .as_ref()
             .and_then(|names| names.first().cloned())
             .or_else(|| self.dns_cache.lookup_domain(remote_addr));
+        if payload_length > 0 {
+            let local_endpoint = format!("{}:{}", endpoints.local_address, endpoints.local_port);
+            let remote_endpoint = format!("{}:{}", endpoints.remote_address, endpoints.remote_port);
+            if let Some(name) = tls_name.as_deref() {
+                self.url_capture.log_tls(
+                    is_outbound,
+                    process_id,
+                    process_name,
+                    &local_endpoint,
+                    &remote_endpoint,
+                    name,
+                );
+            }
+            let fallback_host = resolved_domain
+                .clone()
+                .unwrap_or_else(|| remote_addr.to_string());
+            self.url_capture.observe_payload(
+                &flow_key,
+                is_outbound,
+                flow_key.protocol,
+                parsed.payload(packet),
+                process_id,
+                process_name,
+                &local_endpoint,
+                &remote_endpoint,
+                &fallback_host,
+            );
+        }
         let country_code = self.country_lookup.as_ref().and_then(|lookup| lookup(remote_addr));
         let token_check = if ProtectedProcesses::may_be_protected(process_name) {
             process_token::check_cached(process_id)

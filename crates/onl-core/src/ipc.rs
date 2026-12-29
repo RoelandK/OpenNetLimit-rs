@@ -41,6 +41,7 @@ pub const READ_COMMANDS: &[&str] = &[
     "RUN_SPEED_TEST",
     "NEW_APP_ALERTS",
     "IP_NAMES",
+    "URL_LOG",
 ];
 
 pub const WRITE_COMMANDS: &[&str] = &[
@@ -69,6 +70,8 @@ pub const WRITE_COMMANDS: &[&str] = &[
     "SET_QUALITY",
     "SET_NEW_APP_ALERTS",
     "SET_IP_NAME",
+    "SET_URL_LOGGING",
+    "CLEAR_URL_LOG",
     "RESTORE",
     "PREVIEW_RESTORE",
     "CLOSE_CONNECTION",

@@ -19,6 +19,7 @@ pub mod protected_processes;
 pub mod service_hosts;
 pub mod tls_hello;
 pub mod traffic_monitor;
+pub mod url_capture;
 
 pub use authenticode_signer::verify_windows_authenticode_publisher;
 pub use authenticode_signer_cache::{AuthenticodeSignerCache, PublisherVerifiedHandler};
@@ -38,6 +39,7 @@ pub use running_processes::{read as read_running_processes, RunningProcess};
 pub use protected_processes::{ProcessProtection, ProtectedProcesses, TokenCheck, NETWORKING_SERVICES};
 pub use service_hosts::ServiceHosts;
 pub use tls_hello::{normalize_domain, TlsHello, TlsHelloStep, TlsSegment};
+pub use url_capture::{UrlCapture, UrlEventHandler};
 pub use traffic_monitor::{TrafficMonitor, TrafficMonitorOptions};
 
 use onl_core::models::ProcessTrafficInfo;

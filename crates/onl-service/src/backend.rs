@@ -21,7 +21,8 @@ use onl_core::models::{
     NewAppAlertsStatus, OpenConnection, PcLimitSuggestion, PluginManifest, ProcessTrafficInfo,
     ProcessVerificationInfo, ProcessVerificationStatus, ProfileChoice, ProfileChooser,
     ProfilesSnapshot, ProfilesState, ProfileTriggers, QualitySettingsChange, QualityStatus,
-    RestoreResult, TrafficSnapshot, WholePcLimit, WholePcLimitChange, MAX_IP_NAMES,
+    RestoreResult, TrafficSnapshot, UrlLogEntry, UrlLogQuery, UrlLogSettings,
+    UrlLogSettingsChange, UrlLogStatus, WholePcLimit, WholePcLimitChange, MAX_IP_NAMES,
     normalize_ip_name_ip, normalize_ip_name_label,
 };
 use onl_engine::monitoring::ConnectionLogEntry;
@@ -431,6 +432,20 @@ pub trait ServiceBackend: Send + Sync {
         Err(BackendError::unavailable("IP names unavailable"))
     }
 
+    // ---- Advanced URL logging ----
+    fn url_log(&self, _query: UrlLogQuery) -> Result<UrlLogStatus, BackendError> {
+        Ok(UrlLogStatus::default())
+    }
+    fn set_url_logging(
+        &self,
+        _change: UrlLogSettingsChange,
+    ) -> Result<UrlLogSettings, BackendError> {
+        Err(BackendError::unavailable("URL logging unavailable"))
+    }
+    fn clear_url_log(&self) -> Result<bool, BackendError> {
+        Err(BackendError::unavailable("URL logging unavailable"))
+    }
+
     /// Why changes to rules, alerts and the whole-PC limit are refused, or `None`.
     fn changes_refused(&self) -> Option<String> {
         None
@@ -494,6 +509,18 @@ pub trait ServiceBackend: Send + Sync {
             "SET_IP_NAME" => {
                 let (ip, name) = parse_ip_name_request(payload).map_err(BackendError::invalid)?;
                 to_json(&self.set_ip_name(&ip, &name)?)
+            }
+            "URL_LOG" => {
+                let query = parse_url_log_query(payload).map_err(BackendError::invalid)?;
+                to_json(&self.url_log(query)?)
+            }
+            "SET_URL_LOGGING" => {
+                let change = parse_url_log_settings_change(payload).map_err(BackendError::invalid)?;
+                to_json(&self.set_url_logging(change)?)
+            }
+            "CLEAR_URL_LOG" => {
+                let cleared = self.clear_url_log()?;
+                to_json(&serde_json::json!({ "cleared": cleared }))
             }
             "EXPORT_RULES" => {
                 let exported = self.export_rules()?;
@@ -1200,6 +1227,31 @@ pub(crate) fn parse_ip_name_request(payload: &str) -> Result<(String, String), S
     Ok((ip.to_string(), name.to_string()))
 }
 
+/// Parses a `URL_LOG` payload: empty for defaults, or a JSON query.
+pub(crate) fn parse_url_log_query(payload: &str) -> Result<UrlLogQuery, String> {
+    let trimmed = payload.trim();
+    if trimmed.is_empty() {
+        return Ok(UrlLogQuery::default());
+    }
+    let query: UrlLogQuery = serde_json::from_str(trimmed)
+        .map_err(|e| format!("invalid URL log query: {e}"))?;
+    Ok(query.normalized())
+}
+
+/// Parses `{"urlLogging": bool}` (also accepts `{"enabled": bool}`) for the advanced toggle.
+pub(crate) fn parse_url_log_settings_change(payload: &str) -> Result<UrlLogSettingsChange, String> {
+    let value: serde_json::Value = serde_json::from_str(payload.trim())
+        .map_err(|e| format!("invalid URL logging settings: {e}"))?;
+    let enabled = value
+        .get("urlLogging")
+        .or_else(|| value.get("enabled"))
+        .and_then(|v| v.as_bool())
+        .ok_or_else(|| "give {\"urlLogging\": true} or {\"urlLogging\": false}".to_string())?;
+    Ok(UrlLogSettingsChange {
+        url_logging: Some(enabled),
+    })
+}
+
 /// Parses a `LATENCY_HISTORY` payload: empty or a number of hours, or `{"hours": N}`.
 pub(crate) fn parse_latency_hours(payload: &str) -> Result<i32, String> {
     let trimmed = payload.trim();
@@ -1359,6 +1411,8 @@ pub struct InMemoryBackend {
     ask_when_metered: AtomicBool,
     new_app_alerts: RwLock<NewAppAlertsStatus>,
     ip_names: RwLock<BTreeMap<String, String>>,
+    url_log: RwLock<Vec<UrlLogEntry>>,
+    url_logging: AtomicBool,
     virus_total_keys: RwLock<Option<Arc<VirusTotalKeySettings>>>,
 }
 
@@ -1402,6 +1456,8 @@ impl InMemoryBackend {
             ask_when_metered: AtomicBool::new(false),
             new_app_alerts: RwLock::new(NewAppAlertsStatus::default()),
             ip_names: RwLock::new(BTreeMap::new()),
+            url_log: RwLock::new(Vec::new()),
+            url_logging: AtomicBool::new(false),
             virus_total_keys: RwLock::new(None),
         }
     }
@@ -1558,6 +1614,59 @@ impl ServiceBackend for InMemoryBackend {
         }
         drop(names);
         Ok(self.ip_names())
+    }
+
+    fn url_log(&self, query: UrlLogQuery) -> Result<UrlLogStatus, BackendError> {
+        let query = query.normalized();
+        let entries = self.url_log.read();
+        let mut entries: Vec<UrlLogEntry> = entries
+            .iter()
+            .filter(|entry| {
+                query
+                    .direction
+                    .as_deref()
+                    .is_none_or(|direction| entry.direction.eq_ignore_ascii_case(direction))
+            })
+            .filter(|entry| {
+                query
+                    .process
+                    .as_deref()
+                    .is_none_or(|process| entry.process_name.eq_ignore_ascii_case(process))
+            })
+            .filter(|entry| {
+                query.search.as_deref().is_none_or(|search| {
+                    let needle = search.to_lowercase();
+                    entry.host.to_lowercase().contains(&needle)
+                        || entry.url.to_lowercase().contains(&needle)
+                        || entry.process_name.to_lowercase().contains(&needle)
+                        || entry.remote_endpoint.to_lowercase().contains(&needle)
+                })
+            })
+            .cloned()
+            .collect();
+        entries.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then(b.sequence.cmp(&a.sequence)));
+        entries.truncate(query.limit);
+        Ok(UrlLogStatus {
+            enabled: self.url_logging.load(Ordering::SeqCst),
+            entries,
+        })
+    }
+
+    fn set_url_logging(
+        &self,
+        change: UrlLogSettingsChange,
+    ) -> Result<UrlLogSettings, BackendError> {
+        let current = UrlLogSettings {
+            url_logging: self.url_logging.load(Ordering::SeqCst),
+        };
+        let settings = change.apply_to(current);
+        self.url_logging.store(settings.url_logging, Ordering::SeqCst);
+        Ok(settings)
+    }
+
+    fn clear_url_log(&self) -> Result<bool, BackendError> {
+        self.url_log.write().clear();
+        Ok(true)
     }
 
     fn diagnostics(&self) -> DiagnosticInfo {
